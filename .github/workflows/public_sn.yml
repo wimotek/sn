@@ -2,7 +2,7 @@
 # 单文件发布工作流 —— 所有配置集中在下面的 env: 里，改这一个文件即可。
 #
 # 常用改动（直接改 env 里的值）：
-#   1. 换项目          → 改 WORKING_DIR / PROJECT_NAME（构建目录 / 镜像名）
+#   1. 换项目          → 改 WORKING_DIR（构建目录）；镜像名自动取仓库名
 #   2. 仅上传 preview   → 改 PUBLISH_MODE 为 preview
 #   3. 控制推哪个仓库   → 改 ENABLE_GHCR / ENABLE_DOCKERHUB
 #   4. 不发 GitHub Release → 改 CREATE_GITHUB_RELEASE 为 false
@@ -47,13 +47,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # ==============================================================================
-# 配置区：全部是字面量，在文件里直接改。
+# 配置区：除 PROJECT_NAME（自动取仓库名）外均为字面量，在文件里直接改。
 # 布尔值建议保留引号（写成字符串，避免 YAML 类型歧义）。
 # ==============================================================================
 env:
   # ---------- 项目身份 ----------
   WORKING_DIR: "."                 # 含 Dockerfile 的项目目录；换项目改这里
-  PROJECT_NAME: "sn"                # 镜像名（小写）
+  PROJECT_NAME: "${{ github.event.repository.name }}"  # 镜像名（小写，自动取仓库名）
 
   # ---------- 发布模式 ----------
   PUBLISH_MODE: "release"           # release | preview | build-only
