@@ -2,7 +2,7 @@
 # 单文件发布工作流 —— 所有配置集中在下面的 env: 里，改这一个文件即可。
 #
 # 常用改动（直接改 env 里的值）：
-#   1. 换项目          → 改 WORKING_DIR / PROJECT_NAME（同时改下面 on.*.paths 里的目录）
+#   1. 换项目          → 改 WORKING_DIR / PROJECT_NAME（构建目录 / 镜像名）
 #   2. 仅上传 preview   → 改 PUBLISH_MODE 为 preview
 #   3. 控制推哪个仓库   → 改 ENABLE_GHCR / ENABLE_DOCKERHUB
 #   4. 不发 GitHub Release → 改 CREATE_GITHUB_RELEASE 为 false
@@ -27,13 +27,18 @@ on:
       - master
     tags:
       - "v*"
-    paths:
-      - "/**"
-      - ".github/workflows/public_sn.yml"
+    # 黑名单：只排除纯文档类改动，其余任何文件变动都触发构建。
+    # 注意 paths / paths-ignore 的 glob 相对仓库根，不能带前导 / 或 ./；
+    # 同一事件里 paths 与 paths-ignore 不能同时定义；tag push 不评估路径过滤。
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - "docs/**"
   pull_request:
-    paths:
-      - "/**"
-      - ".github/workflows/public_sn.yml"
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - "docs/**"
   workflow_dispatch:
 
 # 同一分支/PR 只保留最新一次运行
