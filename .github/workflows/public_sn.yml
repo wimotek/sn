@@ -92,7 +92,9 @@ permissions:
 
 jobs:
   build-and-push:
-    name: Build & Push SN
+    # job 名仅支持 github/needs/strategy/matrix/vars/inputs 上下文，不支持 env；
+    # 需要动态项目名时可用 ${{ vars.PROJECT_DISPLAY_NAME }} 或 ${{ inputs.project_name }}。
+    name: Build & Push your project
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
