@@ -28,11 +28,11 @@ on:
     tags:
       - "v*"
     paths:
-      - "sn/**"
+      - "/**"
       - ".github/workflows/public_sn.yml"
   pull_request:
     paths:
-      - "sn/**"
+      - "/**"
       - ".github/workflows/public_sn.yml"
   workflow_dispatch:
 
@@ -47,7 +47,7 @@ concurrency:
 # ==============================================================================
 env:
   # ---------- 项目身份 ----------
-  WORKING_DIR: "sn"                 # 含 Dockerfile 的项目目录；换项目改这里
+  WORKING_DIR: "."                 # 含 Dockerfile 的项目目录；换项目改这里
   PROJECT_NAME: "sn"                # 镜像名（小写）
 
   # ---------- 发布模式 ----------
