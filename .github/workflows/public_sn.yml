@@ -18,7 +18,10 @@
 # GHCR 用内置的 GITHUB_TOKEN，无需额外配置。
 # ==============================================================================
 
-name: Build and Publish SN Docker Image
+# 工作流列表名称：顶层 name 是静态文本，不支持 ${{ }} 表达式
+name: Build and Publish Docker Image
+# 运行记录标题：run-name 支持 github / inputs / vars 表达式，自动带出仓库名
+run-name: Build and Publish ${{ github.event.repository.name }} Docker Image
 
 on:
   push:
