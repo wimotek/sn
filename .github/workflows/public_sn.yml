@@ -93,8 +93,8 @@ permissions:
 jobs:
   build-and-push:
     # job 名仅支持 github/needs/strategy/matrix/vars/inputs 上下文，不支持 env；
-    # 需要动态项目名时可用 ${{ vars.PROJECT_DISPLAY_NAME }} 或 ${{ inputs.project_name }}。
-    name: Build & Push your project
+    # 自动取当前仓库名（不含 owner）；右侧是 github.event 缺 repository 时的兜底。
+    name: Build & Push ${{ github.event.repository.name || 'your project' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
