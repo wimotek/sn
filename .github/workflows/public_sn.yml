@@ -18,7 +18,7 @@
 # GHCR 用内置的 GITHUB_TOKEN，无需额外配置。
 # ==============================================================================
 
-name: Build and Publish SN Multi-Arch Docker Image
+name: Build and Publish SN Docker Image
 
 on:
   push:
@@ -280,14 +280,14 @@ jobs:
       - name: Build and push multi-architecture image
         uses: docker/build-push-action@v6
         with:
-          context: ./${{ env.WORKING_DIR }}
-          file: ./${{ env.WORKING_DIR }}/Dockerfile
+          context: ${{ env.WORKING_DIR }}
+          file: ${{ env.WORKING_DIR }}/Dockerfile
           platforms: ${{ steps.config.outputs.platforms }}
           push: ${{ steps.config.outputs.push == 'true' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=${{ env.WORKING_DIR }}
-          cache-to: type=gha,mode=max,scope=${{ env.WORKING_DIR }}
+          cache-from: type=gha,scope=${{ env.PROJECT_NAME }}
+          cache-to: type=gha,mode=max,scope=${{ env.PROJECT_NAME }}
           build-args: |
             APP_NAME=${{ env.PROJECT_NAME }}
             GIT_SHA=${{ github.sha }}
