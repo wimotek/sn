@@ -1,0 +1,338 @@
+# ==============================================================================
+# 单文件发布工作流 —— 所有配置集中在下面的 env: 里，改这一个文件即可。
+#
+# 常用改动（直接改 env 里的值）：
+#   1. 换项目          → 改 WORKING_DIR / PROJECT_NAME（同时改下面 on.*.paths 里的目录）
+#   2. 仅上传 preview   → 改 PUBLISH_MODE 为 preview
+#   3. 控制推哪个仓库   → 改 ENABLE_GHCR / ENABLE_DOCKERHUB
+#   4. 不发 GitHub Release → 改 CREATE_GITHUB_RELEASE 为 false
+#
+# 三种发布模式：
+#   release    - 正式版：分支/tag 推送，带 semver / latest，自动递增 patch tag
+#   preview    - 预览版：只推 preview / preview-<sha>，不打 latest/semver，不递增版本
+#   build-only - 只构建不推送，也不需要任何仓库登录
+#
+# 需要且仅需要在 GitHub 网页配置两个 Secret（敏感值不能写进文件）：
+#   DOCKERHUB_TOKEN       推 Docker Hub 时必须；不配置则自动跳过 Docker Hub
+#   DOCKERHUB_USERNAME    可选；不配置则用下面 env 的 DOCKERHUB_USER
+# GHCR 用内置的 GITHUB_TOKEN，无需额外配置。
+# ==============================================================================
+
+name: Build and Publish SN Multi-Arch Docker Image
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+    paths:
+      - "sn/**"
+      - ".github/workflows/public_sn.yml"
+  pull_request:
+    paths:
+      - "sn/**"
+      - ".github/workflows/public_sn.yml"
+  workflow_dispatch:
+
+# 同一分支/PR 只保留最新一次运行
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# ==============================================================================
+# 配置区：全部是字面量，在文件里直接改。
+# 布尔值建议保留引号（写成字符串，避免 YAML 类型歧义）。
+# ==============================================================================
+env:
+  # ---------- 项目身份 ----------
+  WORKING_DIR: "sn"                 # 含 Dockerfile 的项目目录；换项目改这里
+  PROJECT_NAME: "sn"                # 镜像名（小写）
+
+  # ---------- 发布模式 ----------
+  PUBLISH_MODE: "release"           # release | preview | build-only
+
+  # ---------- 仓库开关 ----------
+  ENABLE_GHCR: "true"               # 是否推 GHCR
+  ENABLE_DOCKERHUB: "false"         # 是否推 Docker Hub（需 DOCKERHUB_TOKEN）
+
+  # ---------- 仓库地址与命名空间 ----------
+  GHCR_REGISTRY: "ghcr.io"
+  DOCKERHUB_REGISTRY: "docker.io"
+  DOCKERHUB_USER: "wimotek"         # secret DOCKERHUB_USERNAME 优先于这里
+
+  # ---------- 构建平台 ----------
+  PLATFORMS: "linux/amd64,linux/arm64"   # release 模式
+  PREVIEW_PLATFORMS: "linux/amd64"       # preview / build-only 模式
+
+  # ---------- 行为开关 ----------
+  DEFAULT_BRANCH: "main"            # 打 latest 标签的默认分支
+  AUTO_TAG: "true"                  # release 分支推送时自动递增 patch tag
+  SHORT_DESCRIPTION: ""             # Docker Hub 短描述，留空则不更新描述
+                                    # README 自动取 <WORKING_DIR>/README.md
+
+  # ---------- GitHub Release（仅 release 模式生效）----------
+  CREATE_GITHUB_RELEASE: "true"
+  RELEASE_TAG: ""                   # 留空则取自动递增的 tag 或当前 tag push 的 tag
+  RELEASE_NAME: ""                  # 留空则用 tag 名
+  RELEASE_BODY: ""                  # 留空则自动生成 Release Notes
+  RELEASE_DRAFT: "false"
+  RELEASE_PRERELEASE: "false"
+  RELEASE_ASSETS: ""                # 附加文件，支持通配符，多个用换行分隔
+
+permissions:
+  contents: write   # 自动递增版本并推送 tag、创建 GitHub Release
+  packages: write   # 推送 GHCR
+
+jobs:
+  build-and-push:
+    name: Build & Push SN
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # 自动版本递增需要完整的 tag 历史
+
+      # ---------- 1. 解析配置，集中产出后续步骤需要的开关 ----------
+      - name: Resolve configuration
+        id: config
+        env:
+          RAW_OWNER: ${{ github.repository_owner }}
+          SECRET_DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          MODE="${PUBLISH_MODE}"
+          EVENT="${GITHUB_EVENT_NAME}"
+          REF="${GITHUB_REF}"
+
+          GHCR_OWNER="$(printf '%s' "${RAW_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          # 兜底顺序：secret DOCKERHUB_USERNAME > env DOCKERHUB_USER > wimotek
+          DH_USER="$(printf '%s' "${SECRET_DOCKERHUB_USER:-${DOCKERHUB_USER:-wimotek}}" | tr '[:upper:]' '[:lower:]')"
+          DH_REPO="${DH_USER}/${PROJECT_NAME}"
+          SHORT_SHA="${GITHUB_SHA::7}"
+          README_PATH="${WORKING_DIR}/README.md"
+
+          # Docker Hub 可用 = 开关打开 且 配置了 TOKEN
+          DH_ENABLED=false
+          if [ "${ENABLE_DOCKERHUB}" = "true" ]; then
+            if [ -n "${DOCKERHUB_TOKEN}" ]; then
+              DH_ENABLED=true
+            else
+              echo "::warning::DOCKERHUB_TOKEN 未配置，跳过 Docker Hub 推送 (${DH_REPO})"
+            fi
+          fi
+          GHCR_ENABLED="${ENABLE_GHCR}"
+
+          # 是否真正推送
+          PUSH=false
+          case "${MODE}" in
+            release)
+              [ "${EVENT}" != "pull_request" ] && PUSH=true
+              ;;
+            preview)
+              # fork 的 PR 拿不到可写 token，只允许同仓库 PR 推送预览镜像
+              if [ "${EVENT}" != "pull_request" ] || \
+                 [ "${{ github.event.pull_request.head.repo.full_name }}" = "${GITHUB_REPOSITORY}" ]; then
+                PUSH=true
+              fi
+              ;;
+            build-only)
+              PUSH=false
+              ;;
+            *)
+              echo "::error::未知的 PUBLISH_MODE: ${MODE}（可选 release / preview / build-only）"
+              exit 1
+              ;;
+          esac
+
+          # 两个仓库都关闭时降级为只构建；metadata-action 至少需要一个镜像条目
+          META_GHCR_ENABLED="${GHCR_ENABLED}"
+          if [ "${GHCR_ENABLED}" != "true" ] && [ "${DH_ENABLED}" != "true" ]; then
+            PUSH=false
+            META_GHCR_ENABLED=true
+          fi
+
+          # 自动递增版本：仅 release 模式 + 分支推送
+          SHOULD_BUMP=false
+          if [ "${AUTO_TAG}" = "true" ] && [ "${MODE}" = "release" ] \
+             && [ "${PUSH}" = "true" ] && [ "${EVENT}" = "push" ] \
+             && [[ "${REF}" == refs/heads/* ]]; then
+            SHOULD_BUMP=true
+          fi
+
+          PLAT="${PLATFORMS}"
+          [ "${MODE}" != "release" ] && PLAT="${PREVIEW_PLATFORMS}"
+
+          {
+            echo "ghcr_owner=${GHCR_OWNER}"
+            echo "dockerhub_user=${DH_USER}"
+            echo "dockerhub_repo=${DH_REPO}"
+            echo "dockerhub_enabled=${DH_ENABLED}"
+            echo "ghcr_enabled=${GHCR_ENABLED}"
+            echo "meta_ghcr_enabled=${META_GHCR_ENABLED}"
+            echo "push=${PUSH}"
+            echo "should_bump=${SHOULD_BUMP}"
+            echo "platforms=${PLAT}"
+            echo "readme_path=${README_PATH}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "mode=${MODE}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "GHCR      : ${GHCR_REGISTRY}/${GHCR_OWNER}/${PROJECT_NAME} (enabled=${GHCR_ENABLED})"
+          echo "Docker Hub: ${DOCKERHUB_REGISTRY}/${DH_REPO} (enabled=${DH_ENABLED})"
+          echo "Mode=${MODE}  Push=${PUSH}  Platforms=${PLAT}  Bump=${SHOULD_BUMP}"
+
+      # ---------- 2. 自动版本递增（可关闭） ----------
+      - name: Bump version and push tag
+        id: tag_version
+        if: steps.config.outputs.should_bump == 'true'
+        uses: anothrNick/github-tag-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BUMP: patch
+          WITH_V: true
+
+      - name: Resolve version and GitHub Release target
+        id: version
+        env:
+          RAW_NEW_TAG: ${{ steps.tag_version.outputs.new_tag }}
+        run: |
+          set -euo pipefail
+
+          NEW_TAG="${RAW_NEW_TAG}"
+          NEW_VERSION="${NEW_TAG#v}"
+
+          # 仅 release 模式、非 PR、开关打开时才创建 GitHub Release
+          RELEASE_ENABLED=false
+          FINAL_TAG=""
+          if [ "${CREATE_GITHUB_RELEASE}" = "true" ] \
+             && [ "${{ steps.config.outputs.mode }}" = "release" ] \
+             && [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+            # RELEASE_TAG 由 workflow 级 env 自动注入；留空则依次取自动 tag / 当前 tag push
+            if [ -n "${RELEASE_TAG}" ]; then
+              FINAL_TAG="${RELEASE_TAG}"
+            elif [ -n "${NEW_TAG}" ]; then
+              FINAL_TAG="${NEW_TAG}"
+            elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+              FINAL_TAG="${GITHUB_REF_NAME}"
+            else
+              echo "::warning::未找到可发布的 tag（AUTO_TAG 已关闭且未推送 v* tag），跳过 GitHub Release"
+            fi
+            [ -n "${FINAL_TAG}" ] && RELEASE_ENABLED=true
+          fi
+
+          {
+            echo "new_tag=${NEW_TAG}"
+            echo "new_version=${NEW_VERSION}"
+            echo "release_enabled=${RELEASE_ENABLED}"
+            echo "release_tag=${FINAL_TAG}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "GitHub Release: ${FINAL_TAG:-<skipped>} (enabled=${RELEASE_ENABLED})"
+
+      # ---------- 3. 构建环境 ----------
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Docker Hub
+        if: steps.config.outputs.push == 'true' && steps.config.outputs.dockerhub_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ steps.config.outputs.dockerhub_user }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Log in to GHCR
+        if: steps.config.outputs.push == 'true' && steps.config.outputs.ghcr_enabled == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.GHCR_REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # ---------- 4. 标签规则由 PUBLISH_MODE 统一控制 ----------
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: |
+            name=${{ env.GHCR_REGISTRY }}/${{ steps.config.outputs.ghcr_owner }}/${{ env.PROJECT_NAME }},enable=${{ steps.config.outputs.meta_ghcr_enabled }}
+            name=${{ env.DOCKERHUB_REGISTRY }}/${{ steps.config.outputs.dockerhub_repo }},enable=${{ steps.config.outputs.dockerhub_enabled }}
+          tags: |
+            type=ref,event=branch,enable=${{ steps.config.outputs.mode == 'release' }}
+            type=ref,event=pr,enable=${{ steps.config.outputs.mode == 'release' }}
+            type=semver,pattern={{version}},enable=${{ steps.config.outputs.mode == 'release' }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.config.outputs.mode == 'release' }}
+            type=raw,value=latest,enable=${{ steps.config.outputs.mode == 'release' && github.ref_name == env.DEFAULT_BRANCH }}
+            type=raw,value=${{ steps.version.outputs.new_tag }},enable=${{ steps.version.outputs.new_tag != '' }}
+            type=raw,value=${{ steps.version.outputs.new_version }},enable=${{ steps.version.outputs.new_version != '' }}
+            type=sha,prefix=sha-
+            type=raw,value=preview,enable=${{ steps.config.outputs.mode == 'preview' }}
+            type=raw,value=preview-${{ steps.config.outputs.short_sha }},enable=${{ steps.config.outputs.mode == 'preview' }}
+
+      - name: Build and push multi-architecture image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./${{ env.WORKING_DIR }}
+          file: ./${{ env.WORKING_DIR }}/Dockerfile
+          platforms: ${{ steps.config.outputs.platforms }}
+          push: ${{ steps.config.outputs.push == 'true' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ env.WORKING_DIR }}
+          cache-to: type=gha,mode=max,scope=${{ env.WORKING_DIR }}
+          build-args: |
+            APP_NAME=${{ env.PROJECT_NAME }}
+            GIT_SHA=${{ github.sha }}
+
+      # ---------- 5. 可选：更新 Docker Hub 描述 ----------
+      - name: Update Docker Hub description
+        if: steps.config.outputs.push == 'true' && steps.config.outputs.dockerhub_enabled == 'true' && env.SHORT_DESCRIPTION != ''
+        continue-on-error: true
+        uses: peter-evans/dockerhub-description@v4
+        with:
+          username: ${{ steps.config.outputs.dockerhub_user }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          repository: ${{ steps.config.outputs.dockerhub_repo }}
+          readme-filepath: ${{ steps.config.outputs.readme_path }}
+          short-description: ${{ env.SHORT_DESCRIPTION }}
+
+      # ---------- 6. 可选：创建 GitHub Release（仅 release 模式） ----------
+      - name: Create GitHub Release
+        if: steps.version.outputs.release_enabled == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.release_tag }}
+          name: ${{ env.RELEASE_NAME || steps.version.outputs.release_tag }}
+          body: ${{ env.RELEASE_BODY }}
+          generate_release_notes: ${{ env.RELEASE_BODY == '' }}
+          draft: ${{ env.RELEASE_DRAFT == 'true' }}
+          prerelease: ${{ env.RELEASE_PRERELEASE == 'true' }}
+          files: ${{ env.RELEASE_ASSETS }}
+          fail_on_unmatched_files: false
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Write job summary
+        if: always()
+        run: |
+          {
+            echo "### Docker 发布摘要"
+            echo ""
+            echo "- 项目目录: \`${WORKING_DIR}\`"
+            echo "- 镜像名: \`${PROJECT_NAME}\`"
+            echo "- 模式: \`${{ steps.config.outputs.mode }}\`"
+            echo "- 推送: \`${{ steps.config.outputs.push }}\`"
+            echo "- 平台: \`${{ steps.config.outputs.platforms }}\`"
+            echo "- GHCR: \`${GHCR_REGISTRY}/${{ steps.config.outputs.ghcr_owner }}/${PROJECT_NAME}\` (启用: \`${{ steps.config.outputs.ghcr_enabled }}\`)"
+            echo "- Docker Hub: \`${DOCKERHUB_REGISTRY}/${{ steps.config.outputs.dockerhub_repo }}\` (启用: \`${{ steps.config.outputs.dockerhub_enabled }}\`)"
+            echo "- 自动版本: \`${{ steps.version.outputs.new_tag }}\`"
+            echo "- GitHub Release: \`${{ steps.version.outputs.release_tag }}\` (创建: \`${{ steps.version.outputs.release_enabled }}\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
