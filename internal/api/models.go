@@ -1,0 +1,210 @@
+package api
+
+// This file defines JSON response/request models aligned with the SPA's
+// src/core/types.ts contracts. Field names and types must stay in sync.
+
+type RoleName = string
+
+var rolePermissions = map[string][]string{
+	"super_admin": {"dashboard:read", "codes:read", "codes:generate", "codes:manage", "codes:export", "codes:import", "risk:read", "risk:manage", "users:read", "users:manage", "audit:read", "tasks:manage", "integrations:manage", "settings:write"},
+	"operator":    {"dashboard:read", "codes:read", "codes:generate", "codes:manage", "codes:export", "codes:import", "risk:read", "risk:manage", "audit:read"},
+	"auditor":     {"dashboard:read", "codes:read", "codes:export", "risk:read", "users:read", "audit:read"},
+	"viewer":      {"dashboard:read", "codes:read", "risk:read"},
+}
+
+func validRole(role string) bool {
+	switch role {
+	case "super_admin", "operator", "auditor", "viewer":
+		return true
+	}
+	return false
+}
+
+type UserAccount struct {
+	ID          string   `json:"id"`
+	Username    string   `json:"username"`
+	Email       string   `json:"email"`
+	DisplayName string   `json:"displayName"`
+	Role        string   `json:"role"`
+	Permissions []string `json:"permissions"`
+	Status      string   `json:"status"`
+	Provider    string   `json:"provider"`
+	CreatedAt   string   `json:"createdAt"`
+	LastLoginAt *string  `json:"lastLoginAt"`
+}
+
+type ProductBatch struct {
+	ID             string `json:"id"`
+	GTIN           string `json:"gtin"`
+	SKU            string `json:"sku"`
+	ProductName    string `json:"productName"`
+	Brand          string `json:"brand"`
+	BatchNo        string `json:"batchNo"`
+	Origin         string `json:"origin"`
+	MfgDate        string `json:"mfgDate"`
+	ExpDate        string `json:"expDate"`
+	TotalCodes     int    `json:"totalCodes"`
+	ActivatedCount int    `json:"activatedCount"`
+	CreatedAt      string `json:"createdAt"`
+}
+
+type SerialCodeRecord struct {
+	Code            string   `json:"code"`
+	Serial          string   `json:"serial"`
+	GTIN            string   `json:"gtin"`
+	BatchID         string   `json:"batchId"`
+	BatchNo         string   `json:"batchNo"`
+	ProductName     string   `json:"productName"`
+	Brand           string   `json:"brand"`
+	Status          string   `json:"status"`
+	ScanCount       int      `json:"scanCount"`
+	FirstScanAt     *string  `json:"firstScanAt"`
+	FirstScanRegion *string  `json:"firstScanRegion"`
+	LastScanAt      *string  `json:"lastScanAt"`
+	LastScanRegion  *string  `json:"lastScanRegion"`
+	DistinctRegions []string `json:"distinctRegions"`
+	DistinctDevices []string `json:"distinctDevices"`
+	RiskFlagged     bool     `json:"riskFlagged"`
+	CreatedAt       string   `json:"createdAt"`
+	ActivatedAt     *string  `json:"activatedAt"`
+	RevokedAt       *string  `json:"revokedAt"`
+	RevokeReason    *string  `json:"revokeReason,omitempty"`
+	ParentBoxCode   *string  `json:"parentBoxCode,omitempty"`
+}
+
+type ScanLogRecord struct {
+	ID         string `json:"id"`
+	Code       string `json:"code"`
+	Outcome    string `json:"outcome"`
+	IP         string `json:"ip"`
+	Country    string `json:"country"`
+	Region     string `json:"region"`
+	City       string `json:"city"`
+	DeviceHash string `json:"deviceHash"`
+	UserAgent  string `json:"userAgent"`
+	LatencyMs  int    `json:"latencyMs"`
+	ScannedAt  string `json:"scannedAt"`
+}
+
+type EpcisEvent struct {
+	ID           string `json:"id"`
+	EventType    string `json:"eventType"`
+	Code         string `json:"code"`
+	GTIN         string `json:"gtin"`
+	BatchNo      string `json:"batchNo"`
+	BizStep      string `json:"bizStep"`
+	Disposition  string `json:"disposition"`
+	ReadPoint    string `json:"readPoint"`
+	BizLocation  string `json:"bizLocation"`
+	Actor        string `json:"actor"`
+	EventTime    string `json:"eventTime"`
+	Note         string `json:"note,omitempty"`
+}
+
+type RiskAlert struct {
+	ID           string   `json:"id"`
+	Code         string   `json:"code"`
+	ProductName  string   `json:"productName"`
+	BatchNo      string   `json:"batchNo"`
+	Reason       string   `json:"reason"`
+	Severity     string   `json:"severity"`
+	Status       string   `json:"status"`
+	RegionCount  int      `json:"regionCount"`
+	DeviceCount  int      `json:"deviceCount"`
+	Regions      []string `json:"regions"`
+	Detail       string   `json:"detail"`
+	CreatedAt    string   `json:"createdAt"`
+	ResolvedAt   *string  `json:"resolvedAt,omitempty"`
+	ResolvedBy   *string  `json:"resolvedBy,omitempty"`
+}
+
+type AuditLogEntry struct {
+	ID        string `json:"id"`
+	Actor     string `json:"actor"`
+	ActorRole string `json:"actorRole"`
+	Action    string `json:"action"`
+	Target    string `json:"target"`
+	Result    string `json:"result"`
+	IP        string `json:"ip"`
+	Detail    string `json:"detail"`
+	CreatedAt string `json:"createdAt"`
+}
+
+type ScheduledTask struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Key           string `json:"key"`
+	CronExpr      string `json:"cronExpr"`
+	Enabled       bool   `json:"enabled"`
+	RetentionDays int    `json:"retentionDays"`
+	LastRunAt     *string `json:"lastRunAt"`
+	LastStatus    string `json:"lastStatus"`
+	LastMessage   string `json:"lastMessage"`
+	NextRunAt     string `json:"nextRunAt"`
+	RunCount      int    `json:"runCount"`
+}
+
+type BackupRecord struct {
+	ID        string `json:"id"`
+	Filename  string `json:"filename"`
+	DBDriver  string `json:"dbDriver"`
+	SizeBytes int64  `json:"sizeBytes"`
+	CreatedAt string `json:"createdAt"`
+	Status    string `json:"status"`
+}
+
+type ApiKeyRecord struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Prefix     string   `json:"prefix"`
+	Scopes     []string `json:"scopes"`
+	Enabled    bool     `json:"enabled"`
+	CreatedAt  string   `json:"createdAt"`
+	LastUsedAt *string  `json:"lastUsedAt"`
+	UsageCount int      `json:"usageCount"`
+}
+
+type WebhookConfig struct {
+	ID              string   `json:"id"`
+	Name            string   `json:"name"`
+	URL             string   `json:"url"`
+	SecretHint      string   `json:"secretHint"`
+	Events          []string `json:"events"`
+	Enabled         bool     `json:"enabled"`
+	LastTriggeredAt *string  `json:"lastTriggeredAt"`
+	LastStatusCode  *int     `json:"lastStatusCode"`
+	FailureCount    int      `json:"failureCount"`
+}
+
+type OAuthSettings struct {
+	WimotekEnabled    bool   `json:"wimotekEnabled"`
+	IssuerURL         string `json:"issuerUrl"`
+	ClientID          string `json:"clientId"`
+	HasClientSecret   bool   `json:"hasClientSecret"`
+	RedirectURI       string `json:"redirectUri"`
+	Scopes            string `json:"scopes"`
+	AutoProvisionRole string `json:"autoProvisionRole"`
+}
+
+type SystemSettings struct {
+	Initialized           bool          `json:"initialized"`
+	SiteName              string        `json:"siteName"`
+	IssuerURL             string        `json:"issuerUrl"`
+	DBDriver              string        `json:"dbDriver"`
+	DBHost                string        `json:"dbHost,omitempty"`
+	DBPort                int           `json:"dbPort,omitempty"`
+	DBName                string        `json:"dbName,omitempty"`
+	DBSqlitePath          string        `json:"dbSqlitePath"`
+	DBBackupRetentionDays int           `json:"dbBackupRetentionDays"`
+	CacheMode             string        `json:"cacheMode"`
+	RedisURL              string        `json:"redisUrl,omitempty"`
+	RedisFallbackActive   bool          `json:"redisFallbackActive"`
+	AllowRegistration     bool          `json:"allowRegistration"`
+	AuditMaxRows          int           `json:"auditMaxRows"`
+	AuditMaxDays          int           `json:"auditMaxDays"`
+	RateLimitMaxReq       int           `json:"rateLimitMaxReq"`
+	RateLimitWindowSec    int           `json:"rateLimitWindowSec"`
+	RiskRegionThreshold   int           `json:"riskRegionThreshold"`
+	RiskDeviceThreshold   int           `json:"riskDeviceThreshold"`
+	OAuth                 OAuthSettings `json:"oauth"`
+}

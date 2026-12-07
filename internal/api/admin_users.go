@@ -1,0 +1,248 @@
+package api
+
+import (
+	"database/sql"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/wimotek/sn/internal/auth"
+)
+
+// ---------- Risk alerts ----------
+
+func (s *Server) handleRiskAlerts(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	cfg := s.cfgMgr.Get()
+	alerts := []RiskAlert{}
+	_ = s.withStore(func(db *sql.DB) error {
+		rows, err := db.Query(`SELECT id, code, reason, severity, status, region_count, device_count, regions_json, detail, created_at, COALESCE(resolved_at,''), COALESCE(resolved_by,'') FROM risk_alerts ORDER BY created_at DESC`)
+		if err != nil { return err }
+		defer rows.Close()
+		for rows.Next() {
+			var a RiskAlert
+			var regionsJSON, resolvedAt, resolvedBy string
+			if err := rows.Scan(&a.ID, &a.Code, &a.Reason, &a.Severity, &a.Status, &a.RegionCount, &a.DeviceCount, &regionsJSON, &a.Detail, &a.CreatedAt, &resolvedAt, &resolvedBy); err == nil {
+				a.Regions = parseJSONArray(regionsJSON)
+				a.ResolvedAt, a.ResolvedBy = nullIfEmpty(resolvedAt), nullIfEmpty(resolvedBy)
+				alerts = append(alerts, a)
+			}
+		}
+		return nil
+	})
+	// enrich with product info from code
+	for i := range alerts {
+		_ = s.withStore(func(db *sql.DB) error {
+			return db.QueryRow(`SELECT product_name, batch_no FROM serial_codes WHERE code=?`, alerts[i].Code).Scan(&alerts[i].ProductName, &alerts[i].BatchNo)
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"alerts": alerts,
+		"rateLimitActiveIps": []any{},
+		"thresholds": map[string]any{
+			"regionThreshold": cfg.RiskRegionThreshold,
+			"deviceThreshold": cfg.RiskDeviceThreshold,
+			"rateLimitMaxReq": cfg.RateLimitMaxReq,
+			"rateLimitWindowSec": cfg.RateLimitWindowSec,
+		},
+	})
+}
+
+func (s *Server) handleRiskAlertUpdate(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	id := r.PathValue("id")
+	var req struct {
+		Status     string `json:"status"`
+		RevokeCode bool   `json:"revokeCode"`
+	}
+	_ = decodeJSON(r, &req)
+	now := nowISO()
+	var code, reason string
+	err := s.withStore(func(db *sql.DB) error {
+		tx, err := db.BeginTx(r.Context(), nil)
+		if err != nil { return err }
+		defer tx.Rollback()
+		if err := tx.QueryRowContext(r.Context(), `SELECT code, reason FROM risk_alerts WHERE id=?`, id).Scan(&code, &reason); err != nil {
+			return err
+		}
+		if req.Status == "acknowledged" || req.Status == "resolved" || req.Status == "open" {
+			if req.Status == "resolved" {
+				_, _ = tx.ExecContext(r.Context(), `UPDATE risk_alerts SET status=?, resolved_at=?, resolved_by=? WHERE id=?`, req.Status, now, u.Username, id)
+			} else {
+				_, _ = tx.ExecContext(r.Context(), `UPDATE risk_alerts SET status=? WHERE id=?`, req.Status, id)
+			}
+		}
+		if req.RevokeCode {
+			_, _ = tx.ExecContext(r.Context(), `UPDATE serial_codes SET status='revoked', revoked_at=?, revoke_reason=? WHERE code=?`, now, "Revoked due to "+reason+" high-risk alert", code)
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Alert not found"})
+		return
+	}
+	s.writeAudit(r, u, "risk.update", code, "success", fmt.Sprintf("Marked alert %s as %s", id, req.Status))
+	writeJSON(w, http.StatusOK, map[string]any{"alert": map[string]any{"id": id, "code": code, "status": req.Status}})
+}
+
+func (s *Server) handleRiskRateLimitReset(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	// SQL cache rate-limit counters are keyed by sn:rl:* prefix.
+	_ = s.withStore(func(db *sql.DB) error {
+		_, err := db.ExecContext(r.Context(), `DELETE FROM sql_cache WHERE cache_key LIKE 'sn:rl:%'`)
+		return err
+	})
+	s.writeAudit(r, u, "risk.rate_limit_reset", "sliding_window", "success", "Cleared active IP rate-limit counters")
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---------- Users ----------
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	users := []UserAccount{}
+	_ = s.withStore(func(db *sql.DB) error {
+		rows, err := db.Query(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,'') FROM users ORDER BY created_at DESC`)
+		if err != nil { return err }
+		defer rows.Close()
+		for rows.Next() {
+			var acc UserAccount
+			var permsJSON, lastLogin string
+			if err := rows.Scan(&acc.ID, &acc.Username, &acc.Email, &acc.DisplayName, &permsJSON, &acc.Role, &acc.Status, &acc.Provider, &acc.CreatedAt, &lastLogin); err == nil {
+				acc.Permissions = parseJSONArray(permsJSON)
+				acc.LastLoginAt = nullIfEmpty(lastLogin)
+				users = append(users, acc)
+			}
+		}
+		return nil
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"users": users,
+		"allowRegistration": s.cfgMgr.Get().AllowRegistration,
+		"rolePermissions": rolePermissions,
+	})
+}
+
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	var req struct {
+		Username    string   `json:"username"`
+		Email       string   `json:"email"`
+		DisplayName string   `json:"displayName"`
+		Password    string   `json:"password"`
+		Role        string   `json:"role"`
+		Permissions []string `json:"permissions"`
+	}
+	if decodeJSON(r, &req) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	cleanUser := strings.TrimSpace(req.Username)
+	if len(cleanUser) < 3 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Username must be at least 3 characters"})
+		return
+	}
+	if len(req.Password) < 8 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Password must be at least 8 characters"})
+		return
+	}
+	if _, _, err := s.findUserByUsername(cleanUser); err == nil {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Username already exists"})
+		return
+	}
+	role := req.Role
+	if !validRole(role) { role = "viewer" }
+	perms := req.Permissions
+	if len(perms) == 0 { perms = rolePermissions[role] }
+	hash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to hash password"})
+		return
+	}
+	email := strings.TrimSpace(req.Email)
+	if email == "" { email = cleanUser + "@sn-verify.io" }
+	display := strings.TrimSpace(req.DisplayName)
+	if display == "" { display = cleanUser }
+	acc := UserAccount{
+		ID: newID("usr"), Username: cleanUser, Email: email, DisplayName: display,
+		Role: role, Permissions: perms, Status: "active", Provider: "local", CreatedAt: nowISO(), LastLoginAt: nil,
+	}
+	err = s.withStore(func(db *sql.DB) error {
+		_, err := db.ExecContext(r.Context(),
+			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+			acc.ID, acc.Username, acc.Email, acc.DisplayName, hash, role, marshalJSON(perms), acc.Status, acc.Provider, acc.CreatedAt)
+		return err
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create user"})
+		return
+	}
+	s.writeAudit(r, u, "users.create", acc.Username, "success", fmt.Sprintf("Created user %s (%s)", acc.Username, role))
+	writeJSON(w, http.StatusCreated, map[string]any{"user": acc})
+}
+
+func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	id := r.PathValue("id")
+	var req struct {
+		Role        string   `json:"role"`
+		Status      string   `json:"status"`
+		Permissions []string `json:"permissions"`
+		DisplayName string   `json:"displayName"`
+	}
+	if decodeJSON(r, &req) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	if id == u.UserID && req.Status == "locked" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Cannot lock your own active session account"})
+		return
+	}
+	err := s.withStore(func(db *sql.DB) error {
+		tx, err := db.BeginTx(r.Context(), nil)
+		if err != nil { return err }
+		defer tx.Rollback()
+		var role, status, display string
+		var permsJSON string
+		if err := tx.QueryRowContext(r.Context(), `SELECT role, status, permissions_json, display_name FROM users WHERE id=?`, id).Scan(&role, &status, &permsJSON, &display); err != nil {
+			return err
+		}
+		if validRole(req.Role) {
+			role = req.Role
+			if len(req.Permissions) == 0 { permsJSON = marshalJSON(rolePermissions[role]) }
+		}
+		if len(req.Permissions) > 0 { permsJSON = marshalJSON(req.Permissions) }
+		if req.Status == "active" || req.Status == "locked" { status = req.Status }
+		if strings.TrimSpace(req.DisplayName) != "" { display = strings.TrimSpace(req.DisplayName) }
+		_, _ = tx.ExecContext(r.Context(), `UPDATE users SET role=?, status=?, permissions_json=?, display_name=? WHERE id=?`, role, status, permsJSON, display, id)
+		return tx.Commit()
+	})
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "User not found"})
+		return
+	}
+	s.writeAudit(r, u, "users.update", id, "success", fmt.Sprintf("Updated user: role=%s, status=%s", req.Role, req.Status))
+	var acc UserAccount
+	_ = s.withStore(func(db *sql.DB) error {
+		var permsJSON, lastLogin string
+		err := db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,'') FROM users WHERE id=?`, id).
+			Scan(&acc.ID, &acc.Username, &acc.Email, &acc.DisplayName, &permsJSON, &acc.Role, &acc.Status, &acc.Provider, &acc.CreatedAt, &lastLogin)
+		if err == nil { acc.Permissions = parseJSONArray(permsJSON); acc.LastLoginAt = nullIfEmpty(lastLogin) }
+		return err
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"user": acc})
+}
+
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	id := r.PathValue("id")
+	if id == u.UserID {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Cannot delete your own account"})
+		return
+	}
+	var username string
+	err := s.withStore(func(db *sql.DB) error {
+		if err := db.QueryRow(`SELECT username FROM users WHERE id=?`, id).Scan(&username); err != nil { return err }
+		_, err := db.ExecContext(r.Context(), `DELETE FROM users WHERE id=?`, id)
+		return err
+	})
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "User not found"})
+		return
+	}
+	s.writeAudit(r, u, "users.delete", username, "success", "Deleted user account "+username)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

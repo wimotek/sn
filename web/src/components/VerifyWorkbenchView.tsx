@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Flame, Search, ShieldAlert } from 'lucide-react';
+import { Search, ShieldAlert } from 'lucide-react';
 import type { Language, VerifyResponse } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
@@ -27,7 +27,6 @@ export function VerifyWorkbenchView({ lang, geoPresets, demoSamples }: VerifyWor
   const [deviceHash, setDeviceHash] = useState('device-mobile-01');
   const [ipOverride, setIpOverride] = useState(geoPresets[0]?.ip || '116.228.89.14');
   const [loading, setLoading] = useState(false);
-  const [bursting, setBursting] = useState(false);
   const [result, setResult] = useState<VerifyResponse | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -61,30 +60,6 @@ export function VerifyWorkbenchView({ lang, geoPresets, demoSamples }: VerifyWor
     }
   };
 
-  const handleBurstRateLimit = async () => {
-    setBursting(true);
-    try {
-      const res = await apiFetch<{ ip: string; requestsSent: number; lastOutcome: string }>(
-        '/api/sim/burst-rate-limit',
-        { method: 'POST', body: { code: code || demoSamples.freshGenuine } }
-      );
-      toast.warning(
-        lang === 'zh-CN'
-          ? `已从 ${res.ip} 连续发起 ${res.requestsSent} 次请求，触发 ${res.lastOutcome}`
-          : `Sent ${res.requestsSent} burst requests from ${res.ip} -> ${res.lastOutcome}`
-      );
-      const check = await apiFetch<VerifyResponse>('/api/verify', {
-        method: 'POST',
-        body: { code: code || demoSamples.freshGenuine || 'SN-FAKE-0000-0000-00', ipOverride: res.ip, regionOverride: 'US / San Jose' },
-      });
-      setResult(check);
-    } catch (err: any) {
-      toast.error(err.message);
-    } finally {
-      setBursting(false);
-    }
-  };
-
   const samples = [
     { label: t('sampleFresh'), code: demoSamples.freshGenuine },
     { label: t('sampleRisk'), code: demoSamples.repeatRisk },
@@ -106,16 +81,6 @@ export function VerifyWorkbenchView({ lang, geoPresets, demoSamples }: VerifyWor
               : 'Simulate GeoIP regions, devices, and IP bursts to verify 6-state outcomes and automated risk rules.'}
           </p>
         </div>
-
-        <button
-          type="button"
-          disabled={bursting}
-          onClick={handleBurstRateLimit}
-          className="inline-flex items-center gap-2 rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2 text-xs font-medium text-rose-800 transition-colors hover:bg-rose-100 whitespace-nowrap dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300 dark:hover:bg-rose-950/70"
-        >
-          <Flame className="h-3.5 w-3.5" />
-          {bursting ? t('loading') : t('simBurstBtn')}
-        </button>
       </div>
 
       <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">

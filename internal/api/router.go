@@ -129,9 +129,59 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/setup/complete", s.handleCompleteSetup)
 
 	// Public verification, GS1 Digital Link Resolver & MCP JSON-RPC 2.0
-	mux.HandleFunc("POST /api/verify", s.handleVerify)
+	mux.HandleFunc("POST /api/verify", s.handleVerifyV2)
 	mux.HandleFunc("GET /01/{gtin}/21/{serial}", s.handleGS1Resolver)
 	mux.HandleFunc("POST /api/mcp", s.handleMCP)
+
+	// Authentication & session
+	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
+	mux.HandleFunc("POST /api/auth/wimotek/login", s.handleWimotekLogin)
+	mux.HandleFunc("GET /api/auth/me", s.requireAuth(s.handleMe))
+	mux.HandleFunc("POST /api/auth/logout", s.requireAuth(s.handleLogout))
+
+	// Dashboard analytics
+	mux.HandleFunc("GET /api/dashboard/stats", s.chainPerm("dashboard:read", s.handleDashboardStats))
+
+	// Codes, generation, EPCIS, import & export
+	mux.HandleFunc("GET /api/codes", s.chainPerm("codes:read", s.handleListCodes))
+	mux.HandleFunc("POST /api/codes/generate", s.chainPerm("codes:generate", s.handleGenerateCodes))
+	mux.HandleFunc("PATCH /api/codes/batch-status", s.chainPerm("codes:manage", s.handleBatchStatus))
+	mux.HandleFunc("GET /api/codes/{code}/detail", s.chainPerm("codes:read", s.handleCodeDetail))
+	mux.HandleFunc("POST /api/codes/{code}/epcis", s.chainPerm("codes:manage", s.handleAppendEpcis))
+	mux.HandleFunc("POST /api/codes/export", s.chainPerm("codes:export", s.handleExportCodes))
+	mux.HandleFunc("GET /api/import/template/{type}", s.chainPerm("codes:import", s.handleImportTemplate))
+	mux.HandleFunc("POST /api/import/batches", s.chainPerm("codes:import", s.handleImportBatches))
+
+	// Risk control
+	mux.HandleFunc("GET /api/risk/alerts", s.chainPerm("risk:read", s.handleRiskAlerts))
+	mux.HandleFunc("PATCH /api/risk/alerts/{id}", s.chainPerm("risk:manage", s.handleRiskAlertUpdate))
+	mux.HandleFunc("POST /api/risk/rate-limit/reset", s.chainPerm("risk:manage", s.handleRiskRateLimitReset))
+
+	// Users & RBAC
+	mux.HandleFunc("GET /api/users", s.chainPerm("users:read", s.handleListUsers))
+	mux.HandleFunc("POST /api/users", s.chainPerm("users:manage", s.handleCreateUser))
+	mux.HandleFunc("PATCH /api/users/{id}", s.chainPerm("users:manage", s.handleUpdateUser))
+	mux.HandleFunc("DELETE /api/users/{id}", s.chainPerm("users:manage", s.handleDeleteUser))
+
+	// Audit & scheduled tasks
+	mux.HandleFunc("GET /api/audit", s.chainPerm("audit:read", s.handleAuditLogs))
+	mux.HandleFunc("POST /api/audit/prune", s.chainPerm("tasks:manage", s.handleAuditPrune))
+	mux.HandleFunc("GET /api/tasks", s.chainPerm("dashboard:read", s.handleListTasks))
+	mux.HandleFunc("PATCH /api/tasks/{id}", s.chainPerm("tasks:manage", s.handleUpdateTask))
+	mux.HandleFunc("POST /api/tasks/{id}/run", s.chainPerm("tasks:manage", s.handleRunTask))
+
+	// Integrations
+	mux.HandleFunc("GET /api/integrations", s.chainPerm("dashboard:read", s.handleIntegrations))
+	mux.HandleFunc("POST /api/integrations/api-keys", s.chainPerm("integrations:manage", s.handleCreateApiKey))
+	mux.HandleFunc("DELETE /api/integrations/api-keys/{id}", s.chainPerm("integrations:manage", s.handleDeleteApiKey))
+	mux.HandleFunc("POST /api/integrations/webhooks", s.chainPerm("integrations:manage", s.handleCreateWebhook))
+	mux.HandleFunc("DELETE /api/integrations/webhooks/{id}", s.chainPerm("integrations:manage", s.handleDeleteWebhook))
+	mux.HandleFunc("POST /api/integrations/webhooks/{id}/test", s.chainPerm("integrations:manage", s.handleTestWebhook))
+
+	// System settings
+	mux.HandleFunc("GET /api/settings", s.chainPerm("dashboard:read", s.handleGetSettings))
+	mux.HandleFunc("PUT /api/settings", s.chainPerm("settings:write", s.handleUpdateSettings))
 
 	// Embedded React SPA
 	mux.Handle("/", s.spa)

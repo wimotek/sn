@@ -49,9 +49,21 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	var httpsServer *http.Server
+	// TLS 引导完全在进程内完成：优先使用显式指定的证书，其次探测挂载目录，
+	// 均不可用时自动生成自签证书。不再依赖容器 entrypoint.sh 或 openssl。
 	certFile := os.Getenv("SN_TLS_CERT")
 	keyFile := os.Getenv("SN_TLS_KEY")
+	if certFile == "" || keyFile == "" {
+		c, k, tlsErr := config.EnsureTLS(dataDir, envOr("SN_CERTS_DIR", "/certs"))
+		if tlsErr != nil {
+			log.Printf("[sn] TLS bootstrap unavailable, HTTPS disabled: %v", tlsErr)
+		} else {
+			certFile, keyFile = c, k
+			log.Printf("[sn] TLS enabled (cert=%s)", certFile)
+		}
+	}
+
+	var httpsServer *http.Server
 	if certFile != "" && keyFile != "" {
 		httpsServer = &http.Server{
 			Addr:              httpsAddr,

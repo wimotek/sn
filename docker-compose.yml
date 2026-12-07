@@ -1,7 +1,15 @@
 services:
   sn:
-    image: ghcr.io/wimotek/sn:latest
-    # Alternative (Docker Hub): image: wimotek/sn:latest
+    # 本地构建：ghcr.io/wimotek/sn:latest 旧镜像带有损坏的 shell entrypoint，
+    # 直接用会无限重启 (exec /app/entrypoint.sh: no such file or directory)。
+    # 重新发布镜像后再改回 image: ghcr.io/wimotek/sn:latest 即可。
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        # 国内网络下 proxy.golang.org 会 Bad Gateway；如在网络通畅环境可去掉此行。
+        GOPROXY: https://goproxy.cn,direct
+    image: sn-anti-counterfeit:local
     container_name: sn-anti-counterfeit
     restart: unless-stopped
     user: "10001:10001"

@@ -98,21 +98,7 @@ function AppInner() {
     const verifyParam = params.get('verify');
     if (verifyParam) setInitialVerifyCode(verifyParam);
 
-    void (async () => {
-      const data = await fetchBootstrap();
-      if (data && data.initialized && params.get('autostart') === '1' && data.simulationMode) {
-        try {
-          const auth = await apiFetch<{ token: string; user: UserAccount }>('/api/sim/quick-login', {
-            method: 'POST',
-            body: { role: 'super_admin' },
-          });
-          setAuthToken(auth.token);
-          setUser(auth.user);
-        } catch {
-          // Stay on public gateway
-        }
-      }
-    })();
+    void fetchBootstrap();
   }, [fetchBootstrap]);
 
   const handleLogout = async () => {

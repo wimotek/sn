@@ -14,7 +14,13 @@ Lightweight, high-performance single-binary anti-counterfeiting and traceability
 
 ## Quick Deploy (Docker)
 ```bash
-docker compose up -d
+docker compose up -d --build
 ```
+The image is built locally from the Go source; do not pull the legacy
+`ghcr.io/wimotek/sn:latest` tag (its old shell entrypoint is broken).
+
+- PID 1 is the static Go binary directly — no `entrypoint.sh`, no `openssl` runtime dependency.
+- TLS bootstrap runs inside the process (`internal/config/tls.go`).
 - Data directory: `/data` (writable by UID `10001`)
-- Certificates directory: `/certs:ro` (reads `fullchain.pem`/`privkey.pem` or `fullchain`/`prikey`; auto-generates self-signed TLS cert in `/data/certs` if empty or unmounted)
+- Certificates directory: `/certs:ro` (reads `fullchain.pem`/`privkey.pem` or `fullchain`/`prikey`; auto-generates a self-signed TLS cert in `/data/certs` if empty or unmounted). Set `SN_TLS_CN` to override the certificate common name.
+- `.dockerignore` keeps `web/node_modules` out of the build context (host platform binaries would override `npm ci`'s Linux dependencies).

@@ -1,0 +1,99 @@
+package api
+
+import (
+	"database/sql"
+	"encoding/json"
+	"net/http"
+	"strings"
+
+	"github.com/wimotek/sn/internal/auth"
+)
+
+type contextKey string
+
+const userContextKey contextKey = "authUser"
+
+type AuthedRequest struct {
+	UserID      string
+	Username    string
+	Role        string
+	Permissions []string
+}
+
+// hasPermission returns true when the caller holds the required permission.
+// A "*" permission (super admin bootstrap) grants everything.
+func (u *AuthedRequest) hasPermission(perm string) bool {
+	for _, p := range u.Permissions {
+		if p == "*" || p == perm {
+			return true
+		}
+	}
+	return false
+}
+
+// requireAuth wraps a handler and enforces a valid Bearer JWT.
+func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *AuthedRequest)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cfg := s.cfgMgr.Get()
+		header := r.Header.Get("Authorization")
+		if !strings.HasPrefix(header, "Bearer ") {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
+			return
+		}
+		token := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+		claims, err := auth.VerifyToken(token, cfg.SessionSecret)
+		if err != nil {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid or expired session"})
+			return
+		}
+		// Verify the account still exists and is active (revoked users cannot continue).
+		var status string
+		var permsJSON string
+		err = s.withStore(func(store *sql.DB) error {
+			return store.QueryRowContext(r.Context(),
+				`SELECT status, permissions_json FROM users WHERE id = ?`, claims.Sub).Scan(&status, &permsJSON)
+		})
+		if err != nil || status != "active" {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Account is no longer active"})
+			return
+		}
+		var perms []string
+		_ = json.Unmarshal([]byte(permsJSON), &perms)
+
+		u := &AuthedRequest{
+			UserID:      claims.Sub,
+			Username:    claims.Username,
+			Role:        claims.Role,
+			Permissions: perms,
+		}
+		next(w, r, u)
+	}
+}
+
+// requirePerm enforces a specific permission after authentication.
+func (s *Server) requirePerm(perm string, next func(http.ResponseWriter, *http.Request, *AuthedRequest)) func(http.ResponseWriter, *http.Request, *AuthedRequest) {
+	return func(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+		if !u.hasPermission(perm) {
+			s.writeAudit(r, u, "access.denied", perm, "denied", "Permission "+perm+" required")
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Insufficient permissions"})
+			return
+		}
+		next(w, r, u)
+	}
+}
+
+// withStore safely obtains the active store under read lock.
+func (s *Server) withStore(fn func(*sql.DB) error) error {
+	s.mu.RLock()
+	store := s.store
+	s.mu.RUnlock()
+	if store == nil {
+		return sql.ErrConnDone
+	}
+	return fn(store.DB)
+}
+
+// chainPerm is a convenience helper for registering requireAuth + requirePerm handlers.
+func (s *Server) chainPerm(perm string, next func(http.ResponseWriter, *http.Request, *AuthedRequest)) http.HandlerFunc {
+	return s.requireAuth(s.requirePerm(perm, next))
+}

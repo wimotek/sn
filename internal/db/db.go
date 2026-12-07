@@ -156,6 +156,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 			serial VARCHAR(32) NOT NULL,
 			gtin VARCHAR(32) NOT NULL,
 			batch_id VARCHAR(64) NOT NULL,
+			batch_no VARCHAR(64) NOT NULL DEFAULT '',
+			product_name VARCHAR(255) NOT NULL DEFAULT '',
+			brand VARCHAR(128) NOT NULL DEFAULT '',
 			status VARCHAR(32) NOT NULL DEFAULT 'unactivated',
 			scan_count INT NOT NULL DEFAULT 0,
 			first_scan_at VARCHAR(64),
@@ -168,7 +171,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at VARCHAR(64) NOT NULL,
 			activated_at VARCHAR(64),
 			revoked_at VARCHAR(64),
-			revoke_reason TEXT
+			revoke_reason TEXT,
+			parent_box_code VARCHAR(128)
 		)`,
 		`CREATE TABLE IF NOT EXISTS scan_logs (
 			id VARCHAR(64) PRIMARY KEY,
@@ -226,6 +230,51 @@ func (s *Store) Migrate(ctx context.Context) error {
 			cache_key VARCHAR(255) PRIMARY KEY,
 			cache_value TEXT NOT NULL,
 			expires_at BIGINT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS tasks (
+			id VARCHAR(64) PRIMARY KEY,
+			name VARCHAR(255) NOT NULL,
+			task_key VARCHAR(64) NOT NULL,
+			cron_expr VARCHAR(64) NOT NULL,
+			enabled INT NOT NULL DEFAULT 1,
+			retention_days INT NOT NULL DEFAULT 7,
+			last_run_at VARCHAR(64),
+			last_status VARCHAR(32) NOT NULL DEFAULT 'idle',
+			last_message TEXT NOT NULL DEFAULT '',
+			next_run_at VARCHAR(64) NOT NULL,
+			run_count INT NOT NULL DEFAULT 0
+		)`,
+		`CREATE TABLE IF NOT EXISTS backups (
+			id VARCHAR(64) PRIMARY KEY,
+			filename VARCHAR(255) NOT NULL,
+			db_driver VARCHAR(32) NOT NULL,
+			size_bytes BIGINT NOT NULL DEFAULT 0,
+			created_at VARCHAR(64) NOT NULL,
+			status VARCHAR(32) NOT NULL DEFAULT 'completed'
+		)`,
+		`CREATE TABLE IF NOT EXISTS api_keys (
+			id VARCHAR(64) PRIMARY KEY,
+			name VARCHAR(255) NOT NULL,
+			prefix VARCHAR(64) NOT NULL,
+			key_hash VARCHAR(128) NOT NULL,
+			scopes_json TEXT NOT NULL,
+			enabled INT NOT NULL DEFAULT 1,
+			created_at VARCHAR(64) NOT NULL,
+			last_used_at VARCHAR(64),
+			usage_count INT NOT NULL DEFAULT 0
+		)`,
+		`CREATE TABLE IF NOT EXISTS webhooks (
+			id VARCHAR(64) PRIMARY KEY,
+			name VARCHAR(255) NOT NULL,
+			url VARCHAR(512) NOT NULL,
+			secret VARCHAR(128) NOT NULL,
+			secret_hint VARCHAR(128) NOT NULL,
+			events_json TEXT NOT NULL,
+			enabled INT NOT NULL DEFAULT 1,
+			last_triggered_at VARCHAR(64),
+			last_status_code INT,
+			failure_count INT NOT NULL DEFAULT 0,
+			created_at VARCHAR(64) NOT NULL
 		)`,
 	}
 

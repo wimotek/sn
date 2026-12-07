@@ -22,6 +22,8 @@ FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS go-builder
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 ARG GIT_SHA=dev
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
 
 WORKDIR /build
 
@@ -45,7 +47,7 @@ RUN go mod tidy && \
 # ==============================================================================
 FROM alpine:3.21 AS runtime
 
-RUN apk add --no-cache ca-certificates tzdata openssl && \
+RUN apk add --no-cache ca-certificates tzdata && \
     addgroup -g 10001 -S sn && \
     adduser -u 10001 -S -G sn -h /app -s /sbin/nologin sn && \
     mkdir -p /app /data /data/backups /data/certs /certs && \
@@ -56,7 +58,6 @@ RUN apk add --no-cache ca-certificates tzdata openssl && \
 WORKDIR /app
 
 COPY --from=go-builder /out/sn /app/sn
-COPY --chmod=755 docker/entrypoint.sh /app/entrypoint.sh
 
 USER 10001:10001
 
@@ -72,5 +73,7 @@ EXPOSE 8080 8443
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- --no-check-certificate https://127.0.0.1:8443/healthz || wget -qO- http://127.0.0.1:8080/healthz || exit 1
 
-ENTRYPOINT ["/app/entrypoint.sh"]
-CMD ["/app/sn"]
+# 静态二进制直接作为 PID 1。TLS 证书发现与自签生成已内聚到 Go 程序
+# (internal/config/tls.go)，不再需要 shell entrypoint / openssl，也规避了
+# Windows CRLF 脚本导致 "exec /app/entrypoint.sh: no such file or directory"。
+ENTRYPOINT ["/app/sn"]

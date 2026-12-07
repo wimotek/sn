@@ -1,0 +1,13 @@
+# 构建上下文瘦身，并防止宿主的 Windows 平台依赖污染容器：
+# Stage 1 先 npm ci 安装 Linux 依赖，随后 `COPY web/ ./` 会把宿主的
+# web/node_modules 覆盖进去，导致 esbuild 等平台二进制无法执行、构建失败。
+.git/
+.gitignore
+.gitattributes
+.workbuddy/
+.sn-test-data/
+data/
+certs/
+**/node_modules/
+web/dist/
+*.log
