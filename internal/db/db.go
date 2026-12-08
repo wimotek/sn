@@ -276,6 +276,18 @@ func (s *Store) Migrate(ctx context.Context) error {
 			failure_count INT NOT NULL DEFAULT 0,
 			created_at VARCHAR(64) NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS user_oauth_identities (
+			id VARCHAR(64) PRIMARY KEY,
+			user_id VARCHAR(64) NOT NULL,
+			provider VARCHAR(64) NOT NULL,
+			provider_sub VARCHAR(255) NOT NULL,
+			email VARCHAR(255) NOT NULL DEFAULT '',
+			linked_at VARCHAR(64) NOT NULL
+		)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_oauth_identities_provider_sub
+			ON user_oauth_identities(provider, provider_sub)`,
+		`CREATE INDEX IF NOT EXISTS idx_oauth_identities_user_id
+			ON user_oauth_identities(user_id)`,
 	}
 
 	for _, stmt := range stmts {

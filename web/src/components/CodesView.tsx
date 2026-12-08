@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Download,
@@ -20,7 +20,7 @@ import type {
   SerialCodeRecord,
 } from '../core/types';
 import { useT } from '../i18n/translations';
-import { apiFetch, downloadBlob } from '../lib/api';
+import { ApiError, apiFetch, downloadBlob } from '../lib/api';
 import { useToast } from './ToastProvider';
 
 interface CodeDetailResponse {
@@ -38,9 +38,16 @@ export function CodesView({ lang }: { lang: Language }) {
   const [codes, setCodes] = useState<SerialCodeRecord[]>([]);
   const [batches, setBatches] = useState<ProductBatch[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  // Guards against request storms: a failed request used to re-trigger itself
+  // endlessly (toast context value was unstable), producing "×8" style noise.
+  const requestSeqRef = useRef(0);
+  const lastErrorAtRef = useRef(0);
 
   // Filters & Selection
   const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [batchFilter, setBatchFilter] = useState('all');
   const [riskOnly, setRiskOnly] = useState(false);
@@ -72,26 +79,55 @@ export function CodesView({ lang }: { lang: Language }) {
   const [epcisLoc, setEpcisLoc] = useState('Shanghai Flagship Store');
   const [epcisNote, setEpcisNote] = useState('');
 
+  // Debounce the free-text search so typing N characters does not fire N
+  // requests (and N identical error toasts when the backend is unavailable).
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 300);
+    return () => window.clearTimeout(timer);
+  }, [query]);
+
   const loadCodes = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     setLoading(true);
     try {
       const params = new URLSearchParams();
       if (statusFilter !== 'all') params.set('status', statusFilter);
       if (batchFilter !== 'all') params.set('batchNo', batchFilter);
       if (riskOnly) params.set('riskOnly', 'true');
-      if (query.trim()) params.set('q', query.trim());
+      if (debouncedQuery) params.set('q', debouncedQuery);
 
       const res = await apiFetch<{ batches: ProductBatch[]; codes: SerialCodeRecord[] }>(
         `/api/codes?${params.toString()}`
       );
-      setCodes(res.codes);
-      setBatches(res.batches);
+      // Ignore a superseded response (filters changed while in flight).
+      if (seq !== requestSeqRef.current) return;
+      setCodes(Array.isArray(res?.codes) ? res.codes : []);
+      setBatches(Array.isArray(res?.batches) ? res.batches : []);
+      setLoadError(null);
     } catch (err: any) {
-      toast.error(err.message || 'Failed to load codes');
+      if (seq !== requestSeqRef.current) return;
+      const isZh = lang === 'zh-CN';
+      let reason = String(err?.message || 'Network error');
+      if (err instanceof ApiError && err.status === 401) {
+        reason = isZh ? '登录状态已失效，请重新登录' : 'Session expired, please sign in again';
+      } else if (err instanceof ApiError && err.status >= 500) {
+        reason = isZh ? `服务端异常 (HTTP ${err.status})` : `Server error (HTTP ${err.status})`;
+      }
+      const message = isZh ? `加载防伪码失败：${reason}` : `Failed to load codes: ${reason}`;
+      setCodes([]);
+      setBatches([]);
+      setLoadError(message);
+      // One toast per failure burst; ToastProvider already dedupes identical
+      // messages, this guard additionally suppresses rapid re-fires.
+      const now = Date.now();
+      if (now - lastErrorAtRef.current > 4000) {
+        lastErrorAtRef.current = now;
+        toast.error(message);
+      }
     } finally {
-      setLoading(false);
+      if (seq === requestSeqRef.current) setLoading(false);
     }
-  }, [statusFilter, batchFilter, riskOnly, query, toast]);
+  }, [statusFilter, batchFilter, riskOnly, debouncedQuery, lang, toast]);
 
   useEffect(() => {
     void loadCodes();
@@ -667,6 +703,19 @@ export function CodesView({ lang }: { lang: Language }) {
                 <tr>
                   <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
                     {t('loading')}
+                  </td>
+                </tr>
+              ) : loadError ? (
+                <tr>
+                  <td colSpan={7} className="px-4 py-8 text-center">
+                    <div className="text-rose-600 dark:text-rose-400">{loadError}</div>
+                    <button
+                      type="button"
+                      onClick={() => void loadCodes()}
+                      className="mt-3 inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+                    >
+                      {lang === 'zh-CN' ? '重新加载' : 'Retry'}
+                    </button>
                   </td>
                 </tr>
               ) : codes.length === 0 ? (

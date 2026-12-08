@@ -7,15 +7,51 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 )
 
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+// envBoolOverride returns (value, true) only when the variable is explicitly
+// set. Deployment env is authoritative for these two behaviour toggles; when
+// unset, config.json (admin UI) wins.
+func envBoolOverride(key string) (bool, bool) {
+	raw, ok := os.LookupEnv(key)
+	if !ok {
+		return false, false
+	}
+	v, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, false
+	}
+	return v, true
+}
+
+func envBoolOr(key string, fallback bool) bool {
+	if v, ok := envBoolOverride(key); ok {
+		return v
+	}
+	return fallback
+}
+
+// OAuthConfig exposes exactly 4 admin-configurable parameters (plus the
+// first-time-user registration toggle). All endpoints are auto-discovered from
+// OAUTH_ISSUER's /.well-known/openid-configuration - never configured by hand.
 type OAuthConfig struct {
-	WimotekEnabled    bool   `json:"wimotekEnabled"`
-	IssuerURL         string `json:"issuerUrl"`
-	ClientID          string `json:"clientId"`
-	ClientSecret      string `json:"clientSecret,omitempty"`
-	RedirectURI       string `json:"redirectUri"`
+	WimotekEnabled           bool   `json:"wimotekEnabled"`
+	IssuerURL                string `json:"issuerUrl"`
+	ClientID                 string `json:"clientId"`
+	RedirectURI              string `json:"redirectUri"`
+	AllowNewUserRegistration bool   `json:"allowNewUserRegistration"`
+	// Server-side only. Never persisted to config.json and never sent to the browser.
+	ClientSecret      string `json:"-"`
 	Scopes            string `json:"scopes"`
 	AutoProvisionRole string `json:"autoProvisionRole"`
 }
@@ -79,10 +115,14 @@ func (m *Manager) defaultConfig() Config {
 		SessionSecret:         randomHex(32),
 		CodeHMACKey:           randomHex(32),
 		OAuth: OAuthConfig{
-			WimotekEnabled:    false,
-			IssuerURL:         "https://auth.wimotek.com",
-			Scopes:            "openid profile email",
-			AutoProvisionRole: "viewer",
+			WimotekEnabled:           envBoolOr("OAUTH_ENABLED", false),
+			IssuerURL:                envOr("OAUTH_ISSUER", "https://auth.wimotek.com"),
+			ClientID:                 envOr("OAUTH_CLIENT_ID", "wimotek_66d7fde97312"),
+			RedirectURI:              envOr("OAUTH_REDIRECT_URI", "https://verify.sn.cn/auth/callback"),
+			AllowNewUserRegistration: envBoolOr("OAUTH_ALLOW_REGISTRATION", true),
+			ClientSecret:             os.Getenv("OAUTH_CLIENT_SECRET"),
+			Scopes:                   "openid profile email",
+			AutoProvisionRole:        "viewer",
 		},
 	}
 }
@@ -116,11 +156,42 @@ func (m *Manager) load() error {
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return err
 	}
+	// Detect whether the new toggle was present in the on-disk config;
+	// legacy configs must keep the "default ON" behaviour.
+	var probe struct {
+		OAuth struct {
+			AllowNewUserRegistration *bool `json:"allowNewUserRegistration"`
+		} `json:"oauth"`
+	}
+	_ = json.Unmarshal(raw, &probe)
+	if probe.OAuth.AllowNewUserRegistration == nil {
+		loaded.OAuth.AllowNewUserRegistration = true
+	}
+	// Deployment environment is authoritative for these two behaviour toggles
+	// when explicitly set; otherwise the admin UI (config.json) wins.
+	if v, ok := envBoolOverride("OAUTH_ENABLED"); ok {
+		loaded.OAuth.WimotekEnabled = v
+	}
+	if v, ok := envBoolOverride("OAUTH_ALLOW_REGISTRATION"); ok {
+		loaded.OAuth.AllowNewUserRegistration = v
+	}
 	if loaded.SessionSecret == "" {
 		loaded.SessionSecret = randomHex(32)
 	}
 	if loaded.CodeHMACKey == "" {
 		loaded.CodeHMACKey = randomHex(32)
+	}
+	// The client secret is ALWAYS sourced from the server environment,
+	// never from config.json (which may be world-readable in a container).
+	loaded.OAuth.ClientSecret = os.Getenv("OAUTH_CLIENT_SECRET")
+	if loaded.OAuth.IssuerURL == "" {
+		loaded.OAuth.IssuerURL = envOr("OAUTH_ISSUER", "https://auth.wimotek.com")
+	}
+	if loaded.OAuth.ClientID == "" {
+		loaded.OAuth.ClientID = envOr("OAUTH_CLIENT_ID", "wimotek_66d7fde97312")
+	}
+	if loaded.OAuth.RedirectURI == "" {
+		loaded.OAuth.RedirectURI = envOr("OAUTH_REDIRECT_URI", "https://verify.sn.cn/auth/callback")
 	}
 	m.mu.Lock()
 	m.cfg = loaded

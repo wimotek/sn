@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Lock, Plus, Shield, Trash2, Unlock, UserCheck, X } from 'lucide-react';
+import { Lock, Plus, Shield, Trash2, Unlink, Unlock, UserCheck, X } from 'lucide-react';
 import { ROLE_PERMISSIONS, type Language, type Permission, type RoleName, type UserAccount } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
@@ -132,6 +132,20 @@ export function UsersView({
     try {
       await apiFetch(`/api/users/${user.id}`, { method: 'DELETE' });
       toast.success(lang === 'zh-CN' ? `已删除用户 ${user.username}` : `Deleted ${user.username}`);
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    }
+  };
+
+  /** Admin unlink of a bound OIDC identity (backend refuses sole-login-method removal). */
+  const handleUnlink = async (user: UserAccount, identityId: string) => {
+    try {
+      await apiFetch(
+        `/api/users/${encodeURIComponent(user.id)}/oauth-identities/${encodeURIComponent(identityId)}`,
+        { method: 'DELETE' }
+      );
+      toast.success(lang === 'zh-CN' ? '已解绑统一身份' : 'OIDC identity unlinked');
       await load();
     } catch (err: any) {
       toast.error(err.message);
@@ -352,8 +366,48 @@ export function UsersView({
                       </div>
                       <div className="text-[11px] text-slate-500">{u.email}</div>
                     </td>
-                    <td className="px-3 py-3 font-mono text-slate-600 dark:text-slate-300">
-                      {u.provider === 'wimotek_oauth' ? 'Wimotek OAuth' : 'Local Scrypt'}
+                    <td className="px-3 py-3">
+                      <div className="font-mono text-slate-600 dark:text-slate-300">
+                        {u.provider === 'wimotek_oauth' ? 'Wimotek OAuth' : 'Local Scrypt'}
+                      </div>
+                      {(u.oauthIdentities ?? []).length > 0 && (
+                        <div className="mt-1.5 space-y-1">
+                          {(u.oauthIdentities ?? []).map((identity) => {
+                            const sole =
+                              !u.hasLocalPassword && (u.oauthIdentities ?? []).length === 1;
+                            return (
+                              <div key={identity.id} className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                                  {identity.provider}:{identity.providerSub.slice(0, 10)}…
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={sole}
+                                  title={
+                                    sole
+                                      ? lang === 'zh-CN'
+                                        ? '该账号唯一的登录方式，禁止解绑；请先设置本地密码'
+                                        : 'Sole remaining login method; set a local password first'
+                                      : lang === 'zh-CN'
+                                        ? '解绑后该身份再次登录将走当前注册开关'
+                                        : 'After unlinking, next OIDC login follows the registration toggle'
+                                  }
+                                  onClick={() => void handleUnlink(u, identity.id)}
+                                  className="inline-flex items-center gap-1 rounded border border-slate-200 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:border-rose-300 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"
+                                >
+                                  <Unlink className="h-3 w-3" />
+                                  {lang === 'zh-CN' ? '解绑' : 'Unlink'}
+                                </button>
+                              </div>
+                            );
+                          })}
+                          {!u.hasLocalPassword && (u.oauthIdentities ?? []).length === 1 && (
+                            <p className="text-[10px] text-amber-600 dark:text-amber-400">
+                              {lang === 'zh-CN' ? '唯一登录方式，已锁定解绑' : 'Sole login method — unlink locked'}
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-3 font-mono text-slate-700 dark:text-slate-300 tabular-nums">
                       {u.role} · {u.permissions.length} perms

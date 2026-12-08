@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react';
 import type { ToastItem, ToastType } from '../core/types';
 
@@ -57,14 +57,20 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     });
   }, []);
 
-  const value: ToastContextValue = {
-    notify,
-    success: useCallback((msg: string) => notify('success', msg), [notify]),
-    error: useCallback((msg: string) => notify('error', msg), [notify]),
-    warning: useCallback((msg: string) => notify('warning', msg), [notify]),
-    info: useCallback((msg: string) => notify('info', msg), [notify]),
-    dismiss,
-  };
+  // Stable shortcuts. These must NOT be recreated on every provider render.
+  const success = useCallback((msg: string) => notify('success', msg), [notify]);
+  const error = useCallback((msg: string) => notify('error', msg), [notify]);
+  const warning = useCallback((msg: string) => notify('warning', msg), [notify]);
+  const info = useCallback((msg: string) => notify('info', msg), [notify]);
+
+  // IMPORTANT: keep the context value referentially stable.
+  // Many views put `toast` into useCallback/useEffect dependency arrays; an
+  // unstable value makes their loaders re-run on every toast (endless retry
+  // loop + dedupe counter growth, e.g. "failed to load codes ×8").
+  const value = useMemo<ToastContextValue>(
+    () => ({ notify, success, error, warning, info, dismiss }),
+    [notify, success, error, warning, info, dismiss]
+  );
 
   return (
     <ToastContext.Provider value={value}>

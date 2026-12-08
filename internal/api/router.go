@@ -19,12 +19,12 @@ import (
 )
 
 type Server struct {
-	cfgMgr  *config.Manager
-	mu      sync.RWMutex
-	store   *db.Store
-	cache   *cache.Cache
-	spa     http.Handler
-	commit  string
+	cfgMgr *config.Manager
+	mu     sync.RWMutex
+	store  *db.Store
+	cache  *cache.Cache
+	spa    http.Handler
+	commit string
 }
 
 func NewServer(cfgMgr *config.Manager, spa http.Handler, commit string) (*Server, error) {
@@ -133,12 +133,25 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("GET /01/{gtin}/21/{serial}", s.handleGS1Resolver)
 	mux.HandleFunc("POST /api/mcp", s.handleMCP)
 
-	// Authentication & session
+	// Authentication & session. Local credentials stay intact; Unified SSO
+	// (OIDC 1.0 Authorization Code + PKCE S256) is layered on top via /login.
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
-	mux.HandleFunc("POST /api/auth/wimotek/login", s.handleWimotekLogin)
-	mux.HandleFunc("GET /api/auth/me", s.requireAuth(s.handleMe))
-	mux.HandleFunc("POST /api/auth/logout", s.requireAuth(s.handleLogout))
+
+	// Unified SSO relying-party. Every handler emits no-store and bypasses CDN
+	// caching. The session token only ever lives in JS memory; the exchange
+	// cookie is httpOnly and single-use.
+	mux.HandleFunc("GET /login", s.handleRPLogin)
+	mux.HandleFunc("GET /auth/callback", s.handleRPCallback)
+	mux.HandleFunc("POST /api/auth/sso/exchange", s.handleRPExchange)
+	mux.HandleFunc("GET /api/auth/sso/pending", s.handleRPPending)
+	mux.HandleFunc("POST /api/auth/sso/bind", s.handleRPBind)
+	mux.HandleFunc("POST /api/auth/sso/register", s.handleRPRegister)
+	mux.HandleFunc("GET /api/auth/sso/discovery", s.handleRPDiscovery)
+	mux.HandleFunc("POST /api/auth/wimotek/login", s.handleRPLegacyLogin)
+	mux.HandleFunc("GET /api/auth/me", s.handleRPAuthMe)
+	mux.HandleFunc("POST /api/auth/logout", s.handleRPLogout)
+	mux.HandleFunc("GET /logout", s.handleRPSLO)
 
 	// Dashboard analytics
 	mux.HandleFunc("GET /api/dashboard/stats", s.chainPerm("dashboard:read", s.handleDashboardStats))
@@ -159,7 +172,8 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/risk/rate-limit/reset", s.chainPerm("risk:manage", s.handleRiskRateLimitReset))
 
 	// Users & RBAC
-	mux.HandleFunc("GET /api/users", s.chainPerm("users:read", s.handleListUsers))
+	mux.HandleFunc("GET /api/users", s.handleRPUsers)
+	mux.HandleFunc("DELETE /api/users/{id}/oauth-identities/{identityId}", s.handleRPUnlink)
 	mux.HandleFunc("POST /api/users", s.chainPerm("users:manage", s.handleCreateUser))
 	mux.HandleFunc("PATCH /api/users/{id}", s.chainPerm("users:manage", s.handleUpdateUser))
 	mux.HandleFunc("DELETE /api/users/{id}", s.chainPerm("users:manage", s.handleDeleteUser))
@@ -202,12 +216,12 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Get()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"initialized":     s.cfgMgr.IsInitialized(),
-		"simulationMode":  true,
-		"siteName":        cfg.SiteName,
-		"issuerUrl":       cfg.IssuerURL,
+		"initialized":       s.cfgMgr.IsInitialized(),
+		"simulationMode":    true,
+		"siteName":          cfg.SiteName,
+		"issuerUrl":         cfg.IssuerURL,
 		"allowRegistration": cfg.AllowRegistration,
-		"wimotekEnabled":  cfg.OAuth.WimotekEnabled,
+		"wimotekEnabled":    cfg.OAuth.WimotekEnabled,
 		"geoPresets": []map[string]string{
 			{"ip": "116.228.89.14", "label": "CN / Shanghai"},
 			{"ip": "1.2.4.8", "label": "US / San Jose"},
@@ -215,10 +229,10 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			{"ip": "1.1.1.1", "label": "SG / Singapore"},
 		},
 		"demoSamples": map[string]any{
-			"freshGenuine": nil,
-			"repeatRisk":   nil,
-			"unactivated":  nil,
-			"revoked":      nil,
+			"freshGenuine":  nil,
+			"repeatRisk":    nil,
+			"unactivated":   nil,
+			"revoked":       nil,
 			"forgedExample": "SN-FAKE-0000-0000-00",
 		},
 	})

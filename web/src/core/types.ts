@@ -184,6 +184,20 @@ export interface UserAccount {
   provider: 'local' | 'wimotek_oauth';
   createdAt: string;
   lastLoginAt: string | null;
+  /** Bound external identities (used by Admin User Management for unlink). */
+  oauthIdentities?: OAuthIdentity[];
+  /** Whether the account still has a usable local password (unlink lockout guard). */
+  hasLocalPassword?: boolean;
+}
+
+/** user_oauth_identities row: uniquely binds an IdP subject to a local account. */
+export interface OAuthIdentity {
+  id: string;
+  userId: string;
+  provider: string;
+  providerSub: string;
+  email: string;
+  linkedAt: string;
 }
 
 export interface AuditLogEntry {
@@ -246,10 +260,14 @@ export interface ApiKeyRecord {
 
 export interface OAuthSettings {
   wimotekEnabled: boolean;
+  /** 4 configurable parameters (client secret is server-side only). */
   issuerUrl: string;
   clientId: string;
   hasClientSecret: boolean;
   redirectUri: string;
+  /** Admin toggle: allow first-time OIDC users to register a new local account. Default ON. */
+  allowNewUserRegistration: boolean;
+  /** Legacy fields kept for state compatibility; no longer admin-editable. */
   scopes: string;
   autoProvisionRole: RoleName;
 }

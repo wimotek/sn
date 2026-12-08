@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
   Clock,
-  Globe,
   LogOut,
   Menu,
   Moon,
@@ -23,6 +22,7 @@ import { AuditTasksView } from './components/AuditTasksView';
 import { CodesView } from './components/CodesView';
 import { DashboardView } from './components/DashboardView';
 import { IntegrationsView } from './components/IntegrationsView';
+import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { PublicGateway } from './components/PublicGateway';
 import { RiskCenterView } from './components/RiskCenterView';
 import { SettingsView } from './components/SettingsView';
@@ -39,6 +39,12 @@ interface BootstrapData {
   issuerUrl: string;
   allowRegistration: boolean;
   wimotekEnabled: boolean;
+  oauth?: {
+    enabled: boolean;
+    issuer: string;
+    clientId: string;
+    allowNewUserRegistration: boolean;
+  };
   geoPresets: Array<{ ip: string; label: string }>;
   demoSamples: {
     freshGenuine: string | null;
@@ -67,6 +73,7 @@ function AppInner() {
   const [activeNav, setActiveNav] = useState<NavKey>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [initialVerifyCode, setInitialVerifyCode] = useState<string | undefined>(undefined);
+  const [ssoPending, setSsoPending] = useState<{ ticket: string; returnTo: string } | null>(null);
 
   const t = useT(lang);
   const toast = useToast();
@@ -97,20 +104,69 @@ function AppInner() {
     const params = new URLSearchParams(window.location.search);
     const verifyParam = params.get('verify');
     if (verifyParam) setInitialVerifyCode(verifyParam);
+    const stripSsoParams = () => {
+      const url = new URL(window.location.href);
+      for (const key of ['sso', 'ticket', 'returnTo', 'code', 'state', 'error', 'error_description']) {
+        url.searchParams.delete(key);
+      }
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+    };
 
-    void fetchBootstrap();
-  }, [fetchBootstrap]);
+    void (async () => {
+      const data = await fetchBootstrap();
+      if (!data) return;
+
+      // OIDC callback finished: exchange the one-time httpOnly cookie for a
+      // local session token. The token only ever lives in JS memory.
+      if (params.get('sso') === 'ok') {
+        try {
+          const res = await fetch('/api/auth/sso/exchange', {
+            method: 'POST',
+            credentials: 'include',
+          });
+          const payload = await res.json();
+          if (res.ok && payload.token) {
+            setAuthToken(payload.token);
+            setUser(payload.user);
+            toast.success('统一身份认证成功 / Signed in with Unified SSO');
+          } else {
+            toast.error(payload.error || 'SSO session exchange failed');
+          }
+        } catch {
+          toast.error('SSO session exchange failed / 统一身份认证会话交换失败');
+        }
+        stripSsoParams();
+        return;
+      }
+
+      // First-time OIDC identity: show bind / register UI on the local login page.
+      if (params.get('sso') === 'pending' && params.get('ticket')) {
+        setSsoPending({ ticket: params.get('ticket')!, returnTo: params.get('returnTo') || '/' });
+        stripSsoParams();
+        return;
+      }
+
+    })();
+  }, [fetchBootstrap, toast]);
 
   const handleLogout = async () => {
+    let logoutUrl: string | null = null;
     try {
-      await apiFetch('/api/auth/logout', { method: 'POST' });
+      const res = await apiFetch<{ ok: boolean; logoutUrl: string | null }>('/api/auth/logout', {
+        method: 'POST',
+      });
+      logoutUrl = res.logoutUrl ?? null;
     } catch {
-      // Ignore network errors on sign out
+      // Local sign-out must still succeed when the IdP is unreachable.
     }
     setAuthToken(null);
     setUser(null);
+    setSsoPending(null);
     setActiveNav('dashboard');
     toast.info(lang === 'zh-CN' ? '已安全退出登录' : 'Signed out');
+    // Single Logout: terminate the IdP browser session as well, preventing
+    // silent auto-relogin on the next /login visit.
+    if (logoutUrl) window.location.assign(logoutUrl);
   };
 
   if (!bootstrap) {
@@ -172,6 +228,14 @@ function AppInner() {
           setTheme={setTheme}
           allowRegistration={bootstrap.allowRegistration}
           wimotekEnabled={bootstrap.wimotekEnabled}
+          oauth={bootstrap.oauth}
+          ssoPending={ssoPending}
+          onSsoResolved={(token, u) => {
+            setAuthToken(token);
+            setUser(u);
+            setSsoPending(null);
+          }}
+          onSsoCancel={() => setSsoPending(null)}
           initialVerifyCode={initialVerifyCode}
           demoSamples={bootstrap.demoSamples}
           onAuthenticated={(u) => setUser(u)}
@@ -320,23 +384,7 @@ function AppInner() {
             </div>
 
             <div className="flex items-center gap-2 shrink-0">
-              <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
-                <Globe className="mx-1.5 hidden h-3.5 w-3.5 text-slate-400 sm:block" aria-hidden="true" />
-                {(['zh-CN', 'en-US', 'ja-JP'] as Language[]).map((l) => (
-                  <button
-                    key={l}
-                    type="button"
-                    onClick={() => setLang(l)}
-                    className={`rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-                      lang === l
-                        ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
-                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
-                    }`}
-                  >
-                    {l === 'zh-CN' ? '中文' : l === 'en-US' ? 'EN' : '日本語'}
-                  </button>
-                ))}
-              </div>
+              <LanguageSwitcher lang={lang} setLang={setLang} />
 
               <button
                 type="button"

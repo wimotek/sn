@@ -135,3 +135,43 @@ func (c *Cache) Close() error {
 	}
 	return nil
 }
+
+// Take atomically reads and deletes a cached value, providing the single-use
+// semantics required by OIDC login transactions, pending profiles and one-time
+// exchange tickets. Redis uses GETDEL; the SQL fallback wraps SELECT + DELETE
+// in a transaction so a value can never be consumed twice.
+func (c *Cache) Take(ctx context.Context, key string) (string, bool) {
+	if !c.IsFallbackActive() {
+		val, err := c.rdb.GetDel(ctx, key).Result()
+		if err == nil {
+			return val, true
+		}
+		if err != redis.Nil {
+			c.tripFallback()
+		}
+	}
+	if c.sqlDB == nil {
+		return "", false
+	}
+	tx, err := c.sqlDB.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false
+	}
+	defer tx.Rollback()
+	var val string
+	var exp int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT cache_value, expires_at FROM sql_cache WHERE cache_key = ?`, key).Scan(&val, &exp); err != nil {
+		return "", false
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM sql_cache WHERE cache_key = ?`, key); err != nil {
+		return "", false
+	}
+	if err := tx.Commit(); err != nil {
+		return "", false
+	}
+	if time.Now().Unix() > exp {
+		return "", false
+	}
+	return val, true
+}

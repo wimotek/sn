@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Globe, KeyRound, Moon, QrCode, Search, ShieldCheck, Sun } from 'lucide-react';
+import { KeyRound, Moon, QrCode, Search, ShieldCheck, Sun } from 'lucide-react';
 import type { Language, ThemeMode, UserAccount, VerifyResponse } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch, setAuthToken } from '../lib/api';
+import { LanguageSwitcher } from './LanguageSwitcher';
+import { SsoLinkCard } from './SsoLinkCard';
 import { useToast } from './ToastProvider';
 import { VerifyResultCard } from './VerifyResultCard';
 
@@ -13,6 +15,15 @@ interface PublicGatewayProps {
   setTheme: (t: ThemeMode) => void;
   allowRegistration: boolean;
   wimotekEnabled: boolean;
+  oauth?: {
+    enabled: boolean;
+    issuer: string;
+    clientId: string;
+    allowNewUserRegistration: boolean;
+  };
+  ssoPending?: { ticket: string; returnTo: string } | null;
+  onSsoResolved?: (token: string, user: UserAccount) => void;
+  onSsoCancel?: () => void;
   initialVerifyCode?: string;
   demoSamples: {
     freshGenuine: string | null;
@@ -31,6 +42,10 @@ export function PublicGateway({
   setTheme,
   allowRegistration,
   wimotekEnabled,
+  oauth,
+  ssoPending,
+  onSsoResolved,
+  onSsoCancel,
   initialVerifyCode,
   demoSamples,
   onAuthenticated,
@@ -110,21 +125,21 @@ export function PublicGateway({
     }
   };
 
-  const handleWimotekLogin = async () => {
-    setAuthError(null);
-    setAuthLoading(true);
-    try {
-      const res = await apiFetch<{ token: string; user: UserAccount }>('/api/auth/wimotek/login', {
-        method: 'POST',
-      });
-      setAuthToken(res.token);
-      onAuthenticated(res.user);
-      toast.success(`Wimotek OAuth · ${res.user.displayName}`);
-    } catch (err: any) {
-      setAuthError(err.message || 'Wimotek OAuth sign-in failed');
-    } finally {
-      setAuthLoading(false);
+  /**
+   * Unified SSO starts at the server-side /login endpoint, which performs OIDC
+   * discovery + PKCE S256. Only a validated relative returnTo is forwarded;
+   * the server validates it again (rejects //, schemes, backslashes, CRLF).
+   */
+  const startSso = (prompt?: 'login') => {
+    const raw = `${window.location.pathname}${window.location.search}`;
+    const returnTo = raw.startsWith('/') && !raw.startsWith('//') ? raw : '/';
+    const params = new URLSearchParams({ returnTo });
+    // prompt=login / max_age=0 forces fresh authentication (switch account).
+    if (prompt) {
+      params.set('prompt', prompt);
+      params.set('max_age', '0');
     }
+    window.location.assign(`/login?${params.toString()}`);
   };
 
   const sampleButtons = [
@@ -148,23 +163,7 @@ export function PublicGateway({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <div className="flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
-              <Globe className="mx-2 h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-              {(['zh-CN', 'en-US', 'ja-JP'] as Language[]).map((l) => (
-                <button
-                  key={l}
-                  type="button"
-                  onClick={() => setLang(l)}
-                  className={`rounded-md px-2 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-                    lang === l
-                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
-                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-200'
-                  }`}
-                >
-                  {l === 'zh-CN' ? '中文' : l === 'en-US' ? 'EN' : '日本語'}
-                </button>
-              ))}
-            </div>
+            <LanguageSwitcher lang={lang} setLang={setLang} />
 
             <button
               type="button"
@@ -292,8 +291,17 @@ export function PublicGateway({
           )}
         </section>
 
-        {/* Right 5 cols: Enterprise Console Sign-In */}
+        {/* Right 5 cols: local sign-in, or first-time OIDC identity linking */}
         <section className="lg:col-span-5">
+          {ssoPending && onSsoResolved && onSsoCancel ? (
+            <SsoLinkCard
+              lang={lang}
+              ticket={ssoPending.ticket}
+              returnTo={ssoPending.returnTo}
+              onResolved={onSsoResolved}
+              onCancel={onSsoCancel}
+            />
+          ) : (
           <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 sm:p-8">
             <div className="mb-6 flex items-center justify-between">
               <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
@@ -385,12 +393,27 @@ export function PublicGateway({
                 <button
                   type="button"
                   disabled={authLoading}
-                  onClick={handleWimotekLogin}
+                  onClick={() => startSso()}
                   className="ergo-input inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-800 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
                 >
                   <KeyRound className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-                  <span>{t('wimotekLoginBtn')}</span>
+                  <span>{lang === 'zh-CN' ? '使用统一 SSO 登录' : 'Sign in with Unified SSO'}</span>
                 </button>
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="break-all font-mono">{oauth?.issuer || 'https://auth.wimotek.com'}</span>
+                  <button
+                    type="button"
+                    onClick={() => startSso('login')}
+                    className="font-medium text-blue-700 hover:underline dark:text-blue-400"
+                  >
+                    {lang === 'zh-CN' ? '使用其他账号 / 强制重新认证' : 'Switch account / force re-auth'}
+                  </button>
+                </div>
+                <p className="mt-2 text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+                  {lang === 'zh-CN'
+                    ? '本地账号密码登录保留不变；首次 SSO 登录需绑定已有本地账号或注册新账号。'
+                    : 'Local password sign-in stays available. First-time SSO users bind an existing account or register a new one.'}
+                </p>
               </div>
             )}
 
@@ -411,6 +434,7 @@ export function PublicGateway({
               )}
             </div>
           </div>
+          )}
         </section>
       </main>
     </div>

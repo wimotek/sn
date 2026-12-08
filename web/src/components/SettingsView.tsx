@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Save } from 'lucide-react';
-import type { Language, RoleName, SystemSettings } from '../core/types';
+import type { Language, SystemSettings } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import { useToast } from './ToastProvider';
@@ -17,6 +17,14 @@ export function SettingsView({
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [clientSecretDraft, setClientSecretDraft] = useState('');
   const [saving, setSaving] = useState(false);
+  const [discovery, setDiscovery] = useState<{
+    ok: boolean;
+    issuer?: string;
+    endpoints?: Record<string, string | null>;
+    pkce?: boolean;
+    idTokenAlgs?: string[];
+    error?: string;
+  } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -27,9 +35,26 @@ export function SettingsView({
     }
   }, [toast]);
 
+  const loadDiscovery = useCallback(async () => {
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        issuer?: string;
+        endpoints?: Record<string, string | null>;
+        pkce?: boolean;
+        idTokenAlgs?: string[];
+        error?: string;
+      }>('/api/auth/sso/discovery');
+      setDiscovery(res);
+    } catch (err: any) {
+      setDiscovery({ ok: false, error: err?.message || 'Discovery unavailable' });
+    }
+  }, []);
+
   useEffect(() => {
     void load();
-  }, [load]);
+    void loadDiscovery();
+  }, [load, loadDiscovery]);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,6 +74,7 @@ export function SettingsView({
       setSettings(res.settings);
       setClientSecretDraft('');
       onSettingsUpdated(res.settings);
+      void loadDiscovery();
       toast.success(lang === 'zh-CN' ? '系统配置已保存并生效' : 'System settings saved');
     } catch (err: any) {
       toast.error(err.message);
@@ -240,6 +266,11 @@ export function SettingsView({
         <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
           {lang === 'zh-CN' ? 'Wimotek / OAuth2 & OIDC 登录集成' : 'Wimotek / OAuth2 & OIDC SSO'}
         </h2>
+        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          {lang === 'zh-CN'
+            ? '仅 4 项可配置（Issuer / Client ID / Client Secret / Redirect URI）。授权、令牌、用户信息、JWKS 与登出端点全部由 /.well-known/openid-configuration 自动发现，无需手工填写。授权码 + PKCE S256 + RS256 验签。'
+            : 'Only 4 parameters are configurable. Authorize / token / userinfo / JWKS / end-session endpoints are auto-discovered from /.well-known/openid-configuration. Authorization Code + PKCE S256 + RS256.'}
+        </p>
 
         <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
           <input
@@ -255,6 +286,28 @@ export function SettingsView({
           />
           <span>{lang === 'zh-CN' ? '启用 Wimotek OAuth 单点登录' : 'Enable Wimotek OAuth Login'}</span>
         </label>
+
+        <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
+          <input
+            type="checkbox"
+            checked={settings.oauth.allowNewUserRegistration !== false}
+            onChange={(e) =>
+              setSettings({
+                ...settings,
+                oauth: { ...settings.oauth, allowNewUserRegistration: e.target.checked },
+              })
+            }
+            className="h-4 w-4 rounded border-slate-300 text-blue-600"
+          />
+          <span>
+            {lang === 'zh-CN' ? '允许首次 SSO 用户注册新账号（默认开启）' : 'Allow new user registration (default ON)'}
+          </span>
+        </label>
+        <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+          {lang === 'zh-CN'
+            ? '关闭后，首次 SSO 用户只能绑定已有本地账号；后端注册接口强制返回 403，无法通过界面绕过。新账号固定为 viewer 非管理员角色。'
+            : 'When OFF, first-time OIDC users can only bind an existing local account; the backend registration endpoint returns 403. New accounts always get the non-admin viewer role.'}
+        </p>
 
         <div className="space-y-4">
           <div className="space-y-1">
@@ -308,25 +361,60 @@ export function SettingsView({
           </div>
 
           <div className="space-y-1">
-            <label htmlFor="oauth-role" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-              {lang === 'zh-CN' ? '首次 OAuth 登录默认分配角色' : 'Auto-Provision Role'}
+            <label htmlFor="oauth-redirect" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+              Redirect URI (OAUTH_REDIRECT_URI)
             </label>
-            <select
-              id="oauth-role"
-              value={settings.oauth.autoProvisionRole}
+            <input
+              id="oauth-redirect"
+              type="url"
+              value={settings.oauth.redirectUri || ''}
               onChange={(e) =>
                 setSettings({
                   ...settings,
-                  oauth: { ...settings.oauth, autoProvisionRole: e.target.value as RoleName },
+                  oauth: { ...settings.oauth, redirectUri: e.target.value },
                 })
               }
-              className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="viewer">viewer</option>
-              <option value="auditor">auditor</option>
-              <option value="operator">operator</option>
-            </select>
+              className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+            <p className="text-[11px] text-slate-400 dark:text-slate-500">
+              {lang === 'zh-CN'
+                ? '必须与 IdP 侧登记的地址完全一致；退出登录的 post_logout_redirect_uri 使用同源根地址。'
+                : 'Must exactly match the URI registered at the IdP. post_logout_redirect_uri uses the same-origin root.'}
+            </p>
           </div>
+        </div>
+
+        {/* Auto-discovered endpoints: read-only, never admin-editable */}
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/50">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              {lang === 'zh-CN' ? 'OIDC 自动发现（只读）' : 'OIDC Auto-Discovery (read-only)'}
+            </h3>
+            <span
+              className={`rounded px-2 py-0.5 font-mono text-[10px] ${
+                discovery?.ok
+                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+              }`}
+            >
+              {discovery?.ok ? `OK${discovery.pkce ? ' · PKCE S256' : ''}` : 'UNAVAILABLE'}
+            </span>
+          </div>
+          {discovery?.ok && discovery.endpoints ? (
+            <dl className="space-y-1.5">
+              {Object.entries(discovery.endpoints).map(([key, value]) => (
+                <div key={key} className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-2 text-[11px]">
+                  <dt className="font-mono text-slate-500 dark:text-slate-400">{key}</dt>
+                  <dd className="break-all font-mono text-slate-700 dark:text-slate-200">{value || '—'}</dd>
+                </div>
+              ))}
+            </dl>
+          ) : (
+            <p className="text-[11px] text-amber-700 dark:text-amber-300">
+              {discovery?.error ||
+                (lang === 'zh-CN' ? '正在读取发现文档…' : 'Loading discovery document…')}
+            </p>
+          )}
         </div>
       </section>
     </form>
