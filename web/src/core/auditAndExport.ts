@@ -86,6 +86,14 @@ export function serializeCodesToCsv(codes: SerialCodeRecord[]): string {
     'distinct_devices',
     'risk_flagged',
     'created_at',
+    'outbound_date',
+    'dealer_id',
+    'dealer_name',
+    'authorized_region',
+    'warranty_start',
+    'warranty_end',
+    'warranty_months',
+    'warranty_status',
   ];
   const lines = [headers.join(',')];
   for (const c of codes) {
@@ -104,6 +112,14 @@ export function serializeCodesToCsv(codes: SerialCodeRecord[]): string {
         c.distinctDevices.length,
         c.riskFlagged ? 'true' : 'false',
         c.createdAt,
+        c.outboundDate ?? '',
+        c.dealerId ?? '',
+        c.dealerName ?? '',
+        c.authorizedRegion ?? '',
+        c.warrantyStart ?? '',
+        c.warrantyEnd ?? '',
+        c.warrantyMonths ?? 0,
+        c.warrantyStatus ?? '',
       ]
         .map(escapeCsvCell)
         .join(',')
@@ -116,9 +132,9 @@ export const IMPORT_TEMPLATES: Record<'batches' | 'codes_activate' | 'epcis_even
   batches: {
     filename: 'sn_batch_import_template.csv',
     content: [
-      'gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate',
-      '06971234567892,SN-PRO-01,Alpine Reserve Single Malt 750ml,Kestrel Spirits,B202612-01,Hangzhou CN,2026-11-20,2031-11-20,50,true',
-      '06971234567908,SN-MED-02,Precision Glucose Sensor Pack,NovaMed Bio,B202612-02,Suzhou CN,2026-11-28,2028-11-28,30,false',
+      'gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,warranty_months,quantity,auto_activate',
+      '06971234567892,SN-PRO-01,Alpine Reserve Single Malt 750ml,Kestrel Spirits,B202612-01,Hangzhou CN,2026-11-20,2031-11-20,36,50,true',
+      '06971234567908,SN-MED-02,Precision Glucose Sensor Pack,NovaMed Bio,B202612-02,Suzhou CN,2026-11-28,2028-11-28,12,30,false',
     ].join('\n'),
   },
   codes_activate: {
@@ -147,6 +163,7 @@ export interface ParsedBatchRow {
   origin: string;
   mfgDate: string;
   expDate: string;
+  warrantyMonths: number;
   quantity: number;
   autoActivate: boolean;
 }
@@ -204,6 +221,7 @@ export function parseBatchImportCsv(csvText: string): { rows: ParsedBatchRow[]; 
       origin: map.origin || 'CN',
       mfgDate: map.mfg_date || new Date().toISOString().slice(0, 10),
       expDate: map.exp_date || '2029-12-31',
+      warrantyMonths: Math.max(0, Math.min(600, Number.parseInt(map.warranty_months ?? '', 10) || 0)),
       quantity: qty,
       autoActivate: map.auto_activate?.toLowerCase() === 'true' || map.auto_activate === '1',
     });

@@ -30,12 +30,18 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 
 	cfg := s.cfgMgr.Get()
 	ip := strings.TrimSpace(req.IPOverride)
-	if ip == "" { ip = extractClientIP(r) }
+	if ip == "" {
+		ip = extractClientIP(r)
+	}
 	geo := resolveGeo(ip, req.RegionOverride)
 	userAgent := r.Header.Get("User-Agent")
-	if userAgent == "" { userAgent = "WebClient" }
+	if userAgent == "" {
+		userAgent = "WebClient"
+	}
 	device := strings.TrimSpace(req.DeviceHash)
-	if device == "" { device = deviceHashOf(ip + ":" + userAgent) }
+	if device == "" {
+		device = deviceHashOf(ip + ":" + userAgent)
+	}
 
 	start := time.Now()
 	now := nowISO()
@@ -48,16 +54,20 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 	// Load the code record if present.
 	var rec SerialCodeRecord
 	var firstAt, firstRegion, lastAt, lastRegion, activatedAt, revokedAt, revokeReason, parentBox, regionsJSON, devicesJSON string
+	var outboundDate, dealerID, dealerName, authorizedRegion, warrantyStart, warrantyEnd, policyID string
 	var riskFlag int
 	recErr := s.withStore(func(db *sql.DB) error {
 		return db.QueryRow(`SELECT code, serial, gtin, batch_id, batch_no, product_name, brand, status, scan_count,
 			COALESCE(first_scan_at,''), COALESCE(first_scan_region,''), COALESCE(last_scan_at,''), COALESCE(last_scan_region,''),
 			distinct_regions_json, distinct_devices_json, risk_flagged, created_at,
-			COALESCE(activated_at,''), COALESCE(revoked_at,''), COALESCE(revoke_reason,''), COALESCE(parent_box_code,'')
+			COALESCE(activated_at,''), COALESCE(revoked_at,''), COALESCE(revoke_reason,''), COALESCE(parent_box_code,''),
+			COALESCE(outbound_date,''), COALESCE(dealer_id,''), COALESCE(dealer_name,''), COALESCE(authorized_region,''),
+			COALESCE(warranty_start,''), COALESCE(warranty_end,''), COALESCE(warranty_status,'pending'), COALESCE(warranty_months,0), COALESCE(policy_id,'')
 			FROM serial_codes WHERE code=?`, formatted).
 			Scan(&rec.Code, &rec.Serial, &rec.GTIN, &rec.BatchID, &rec.BatchNo, &rec.ProductName, &rec.Brand, &rec.Status, &rec.ScanCount,
 				&firstAt, &firstRegion, &lastAt, &lastRegion, &regionsJSON, &devicesJSON, &riskFlag, &rec.CreatedAt,
-				&activatedAt, &revokedAt, &revokeReason, &parentBox)
+				&activatedAt, &revokedAt, &revokeReason, &parentBox,
+				&outboundDate, &dealerID, &dealerName, &authorizedRegion, &warrantyStart, &warrantyEnd, &rec.WarrantyStatus, &rec.WarrantyMonths, &policyID)
 	})
 	exists := recErr == nil
 	if exists {
@@ -65,6 +75,10 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 		rec.LastScanAt, rec.LastScanRegion = nullIfEmpty(lastAt), nullIfEmpty(lastRegion)
 		rec.ActivatedAt, rec.RevokedAt = nullIfEmpty(activatedAt), nullIfEmpty(revokedAt)
 		rec.RevokeReason, rec.ParentBoxCode = nullIfEmpty(revokeReason), nullIfEmpty(parentBox)
+		rec.OutboundDate, rec.DealerID = nullIfEmpty(outboundDate), nullIfEmpty(dealerID)
+		rec.DealerName, rec.AuthorizedRegion = nullIfEmpty(dealerName), nullIfEmpty(authorizedRegion)
+		rec.WarrantyStart, rec.WarrantyEnd = nullIfEmpty(warrantyStart), nullIfEmpty(warrantyEnd)
+		rec.PolicyID = nullIfEmpty(policyID)
 		rec.DistinctRegions = parseJSONArray(regionsJSON)
 		rec.DistinctDevices = parseJSONArray(devicesJSON)
 		rec.RiskFlagged = riskFlag != 0
@@ -89,13 +103,21 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 		case "unactivated":
 			outcome = "UNACTIVATED"
 		default:
-			if rec.ScanCount > 0 { outcome = "REPEAT_SCAN" } else { outcome = "FIRST_GENUINE" }
+			if rec.ScanCount > 0 {
+				outcome = "REPEAT_SCAN"
+			} else {
+				outcome = "FIRST_GENUINE"
+			}
 		}
 		// Risk rules: multi-region >= threshold, multi-device >= threshold.
 		hasRegion := containsString(rec.DistinctRegions, geo.Label)
-		if !hasRegion { rec.DistinctRegions = append(rec.DistinctRegions, geo.Label) }
+		if !hasRegion {
+			rec.DistinctRegions = append(rec.DistinctRegions, geo.Label)
+		}
 		hasDevice := containsString(rec.DistinctDevices, device)
-		if !hasDevice { rec.DistinctDevices = append(rec.DistinctDevices, device) }
+		if !hasDevice {
+			rec.DistinctDevices = append(rec.DistinctDevices, device)
+		}
 		if len(rec.DistinctRegions) >= cfg.RiskRegionThreshold {
 			riskReasons = append(riskReasons, "MULTI_REGION")
 			rec.RiskFlagged = true
@@ -108,10 +130,15 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 
 	// Persist the updated record, risk alerts and scan log.
 	if exists && (outcome == "FIRST_GENUINE" || outcome == "REPEAT_SCAN" || outcome == "UNACTIVATED" || outcome == "REVOKED") {
-		if rec.FirstScanAt == nil { rec.FirstScanAt = &now; rec.FirstScanRegion = &geo.Label }
+		if rec.FirstScanAt == nil {
+			rec.FirstScanAt = &now
+			rec.FirstScanRegion = &geo.Label
+		}
 		rec.LastScanAt = &now
 		rec.LastScanRegion = &geo.Label
-		if outcome != "UNACTIVATED" && outcome != "REVOKED" { rec.ScanCount++ }
+		if outcome != "UNACTIVATED" && outcome != "REVOKED" {
+			rec.ScanCount++
+		}
 		_ = s.withStore(func(db *sql.DB) error {
 			_, err := db.ExecContext(r.Context(),
 				`UPDATE serial_codes SET scan_count=?, first_scan_at=?, first_scan_region=?, last_scan_at=?, last_scan_region=?, distinct_regions_json=?, distinct_devices_json=?, risk_flagged=? WHERE code=?`,
@@ -122,7 +149,9 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 		for _, reason := range riskReasons {
 			if reason == "MULTI_REGION" || reason == "MULTI_DEVICE" {
 				severity := "medium"
-				if reason == "MULTI_REGION" { severity = "high" }
+				if reason == "MULTI_REGION" {
+					severity = "high"
+				}
 				_ = s.withStore(func(db *sql.DB) error {
 					_, err := db.ExecContext(r.Context(),
 						`INSERT OR IGNORE INTO risk_alerts (id, code, reason, severity, status, region_count, device_count, regions_json, detail, created_at) VALUES (?,?,?,?,'open',?,?,?,?,?)`,
@@ -135,7 +164,9 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 	}
 
 	latency := int(time.Since(start).Milliseconds())
-	if latency < 1 { latency = 1 }
+	if latency < 1 {
+		latency = 1
+	}
 	_ = s.withStore(func(db *sql.DB) error {
 		_, err := db.ExecContext(r.Context(),
 			`INSERT INTO scan_logs (id, code, outcome, ip, country, region, city, device_hash, user_agent, latency_ms, scanned_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
@@ -149,17 +180,36 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 	var gs1Link any
 	if exists {
 		var origin, mfg, exp string
+		var warrantyMonths int
 		_ = s.withStore(func(db *sql.DB) error {
-			return db.QueryRow(`SELECT origin, mfg_date, exp_date FROM batches WHERE id=?`, rec.BatchID).Scan(&origin, &mfg, &exp)
+			return db.QueryRow(`SELECT origin, mfg_date, exp_date, warranty_months FROM batches WHERE id=?`, rec.BatchID).Scan(&origin, &mfg, &exp, &warrantyMonths)
 		})
+		policyName, policyVersion := "", 0
+		if rec.PolicyID != nil && *rec.PolicyID != "" {
+			_ = s.withStore(func(db *sql.DB) error {
+				return db.QueryRow(`SELECT name, version FROM warranty_policies WHERE id=?`, *rec.PolicyID).Scan(&policyName, &policyVersion)
+			})
+		}
 		product = map[string]any{
 			"name": rec.ProductName, "brand": rec.Brand, "gtin": rec.GTIN, "batchNo": rec.BatchNo,
 			"origin": origin, "mfgDate": mfg, "expDate": exp,
+			"warrantyMonths": func() int {
+				if rec.WarrantyMonths > 0 {
+					return rec.WarrantyMonths
+				}
+				return warrantyMonths
+			}(),
+			"outboundDate": rec.OutboundDate, "dealerName": rec.DealerName, "dealerId": rec.DealerID,
+			"authorizedRegion": rec.AuthorizedRegion, "warrantyStart": rec.WarrantyStart,
+			"warrantyEnd": rec.WarrantyEnd, "warrantyStatus": rec.WarrantyStatus,
+			"policyId": rec.PolicyID, "policyName": policyName, "policyVersion": policyVersion,
 		}
 		gs1Link = cfg.IssuerURL + "/01/" + rec.GTIN + "/21/" + rec.Serial
 		_ = s.withStore(func(db *sql.DB) error {
 			rows, err := db.Query(`SELECT id, event_type, code, gtin, batch_no, biz_step, disposition, read_point, biz_location, actor, event_time, COALESCE(note,'') FROM epcis_events WHERE code=? ORDER BY event_time ASC`, formatted)
-			if err != nil { return err }
+			if err != nil {
+				return err
+			}
 			defer rows.Close()
 			for rows.Next() {
 				var e EpcisEvent
@@ -172,7 +222,9 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 	}
 
 	status := http.StatusOK
-	if outcome == "RATE_LIMITED" { status = http.StatusTooManyRequests }
+	if outcome == "RATE_LIMITED" {
+		status = http.StatusTooManyRequests
+	}
 	writeJSON(w, status, map[string]any{
 		"outcome": outcome, "code": formatted, "validChecksum": validChecksum,
 		"product": product, "gs1DigitalLink": gs1Link,
@@ -183,6 +235,10 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 }
 
 func containsString(arr []string, s string) bool {
-	for _, a := range arr { if a == s { return true } }
+	for _, a := range arr {
+		if a == s {
+			return true
+		}
+	}
 	return false
 }

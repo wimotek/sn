@@ -43,33 +43,75 @@ type ProductBatch struct {
 	Origin         string `json:"origin"`
 	MfgDate        string `json:"mfgDate"`
 	ExpDate        string `json:"expDate"`
+	WarrantyMonths int    `json:"warrantyMonths"`
 	TotalCodes     int    `json:"totalCodes"`
 	ActivatedCount int    `json:"activatedCount"`
 	CreatedAt      string `json:"createdAt"`
 }
 
+// Dealer is a first-class channel master record. AuthorizedRegion is the
+// region this dealer may sell into; fulfillment resolves it by dealerId
+// instead of trusting a free-text value from the client.
+type Dealer struct {
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	AuthorizedRegion string `json:"authorizedRegion"`
+	ChannelType      string `json:"channelType"`
+	ContractStatus   string `json:"contractStatus"`
+	CreatedAt        string `json:"createdAt"`
+	// CodeCount is how many serial codes currently reference this dealer.
+	// The console shows it before suspension so operators know the blast
+	// radius of deactivating a channel.
+	CodeCount int `json:"codeCount"`
+}
+
+// WarrantyPolicy is a versioned warranty master record. A code keeps both
+// policyId and policyVersion so historical terms never change retroactively.
+type WarrantyPolicy struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Version       int    `json:"version"`
+	Months        int    `json:"months"`
+	StartRule     string `json:"startRule"`
+	Terms         string `json:"terms"`
+	Status        string `json:"status"`
+	EffectiveFrom string `json:"effectiveFrom"`
+	CreatedAt     string `json:"createdAt"`
+	// CodeCount is how many serial codes reference this exact policy version.
+	CodeCount int `json:"codeCount"`
+}
+
 type SerialCodeRecord struct {
-	Code            string   `json:"code"`
-	Serial          string   `json:"serial"`
-	GTIN            string   `json:"gtin"`
-	BatchID         string   `json:"batchId"`
-	BatchNo         string   `json:"batchNo"`
-	ProductName     string   `json:"productName"`
-	Brand           string   `json:"brand"`
-	Status          string   `json:"status"`
-	ScanCount       int      `json:"scanCount"`
-	FirstScanAt     *string  `json:"firstScanAt"`
-	FirstScanRegion *string  `json:"firstScanRegion"`
-	LastScanAt      *string  `json:"lastScanAt"`
-	LastScanRegion  *string  `json:"lastScanRegion"`
-	DistinctRegions []string `json:"distinctRegions"`
-	DistinctDevices []string `json:"distinctDevices"`
-	RiskFlagged     bool     `json:"riskFlagged"`
-	CreatedAt       string   `json:"createdAt"`
-	ActivatedAt     *string  `json:"activatedAt"`
-	RevokedAt       *string  `json:"revokedAt"`
-	RevokeReason    *string  `json:"revokeReason,omitempty"`
-	ParentBoxCode   *string  `json:"parentBoxCode,omitempty"`
+	Code             string   `json:"code"`
+	Serial           string   `json:"serial"`
+	GTIN             string   `json:"gtin"`
+	BatchID          string   `json:"batchId"`
+	BatchNo          string   `json:"batchNo"`
+	ProductName      string   `json:"productName"`
+	Brand            string   `json:"brand"`
+	Status           string   `json:"status"`
+	ScanCount        int      `json:"scanCount"`
+	FirstScanAt      *string  `json:"firstScanAt"`
+	FirstScanRegion  *string  `json:"firstScanRegion"`
+	LastScanAt       *string  `json:"lastScanAt"`
+	LastScanRegion   *string  `json:"lastScanRegion"`
+	DistinctRegions  []string `json:"distinctRegions"`
+	DistinctDevices  []string `json:"distinctDevices"`
+	RiskFlagged      bool     `json:"riskFlagged"`
+	CreatedAt        string   `json:"createdAt"`
+	ActivatedAt      *string  `json:"activatedAt"`
+	RevokedAt        *string  `json:"revokedAt"`
+	RevokeReason     *string  `json:"revokeReason,omitempty"`
+	ParentBoxCode    *string  `json:"parentBoxCode,omitempty"`
+	WarrantyMonths   int      `json:"warrantyMonths,omitempty"`
+	OutboundDate     *string  `json:"outboundDate,omitempty"`
+	DealerID         *string  `json:"dealerId,omitempty"`
+	DealerName       *string  `json:"dealerName,omitempty"`
+	AuthorizedRegion *string  `json:"authorizedRegion,omitempty"`
+	WarrantyStart    *string  `json:"warrantyStart,omitempty"`
+	WarrantyEnd      *string  `json:"warrantyEnd,omitempty"`
+	WarrantyStatus   string   `json:"warrantyStatus"`
+	PolicyID         *string  `json:"policyId,omitempty"`
 }
 
 type ScanLogRecord struct {
@@ -87,35 +129,35 @@ type ScanLogRecord struct {
 }
 
 type EpcisEvent struct {
-	ID           string `json:"id"`
-	EventType    string `json:"eventType"`
-	Code         string `json:"code"`
-	GTIN         string `json:"gtin"`
-	BatchNo      string `json:"batchNo"`
-	BizStep      string `json:"bizStep"`
-	Disposition  string `json:"disposition"`
-	ReadPoint    string `json:"readPoint"`
-	BizLocation  string `json:"bizLocation"`
-	Actor        string `json:"actor"`
-	EventTime    string `json:"eventTime"`
-	Note         string `json:"note,omitempty"`
+	ID          string `json:"id"`
+	EventType   string `json:"eventType"`
+	Code        string `json:"code"`
+	GTIN        string `json:"gtin"`
+	BatchNo     string `json:"batchNo"`
+	BizStep     string `json:"bizStep"`
+	Disposition string `json:"disposition"`
+	ReadPoint   string `json:"readPoint"`
+	BizLocation string `json:"bizLocation"`
+	Actor       string `json:"actor"`
+	EventTime   string `json:"eventTime"`
+	Note        string `json:"note,omitempty"`
 }
 
 type RiskAlert struct {
-	ID           string   `json:"id"`
-	Code         string   `json:"code"`
-	ProductName  string   `json:"productName"`
-	BatchNo      string   `json:"batchNo"`
-	Reason       string   `json:"reason"`
-	Severity     string   `json:"severity"`
-	Status       string   `json:"status"`
-	RegionCount  int      `json:"regionCount"`
-	DeviceCount  int      `json:"deviceCount"`
-	Regions      []string `json:"regions"`
-	Detail       string   `json:"detail"`
-	CreatedAt    string   `json:"createdAt"`
-	ResolvedAt   *string  `json:"resolvedAt,omitempty"`
-	ResolvedBy   *string  `json:"resolvedBy,omitempty"`
+	ID          string   `json:"id"`
+	Code        string   `json:"code"`
+	ProductName string   `json:"productName"`
+	BatchNo     string   `json:"batchNo"`
+	Reason      string   `json:"reason"`
+	Severity    string   `json:"severity"`
+	Status      string   `json:"status"`
+	RegionCount int      `json:"regionCount"`
+	DeviceCount int      `json:"deviceCount"`
+	Regions     []string `json:"regions"`
+	Detail      string   `json:"detail"`
+	CreatedAt   string   `json:"createdAt"`
+	ResolvedAt  *string  `json:"resolvedAt,omitempty"`
+	ResolvedBy  *string  `json:"resolvedBy,omitempty"`
 }
 
 type AuditLogEntry struct {
@@ -131,17 +173,17 @@ type AuditLogEntry struct {
 }
 
 type ScheduledTask struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	Key           string `json:"key"`
-	CronExpr      string `json:"cronExpr"`
-	Enabled       bool   `json:"enabled"`
-	RetentionDays int    `json:"retentionDays"`
+	ID            string  `json:"id"`
+	Name          string  `json:"name"`
+	Key           string  `json:"key"`
+	CronExpr      string  `json:"cronExpr"`
+	Enabled       bool    `json:"enabled"`
+	RetentionDays int     `json:"retentionDays"`
 	LastRunAt     *string `json:"lastRunAt"`
-	LastStatus    string `json:"lastStatus"`
-	LastMessage   string `json:"lastMessage"`
-	NextRunAt     string `json:"nextRunAt"`
-	RunCount      int    `json:"runCount"`
+	LastStatus    string  `json:"lastStatus"`
+	LastMessage   string  `json:"lastMessage"`
+	NextRunAt     string  `json:"nextRunAt"`
+	RunCount      int     `json:"runCount"`
 }
 
 type BackupRecord struct {

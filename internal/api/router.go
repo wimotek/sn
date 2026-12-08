@@ -158,8 +158,15 @@ func (s *Server) Router() http.Handler {
 
 	// Codes, generation, EPCIS, import & export
 	mux.HandleFunc("GET /api/codes", s.chainPerm("codes:read", s.handleListCodes))
+	mux.HandleFunc("GET /api/reference/dealers", s.chainPerm("codes:read", s.handleListDealers))
+	mux.HandleFunc("POST /api/reference/dealers", s.chainPerm("codes:manage", s.handleCreateDealer))
+	mux.HandleFunc("PATCH /api/reference/dealers/{id}", s.chainPerm("codes:manage", s.handleUpdateDealer))
+	mux.HandleFunc("GET /api/reference/warranty-policies", s.chainPerm("codes:read", s.handleListPolicies))
+	mux.HandleFunc("POST /api/reference/warranty-policies", s.chainPerm("codes:manage", s.handleCreatePolicy))
+	mux.HandleFunc("PATCH /api/reference/warranty-policies/{id}", s.chainPerm("codes:manage", s.handleUpdatePolicy))
 	mux.HandleFunc("POST /api/codes/generate", s.chainPerm("codes:generate", s.handleGenerateCodes))
 	mux.HandleFunc("PATCH /api/codes/batch-status", s.chainPerm("codes:manage", s.handleBatchStatus))
+	mux.HandleFunc("PATCH /api/codes/{code}/fulfillment", s.chainPerm("codes:manage", s.handleCodeFulfillment))
 	mux.HandleFunc("GET /api/codes/{code}/detail", s.chainPerm("codes:read", s.handleCodeDetail))
 	mux.HandleFunc("POST /api/codes/{code}/epcis", s.chainPerm("codes:manage", s.handleAppendEpcis))
 	mux.HandleFunc("POST /api/codes/export", s.chainPerm("codes:export", s.handleExportCodes))

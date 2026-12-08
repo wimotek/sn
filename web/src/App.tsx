@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   BarChart3,
+  Boxes,
   Clock,
   LogOut,
   Menu,
@@ -23,6 +24,7 @@ import { CodesView } from './components/CodesView';
 import { DashboardView } from './components/DashboardView';
 import { IntegrationsView } from './components/IntegrationsView';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
+import { MasterDataView } from './components/MasterDataView';
 import { PublicGateway } from './components/PublicGateway';
 import { RiskCenterView } from './components/RiskCenterView';
 import { SettingsView } from './components/SettingsView';
@@ -59,6 +61,7 @@ type NavKey =
   | 'dashboard'
   | 'verify'
   | 'codes'
+  | 'masterdata'
   | 'risk'
   | 'users'
   | 'integrations'
@@ -181,6 +184,7 @@ function AppInner() {
     { key: 'dashboard', label: t('navDashboard'), icon: <BarChart3 className="h-4 w-4 shrink-0" /> },
     { key: 'verify', label: t('navVerify'), icon: <ScanLine className="h-4 w-4 shrink-0" /> },
     { key: 'codes', label: t('navCodes'), icon: <QrCode className="h-4 w-4 shrink-0" /> },
+    { key: 'masterdata', label: t('navMasterData'), icon: <Boxes className="h-4 w-4 shrink-0" /> },
     { key: 'risk', label: t('navRisk'), icon: <ShieldAlert className="h-4 w-4 shrink-0" /> },
     { key: 'users', label: t('navUsers'), icon: <Users className="h-4 w-4 shrink-0" /> },
     { key: 'integrations', label: t('navIntegrations'), icon: <Webhook className="h-4 w-4 shrink-0" /> },
@@ -411,6 +415,7 @@ function AppInner() {
                 />
               )}
               {activeNav === 'codes' && <CodesView lang={lang} />}
+              {activeNav === 'masterdata' && <MasterDataView lang={lang} />}
               {activeNav === 'risk' && <RiskCenterView lang={lang} />}
               {activeNav === 'users' && (
                 <UsersView

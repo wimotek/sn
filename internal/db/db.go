@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"fmt"
 	"io"
@@ -151,6 +152,25 @@ func (s *Store) Migrate(ctx context.Context) error {
 			exp_date VARCHAR(32) NOT NULL,
 			created_at VARCHAR(64) NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS dealers (
+			id VARCHAR(64) PRIMARY KEY,
+			name VARCHAR(128) NOT NULL,
+			authorized_region VARCHAR(128) NOT NULL DEFAULT '',
+			channel_type VARCHAR(32) NOT NULL DEFAULT 'distributor',
+			contract_status VARCHAR(32) NOT NULL DEFAULT 'active',
+			created_at VARCHAR(64) NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS warranty_policies (
+			id VARCHAR(64) PRIMARY KEY,
+			name VARCHAR(128) NOT NULL,
+			version INT NOT NULL DEFAULT 1,
+			months INT NOT NULL DEFAULT 12,
+			start_rule VARCHAR(32) NOT NULL DEFAULT 'outbound',
+			terms VARCHAR(512) NOT NULL DEFAULT '',
+			status VARCHAR(32) NOT NULL DEFAULT 'active',
+			effective_from VARCHAR(32) NOT NULL DEFAULT '',
+			created_at VARCHAR(64) NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS serial_codes (
 			code VARCHAR(32) PRIMARY KEY,
 			serial VARCHAR(32) NOT NULL,
@@ -295,7 +315,285 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("migration error: %w", err)
 		}
 	}
+
+	// CREATE TABLE IF NOT EXISTS does not add columns to databases created by
+	// older releases. Without this step /api/codes queries fail against those
+	// databases because serial_codes lacks the batch/product metadata columns.
+	if err := s.migrateLegacySerialCodeColumns(ctx); err != nil {
+		return fmt.Errorf("migration error: %w", err)
+	}
+	// P1: promote free-text dealer/warranty values into master-data tables.
+	if err := s.migrateReferenceData(ctx); err != nil {
+		return fmt.Errorf("migration error: %w", err)
+	}
 	return nil
+}
+
+type migrationColumn struct {
+	name       string
+	definition string
+}
+
+// ensureColumns adds missing columns in a driver-portable, idempotent way.
+// Table and column names are internal constants, so constructing ALTER TABLE
+// statements this way is safe.
+func (s *Store) ensureColumns(ctx context.Context, table string, columns []migrationColumn) error {
+	existing := make(map[string]bool)
+
+	switch s.Driver {
+	case "sqlite3":
+		rows, err := s.DB.QueryContext(ctx, "PRAGMA table_info("+table+")")
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var cid, notNull, pk int
+			var name, columnType string
+			var defaultValue sql.NullString
+			if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			existing[strings.ToLower(name)] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+	case "mysql":
+		rows, err := s.DB.QueryContext(ctx,
+			`SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
+			table)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var name string
+			if err := rows.Scan(&name); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			existing[strings.ToLower(name)] = true
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+	default:
+		return fmt.Errorf("unsupported database driver: %s", s.Driver)
+	}
+
+	for _, column := range columns {
+		if existing[strings.ToLower(column.name)] {
+			continue
+		}
+		stmt := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column.name, column.definition)
+		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("add %s.%s: %w", table, column.name, err)
+		}
+	}
+	return nil
+}
+
+func (s *Store) migrateLegacySerialCodeColumns(ctx context.Context) error {
+	columns := []migrationColumn{
+		{name: "batch_no", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
+		{name: "product_name", definition: "VARCHAR(255) NOT NULL DEFAULT ''"},
+		{name: "brand", definition: "VARCHAR(128) NOT NULL DEFAULT ''"},
+		{name: "parent_box_code", definition: "VARCHAR(128)"},
+		{name: "outbound_date", definition: "VARCHAR(32)"},
+		{name: "dealer_id", definition: "VARCHAR(64)"},
+		{name: "dealer_name", definition: "VARCHAR(128)"},
+		{name: "authorized_region", definition: "VARCHAR(128)"},
+		{name: "warranty_start", definition: "VARCHAR(32)"},
+		{name: "warranty_end", definition: "VARCHAR(32)"},
+		{name: "warranty_status", definition: "VARCHAR(32) NOT NULL DEFAULT 'pending'"},
+		{name: "warranty_months", definition: "INT NOT NULL DEFAULT 0"},
+		{name: "policy_id", definition: "VARCHAR(64)"},
+	}
+	if err := s.ensureColumns(ctx, "serial_codes", columns); err != nil {
+		return err
+	}
+	batchColumns := []migrationColumn{
+		{name: "warranty_months", definition: "INT NOT NULL DEFAULT 0"},
+		{name: "policy_id", definition: "VARCHAR(64)"},
+	}
+	if err := s.ensureColumns(ctx, "batches", batchColumns); err != nil {
+		return err
+	}
+
+	// Backfill metadata added in the full console release from the matching
+	// batch row. COALESCE(..., '') keeps MySQL strict mode happy when a legacy
+	// code has no matching batch.
+	_, err := s.DB.ExecContext(ctx, `
+		UPDATE serial_codes
+		SET batch_no = COALESCE(NULLIF(batch_no, ''), (SELECT b.batch_no FROM batches b WHERE b.id = serial_codes.batch_id), ''),
+		    product_name = COALESCE(NULLIF(product_name, ''), (SELECT b.product_name FROM batches b WHERE b.id = serial_codes.batch_id), ''),
+		    brand = COALESCE(NULLIF(brand, ''), (SELECT b.brand FROM batches b WHERE b.id = serial_codes.batch_id), '')
+		WHERE batch_no = '' OR product_name = '' OR brand = ''`)
+	return err
+}
+
+// migrateReferenceData promotes the free-text dealer names and warranty
+// month counts left by earlier releases into first-class master-data rows.
+// It is safe to run on every startup: all inserts are existence-checked and
+// all updates only fill empty references, never overwrite an existing link.
+func (s *Store) migrateReferenceData(ctx context.Context) error {
+	now := time.Now().UTC().Format("2006-01-02T15:04:05Z")
+
+	exists := func(table, id string) (bool, error) {
+		var found int
+		err := s.DB.QueryRowContext(ctx, "SELECT 1 FROM "+table+" WHERE id=?", id).Scan(&found)
+		if err == sql.ErrNoRows {
+			return false, nil
+		}
+		return err == nil, err
+	}
+
+	// --- dealers: one row per distinct historical dealer_name ---
+	nameRows, err := s.DB.QueryContext(ctx,
+		`SELECT DISTINCT dealer_name, COALESCE(authorized_region,'') FROM serial_codes
+		 WHERE COALESCE(dealer_name,'') <> ''`)
+	if err != nil {
+		return err
+	}
+	type dealerSeed struct{ name, region string }
+	dealerSeeds := []dealerSeed{}
+	for nameRows.Next() {
+		var name, region string
+		if err := nameRows.Scan(&name, &region); err != nil {
+			_ = nameRows.Close()
+			return err
+		}
+		dealerSeeds = append(dealerSeeds, dealerSeed{name: name, region: region})
+	}
+	if err := nameRows.Err(); err != nil {
+		_ = nameRows.Close()
+		return err
+	}
+	_ = nameRows.Close()
+
+	for _, seed := range dealerSeeds {
+		id := "dlr-" + stableRefID(seed.name)
+		found, err := exists("dealers", id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if _, err := s.DB.ExecContext(ctx,
+				`INSERT INTO dealers (id, name, authorized_region, channel_type, contract_status, created_at)
+				 VALUES (?,?,?,'distributor','active',?)`,
+				id, seed.name, seed.region, now); err != nil {
+				return err
+			}
+		}
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE serial_codes SET dealer_id=?, authorized_region=COALESCE(NULLIF(authorized_region,''), ?)
+			 WHERE dealer_name=? AND COALESCE(dealer_id,'')=''`,
+			id, seed.region, seed.name); err != nil {
+			return err
+		}
+	}
+
+	// Codes that already carry a dealer_id from P0 but have no master row yet.
+	orphanRows, err := s.DB.QueryContext(ctx,
+		`SELECT DISTINCT dealer_id, COALESCE(dealer_name,'') FROM serial_codes
+		 WHERE COALESCE(dealer_id,'') <> ''`)
+	if err != nil {
+		return err
+	}
+	type orphanDealer struct{ id, name string }
+	orphans := []orphanDealer{}
+	for orphanRows.Next() {
+		var id, name string
+		if err := orphanRows.Scan(&id, &name); err != nil {
+			_ = orphanRows.Close()
+			return err
+		}
+		orphans = append(orphans, orphanDealer{id: id, name: name})
+	}
+	_ = orphanRows.Close()
+	for _, orphan := range orphans {
+		found, err := exists("dealers", orphan.id)
+		if err != nil {
+			return err
+		}
+		if found {
+			continue
+		}
+		name := orphan.name
+		if name == "" {
+			name = orphan.id
+		}
+		_, err = s.DB.ExecContext(ctx,
+			`INSERT INTO dealers (id, name, authorized_region, channel_type, contract_status, created_at)
+			 VALUES (?,?,'','distributor','active',?)`, orphan.id, name, now)
+		if err != nil {
+			return err
+		}
+	}
+
+	// --- warranty policies: one versioned row per historical month count ---
+	monthsSet := map[int]bool{12: true} // keep a sensible default available
+	collect := func(query string) error {
+		rows, err := s.DB.QueryContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var months int
+			if err := rows.Scan(&months); err != nil {
+				return err
+			}
+			if months > 0 && months <= 600 {
+				monthsSet[months] = true
+			}
+		}
+		return rows.Err()
+	}
+	if err := collect(`SELECT DISTINCT warranty_months FROM serial_codes WHERE warranty_months > 0`); err != nil {
+		return err
+	}
+	if err := collect(`SELECT DISTINCT warranty_months FROM batches WHERE warranty_months > 0`); err != nil {
+		return err
+	}
+
+	for months := range monthsSet {
+		id := fmt.Sprintf("wrp-%dm-v1", months)
+		found, err := exists("warranty_policies", id)
+		if err != nil {
+			return err
+		}
+		if !found {
+			if _, err := s.DB.ExecContext(ctx,
+				`INSERT INTO warranty_policies (id, name, version, months, start_rule, terms, status, effective_from, created_at)
+				 VALUES (?,?,1,?,'outbound','','active','',?)`,
+				id, fmt.Sprintf("标准保修 %d 个月", months), months, now); err != nil {
+				return err
+			}
+		}
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE serial_codes SET policy_id=? WHERE warranty_months=? AND COALESCE(policy_id,'')=''`,
+			id, months); err != nil {
+			return err
+		}
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE batches SET policy_id=? WHERE warranty_months=? AND COALESCE(policy_id,'')=''`,
+			id, months); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// stableRefID derives a deterministic short id from a legacy free-text value
+// so repeated migrations resolve the same master-data row.
+func stableRefID(value string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(value))))
+	return fmt.Sprintf("%x", sum[:6])
 }
 
 // RunBackup creates a timestamped snapshot and prunes backups older than retentionDays.

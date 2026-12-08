@@ -100,6 +100,31 @@ export interface EpcisEvent {
   note?: string;
 }
 
+export interface Dealer {
+  id: string;
+  name: string;
+  authorizedRegion: string;
+  channelType: string;
+  contractStatus: string;
+  createdAt: string;
+  /** How many serial codes currently reference this dealer (derived on read). */
+  codeCount?: number;
+}
+
+export interface WarrantyPolicy {
+  id: string;
+  name: string;
+  version: number;
+  months: number;
+  startRule: string;
+  terms: string;
+  status: string;
+  effectiveFrom: string;
+  createdAt: string;
+  /** How many serial codes reference this exact policy version (derived on read). */
+  codeCount?: number;
+}
+
 export interface ProductBatch {
   id: string;
   gtin: string;
@@ -110,6 +135,8 @@ export interface ProductBatch {
   origin: string;
   mfgDate: string;
   expDate: string;
+  warrantyMonths?: number;
+  policyId?: string;
   totalCodes: number;
   activatedCount: number;
   createdAt: string;
@@ -137,6 +164,15 @@ export interface SerialCodeRecord {
   revokedAt: string | null;
   revokeReason?: string;
   parentBoxCode?: string;
+  warrantyMonths?: number;
+  outboundDate?: string | null;
+  dealerId?: string | null;
+  dealerName?: string | null;
+  authorizedRegion?: string | null;
+  warrantyStart?: string | null;
+  warrantyEnd?: string | null;
+  warrantyStatus?: string;
+  policyId?: string | null;
 }
 
 export interface ScanLogRecord {
@@ -307,6 +343,17 @@ export interface VerifyResponse {
     origin?: string;
     mfgDate?: string;
     expDate?: string;
+    warrantyMonths?: number;
+    outboundDate?: string | null;
+    dealerId?: string | null;
+    dealerName?: string | null;
+    authorizedRegion?: string | null;
+    warrantyStart?: string | null;
+    warrantyEnd?: string | null;
+    warrantyStatus?: string;
+    policyId?: string | null;
+    policyName?: string;
+    policyVersion?: number;
   };
   gs1DigitalLink?: string;
   scanCount: number;

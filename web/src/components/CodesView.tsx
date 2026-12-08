@@ -11,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  Dealer,
   EpcisBizStep,
   EpcisDisposition,
   EpcisEvent,
@@ -18,10 +19,12 @@ import type {
   ProductBatch,
   ScanLogRecord,
   SerialCodeRecord,
+  WarrantyPolicy,
 } from '../core/types';
 import { useT } from '../i18n/translations';
 import { ApiError, apiFetch, downloadBlob } from '../lib/api';
 import { useToast } from './ToastProvider';
+import { TraceabilityTimeline } from './TraceabilityTimeline';
 
 interface CodeDetailResponse {
   record: SerialCodeRecord;
@@ -37,6 +40,8 @@ export function CodesView({ lang }: { lang: Language }) {
 
   const [codes, setCodes] = useState<SerialCodeRecord[]>([]);
   const [batches, setBatches] = useState<ProductBatch[]>([]);
+  const [dealers, setDealers] = useState<Dealer[]>([]);
+  const [policies, setPolicies] = useState<WarrantyPolicy[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -62,6 +67,9 @@ export function CodesView({ lang }: { lang: Language }) {
   const [gtin, setGtin] = useState('06971234567892');
   const [batchNo, setBatchNo] = useState(`B202612-${Math.floor(10 + Math.random() * 89)}`);
   const [origin, setOrigin] = useState('Hangzhou, CN');
+  const [mfgDate, setMfgDate] = useState(new Date().toISOString().slice(0, 10));
+  const [expDate, setExpDate] = useState('2031-12-31');
+  const [warrantyMonths, setWarrantyMonths] = useState('12');
   const [quantity, setQuantity] = useState('15');
   const [autoActivate, setAutoActivate] = useState(true);
   const [genError, setGenError] = useState<string | null>(null);
@@ -78,6 +86,16 @@ export function CodesView({ lang }: { lang: Language }) {
   const [epcisDisp, setEpcisDisp] = useState<EpcisDisposition>('sellable_accessible');
   const [epcisLoc, setEpcisLoc] = useState('Shanghai Flagship Store');
   const [epcisNote, setEpcisNote] = useState('');
+
+  // Fulfillment / warranty registration inside detail dialog (P1: by master-data id)
+  const [fulfillmentOutbound, setFulfillmentOutbound] = useState('');
+  const [fulfillmentDealerId, setFulfillmentDealerId] = useState('');
+  const [fulfillmentPolicyId, setFulfillmentPolicyId] = useState('');
+  const [fulfillmentStatus, setFulfillmentStatus] = useState('active');
+
+  // Authorized region and warranty terms are derived from the selected records.
+  const selectedDealer = dealers.find((d) => d.id === fulfillmentDealerId);
+  const selectedPolicy = policies.find((p) => p.id === fulfillmentPolicyId);
 
   // Debounce the free-text search so typing N characters does not fire N
   // requests (and N identical error toasts when the backend is unavailable).
@@ -129,9 +147,26 @@ export function CodesView({ lang }: { lang: Language }) {
     }
   }, [statusFilter, batchFilter, riskOnly, debouncedQuery, lang, toast]);
 
+  const loadReference = useCallback(async () => {
+    try {
+      const [dealerRes, policyRes] = await Promise.all([
+        apiFetch<{ dealers: Dealer[] }>('/api/reference/dealers'),
+        apiFetch<{ policies: WarrantyPolicy[] }>('/api/reference/warranty-policies'),
+      ]);
+      setDealers(Array.isArray(dealerRes?.dealers) ? dealerRes.dealers : []);
+      setPolicies(Array.isArray(policyRes?.policies) ? policyRes.policies : []);
+    } catch {
+      // Reference data is optional for read-only views; fulfillment will show
+      // a clear error if the user tries to save without selectable options.
+      setDealers([]);
+      setPolicies([]);
+    }
+  }, []);
+
   useEffect(() => {
     void loadCodes();
-  }, [loadCodes]);
+    void loadReference();
+  }, [loadCodes, loadReference]);
 
   const toggleSelect = (code: string) => {
     setSelected((prev) => {
@@ -163,6 +198,9 @@ export function CodesView({ lang }: { lang: Language }) {
           gtin,
           batchNo,
           origin,
+          mfgDate,
+          expDate,
+          warrantyMonths: Number(warrantyMonths),
           quantity: Number(quantity),
           autoActivate,
         },
@@ -272,6 +310,35 @@ export function CodesView({ lang }: { lang: Language }) {
     try {
       const res = await apiFetch<CodeDetailResponse>(`/api/codes/${encodeURIComponent(code)}/detail`);
       setDetail(res);
+      setFulfillmentOutbound(res.record.outboundDate || new Date().toISOString().slice(0, 10));
+      setFulfillmentDealerId(res.record.dealerId || '');
+      setFulfillmentPolicyId(res.record.policyId || `wrp-${res.record.warrantyMonths || 12}m-v1`);
+      setFulfillmentStatus(res.record.warrantyStatus || 'active');
+    } catch (err: any) {
+      toast.error(err.message);
+    }
+  };
+
+  const handleSaveFulfillment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    if (!fulfillmentDealerId) {
+      toast.error(lang === 'zh-CN' ? '请选择已登记的经销商' : 'Please select a registered dealer');
+      return;
+    }
+    try {
+      await apiFetch(`/api/codes/${encodeURIComponent(detail.record.code)}/fulfillment`, {
+        method: 'PATCH',
+        body: {
+          outboundDate: fulfillmentOutbound,
+          dealerId: fulfillmentDealerId,
+          policyId: fulfillmentPolicyId,
+          warrantyStatus: fulfillmentStatus,
+        },
+      });
+      toast.success(lang === 'zh-CN' ? '出库与保修信息已登记' : 'Fulfillment and warranty saved');
+      await openDetail(detail.record.code);
+      await loadCodes();
     } catch (err: any) {
       toast.error(err.message);
     }
@@ -441,6 +508,48 @@ export function CodesView({ lang }: { lang: Language }) {
                 value={origin}
                 onChange={(e) => setOrigin(e.target.value)}
                 className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-1">
+                <label htmlFor="gen-mfg" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                  {lang === 'zh-CN' ? '生产日期' : 'Manufacture date'}
+                </label>
+                <input
+                  id="gen-mfg"
+                  type="date"
+                  value={mfgDate}
+                  onChange={(e) => setMfgDate(e.target.value)}
+                  className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="gen-exp" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                  {lang === 'zh-CN' ? '有效期至' : 'Expiry date'}
+                </label>
+                <input
+                  id="gen-exp"
+                  type="date"
+                  value={expDate}
+                  onChange={(e) => setExpDate(e.target.value)}
+                  className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="gen-warranty" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                {lang === 'zh-CN' ? '保修期（月，0 表示不保修）' : 'Warranty months (0 = none)'}
+              </label>
+              <input
+                id="gen-warranty"
+                type="number"
+                min={0}
+                max={600}
+                value={warrantyMonths}
+                onChange={(e) => setWarrantyMonths(e.target.value)}
+                className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
               />
             </div>
 
@@ -752,6 +861,11 @@ export function CodesView({ lang }: { lang: Language }) {
                       <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
                         {c.batchNo} · GTIN {c.gtin}
                       </div>
+                      {(c.dealerName || c.outboundDate) && (
+                        <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          {c.dealerName || '-'} · {c.outboundDate || '-'} · {c.warrantyStatus || 'pending'}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-2.5 whitespace-nowrap">
                       <span
@@ -845,29 +959,131 @@ export function CodesView({ lang }: { lang: Language }) {
               </div>
 
               <div className="space-y-4 sm:col-span-7">
-                <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                  OpenEPCIS 2.0 Timeline ({detail.epcisEvents.length})
-                </h3>
-                <ol className="max-h-48 space-y-2.5 overflow-y-auto pr-1 text-xs">
-                  {detail.epcisEvents.map((ev) => (
-                    <li key={ev.id} className="border-b border-slate-100 pb-2 last:border-0 dark:border-slate-800">
-                      <div className="flex items-center justify-between font-medium text-slate-900 dark:text-slate-100">
-                        <span>{ev.bizStep} / {ev.disposition}</span>
-                        <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                          {new Date(ev.eventTime).toLocaleDateString()}
-                        </span>
+                <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
+                  <div className="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
+                    {lang === 'zh-CN' ? '履约与保修' : 'Fulfillment & warranty'}
+                  </div>
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-3">
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">{lang === 'zh-CN' ? '出库日期' : 'Outbound'}</div>
+                      <div className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">{detail.record.outboundDate || '-'}</div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">{lang === 'zh-CN' ? '经销商' : 'Dealer'}</div>
+                      <div className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">{detail.record.dealerName || '-'}</div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">{lang === 'zh-CN' ? '授权区域' : 'Authorized region'}</div>
+                      <div className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">{detail.record.authorizedRegion || '-'}</div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">{lang === 'zh-CN' ? '保修起算' : 'Warranty start'}</div>
+                      <div className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">{detail.record.warrantyStart || '-'}</div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">{lang === 'zh-CN' ? '保修截止' : 'Warranty end'}</div>
+                      <div className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">{detail.record.warrantyEnd || '-'}</div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">{lang === 'zh-CN' ? '保修状态' : 'Warranty status'}</div>
+                      <div className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">{detail.record.warrantyStatus || 'pending'}</div>
+                    </div>
+                    <div>
+                      <div className="text-slate-500 dark:text-slate-400">{lang === 'zh-CN' ? '保修政策' : 'Policy'}</div>
+                      <div className="mt-0.5 font-medium text-slate-900 dark:text-slate-100">
+                        {detail.record.policyId || '-'}
                       </div>
-                      <div className="mt-0.5 text-slate-500 dark:text-slate-400">
-                        {ev.bizLocation} · {ev.actor} {ev.note ? `— ${ev.note}` : ''}
-                      </div>
-                    </li>
-                  ))}
-                </ol>
+                    </div>
+                  </div>
+                  <form onSubmit={handleSaveFulfillment} className="mt-3 grid grid-cols-2 gap-2 border-t border-slate-100 pt-3 dark:border-slate-800">
+                    <input
+                      type="date"
+                      aria-label={lang === 'zh-CN' ? '出库日期' : 'Outbound date'}
+                      value={fulfillmentOutbound}
+                      onChange={(e) => setFulfillmentOutbound(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <select
+                      aria-label={lang === 'zh-CN' ? '经销商' : 'Dealer'}
+                      value={fulfillmentDealerId}
+                      onChange={(e) => setFulfillmentDealerId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    >
+                      <option value="">{lang === 'zh-CN' ? '选择经销商' : 'Select dealer'}</option>
+                      {dealers.filter((d) => d.contractStatus === 'active').map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}{d.authorizedRegion ? ` · ${d.authorizedRegion}` : ''}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label={lang === 'zh-CN' ? '保修政策' : 'Warranty policy'}
+                      value={fulfillmentPolicyId}
+                      onChange={(e) => setFulfillmentPolicyId(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    >
+                      <option value="">{lang === 'zh-CN' ? '选择保修政策' : 'Select policy'}</option>
+                      {policies.filter((p) => p.status === 'active').map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name} · v{p.version} · {p.months}{lang === 'zh-CN' ? '个月' : 'mo'}
+                        </option>
+                      ))}
+                    </select>
+                    <div className="col-span-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-500 dark:bg-slate-900 dark:text-slate-400">
+                      {lang === 'zh-CN' ? '授权区域' : 'Authorized region'}: {selectedDealer?.authorizedRegion || '-'}
+                      {' · '}
+                      {lang === 'zh-CN' ? '保修起算' : 'Warranty starts'}: {selectedPolicy?.startRule || '-'}
+                      {' · '}
+                      {lang === 'zh-CN' ? '条款' : 'Terms'}: {selectedPolicy?.terms || '-'}
+                    </div>
+                    <select
+                      aria-label={lang === 'zh-CN' ? '保修状态' : 'Warranty status'}
+                      value={fulfillmentStatus}
+                      onChange={(e) => setFulfillmentStatus(e.target.value)}
+                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    >
+                      <option value="pending">pending</option>
+                      <option value="active">active</option>
+                      <option value="expired">expired</option>
+                      <option value="void">void</option>
+                    </select>
+                    <button
+                      type="submit"
+                      className="rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
+                    >
+                      {lang === 'zh-CN' ? '保存出库与保修' : 'Save fulfillment'}
+                    </button>
+                  </form>
+                </div>
+
+                <div className="max-h-56 overflow-y-auto pr-1">
+                  <TraceabilityTimeline events={detail.epcisEvents} lang={lang} compact />
+                </div>
 
                 {/* Append EPCIS Event inside centered dialog (full-width inputs allowed per ergonomic rule) */}
                 <form onSubmit={handleAppendEpcis} className="space-y-2.5 border-t border-slate-200 pt-4 dark:border-slate-800">
                   <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                     {lang === 'zh-CN' ? '追加 OpenEPCIS 流转事件' : 'Record New EPCIS Event'}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {([
+                      { step: 'shipping', disposition: 'in_transit', loc: 'Regional Distribution Hub', zh: '出库', en: 'Ship' },
+                      { step: 'receiving', disposition: 'sellable_accessible', loc: 'Distributor Warehouse', zh: '收货', en: 'Receive' },
+                      { step: 'retail_selling', disposition: 'sellable_accessible', loc: 'Retail Store', zh: '零售', en: 'Sell' },
+                    ] as Array<{ step: EpcisBizStep; disposition: EpcisDisposition; loc: string; zh: string; en: string }>).map((item) => (
+                      <button
+                        key={item.step}
+                        type="button"
+                        onClick={() => {
+                          setEpcisStep(item.step);
+                          setEpcisDisp(item.disposition);
+                          setEpcisLoc(item.loc);
+                        }}
+                        className="rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-600 hover:border-blue-400 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300"
+                      >
+                        {lang === 'zh-CN' ? item.zh : item.en}
+                      </button>
+                    ))}
                   </div>
                   <div className="grid grid-cols-2 gap-2">
                     <select
