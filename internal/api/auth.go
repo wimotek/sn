@@ -161,7 +161,7 @@ func (s *Server) handleWimotekLogin(w http.ResponseWriter, r *http.Request) {
 		var u UserAccount
 		var permsJSON, lastLogin string
 		err := s.withStore(func(db *sql.DB) error {
-			return db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,'') FROM users WHERE ` + where + ` ORDER BY created_at LIMIT 1`).
+			return db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,'') FROM users WHERE `+where+` ORDER BY created_at LIMIT 1`).
 				Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &permsJSON, &u.Role, &u.Status, &u.Provider, &u.CreatedAt, &lastLogin)
 		})
 		if err == nil {

@@ -19,21 +19,29 @@ import (
 func (s *Server) handleAuditLogs(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	q := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
 	resultFilter := r.URL.Query().Get("result")
-	if resultFilter == "" { resultFilter = "all" }
+	if resultFilter == "" {
+		resultFilter = "all"
+	}
 	logs := []AuditLogEntry{}
 	totalRows := 0
 	_ = s.withStore(func(db *sql.DB) error {
 		_ = db.QueryRow(`SELECT COUNT(*) FROM audit_logs`).Scan(&totalRows)
 		rows, err := db.Query(`SELECT id, actor, actor_role, action, target, result, ip, detail, created_at FROM audit_logs ORDER BY created_at DESC`)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer rows.Close()
 		for rows.Next() {
 			var e AuditLogEntry
 			if err := rows.Scan(&e.ID, &e.Actor, &e.ActorRole, &e.Action, &e.Target, &e.Result, &e.IP, &e.Detail, &e.CreatedAt); err == nil {
-				if resultFilter != "all" && e.Result != resultFilter { continue }
+				if resultFilter != "all" && e.Result != resultFilter {
+					continue
+				}
 				if q != "" {
 					hay := strings.ToLower(e.Actor + " " + e.Action + " " + e.Target + " " + e.Detail + " " + e.IP)
-					if !strings.Contains(hay, q) { continue }
+					if !strings.Contains(hay, q) {
+						continue
+					}
 				}
 				logs = append(logs, e)
 			}
@@ -42,7 +50,7 @@ func (s *Server) handleAuditLogs(w http.ResponseWriter, r *http.Request, u *Auth
 	})
 	cfg := s.cfgMgr.Get()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"logs": logs,
+		"logs":   logs,
 		"policy": map[string]any{"maxRows": cfg.AuditMaxRows, "maxDays": cfg.AuditMaxDays, "currentRows": totalRows},
 	})
 }
@@ -55,8 +63,12 @@ func (s *Server) handleAuditPrune(w http.ResponseWriter, r *http.Request, u *Aut
 	_ = decodeJSON(r, &req)
 	if req.MaxRows >= 50 || req.MaxDays >= 1 {
 		_ = s.cfgMgr.Update(func(c *config.Config) {
-			if req.MaxRows >= 50 { c.AuditMaxRows = req.MaxRows }
-			if req.MaxDays >= 1 { c.AuditMaxDays = req.MaxDays }
+			if req.MaxRows >= 50 {
+				c.AuditMaxRows = req.MaxRows
+			}
+			if req.MaxDays >= 1 {
+				c.AuditMaxDays = req.MaxDays
+			}
 		})
 	}
 	cfg := s.cfgMgr.Get()
@@ -91,7 +103,9 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request, u *Auth
 	backups := []BackupRecord{}
 	_ = s.withStore(func(db *sql.DB) error {
 		rows, err := db.Query(`SELECT id, name, task_key, cron_expr, enabled, retention_days, COALESCE(last_run_at,''), last_status, last_message, next_run_at, run_count FROM tasks ORDER BY id`)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		for rows.Next() {
 			var t ScheduledTask
 			var enabled int
@@ -104,7 +118,9 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request, u *Auth
 		}
 		rows.Close()
 		brows, err := db.Query(`SELECT id, filename, db_driver, size_bytes, created_at, status FROM backups ORDER BY created_at DESC`)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer brows.Close()
 		for brows.Next() {
 			var b BackupRecord
@@ -158,10 +174,18 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request, u *Aut
 		var enabled int
 		var cronExpr string
 		var retention int
-		if err := db.QueryRow(`SELECT enabled, cron_expr, retention_days FROM tasks WHERE id=?`, id).Scan(&enabled, &cronExpr, &retention); err != nil { return err }
-		if req.Enabled != nil { enabled = boolToInt(*req.Enabled) }
-		if strings.TrimSpace(req.CronExpr) != "" { cronExpr = strings.TrimSpace(req.CronExpr) }
-		if req.RetentionDays >= 1 { retention = req.RetentionDays }
+		if err := db.QueryRow(`SELECT enabled, cron_expr, retention_days FROM tasks WHERE id=?`, id).Scan(&enabled, &cronExpr, &retention); err != nil {
+			return err
+		}
+		if req.Enabled != nil {
+			enabled = boolToInt(*req.Enabled)
+		}
+		if strings.TrimSpace(req.CronExpr) != "" {
+			cronExpr = strings.TrimSpace(req.CronExpr)
+		}
+		if req.RetentionDays >= 1 {
+			retention = req.RetentionDays
+		}
 		_, err := db.ExecContext(r.Context(), `UPDATE tasks SET enabled=?, cron_expr=?, retention_days=? WHERE id=?`, enabled, cronExpr, retention, id)
 		return err
 	})
@@ -190,7 +214,9 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request, u *Authed
 	switch taskKey {
 	case "db_backup":
 		ts := strings.NewReplacer("-", "", ":", "", "T", "").Replace(now)
-		if len(ts) > 15 { ts = ts[:15] }
+		if len(ts) > 15 {
+			ts = ts[:15]
+		}
 		filename := fmt.Sprintf("sn-backup-%s-%s.bak", cfg.DBDriver, ts)
 		var size int64
 		_ = s.withStore(func(db *sql.DB) error {
@@ -206,13 +232,18 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request, u *Authed
 		_ = s.withStore(func(db *sql.DB) error {
 			cutoff := time.Now().UTC().Add(-time.Duration(retention) * 24 * time.Hour).Format(time.RFC3339)
 			res, err := db.ExecContext(r.Context(), `DELETE FROM audit_logs WHERE created_at < ?`, cutoff)
-			if err == nil { n, _ := res.RowsAffected(); pruned = int(n) }
+			if err == nil {
+				n, _ := res.RowsAffected()
+				pruned = int(n)
+			}
 			return nil
 		})
 		message = fmt.Sprintf("Rolling storage compacted: %d expired rows pruned", pruned)
 	case "risk_digest":
 		var count int
-		_ = s.withStore(func(db *sql.DB) error { return db.QueryRow(`SELECT COUNT(*) FROM risk_alerts WHERE status='open'`).Scan(&count) })
+		_ = s.withStore(func(db *sql.DB) error {
+			return db.QueryRow(`SELECT COUNT(*) FROM risk_alerts WHERE status='open'`).Scan(&count)
+		})
 		message = fmt.Sprintf("Dispatched digest covering %d open high-risk alert(s)", count)
 	default:
 		var count int
@@ -227,16 +258,20 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request, u *Authed
 	backups := []BackupRecord{}
 	_ = s.withStore(func(db *sql.DB) error {
 		rows, err := db.Query(`SELECT id, filename, db_driver, size_bytes, created_at, status FROM backups ORDER BY created_at DESC`)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer rows.Close()
 		for rows.Next() {
 			var b BackupRecord
-			if err := rows.Scan(&b.ID, &b.Filename, &b.DBDriver, &b.SizeBytes, &b.CreatedAt, &b.Status); err == nil { backups = append(backups, b) }
+			if err := rows.Scan(&b.ID, &b.Filename, &b.DBDriver, &b.SizeBytes, &b.CreatedAt, &b.Status); err == nil {
+				backups = append(backups, b)
+			}
 		}
 		return nil
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"task": map[string]any{"id": id, "lastRunAt": now, "lastStatus": "success", "lastMessage": message},
+		"task":    map[string]any{"id": id, "lastRunAt": now, "lastStatus": "success", "lastMessage": message},
 		"backups": backups,
 	})
 }
@@ -254,14 +289,18 @@ func (s *Server) handleIntegrations(w http.ResponseWriter, r *http.Request, u *A
 				var scopesJSON, lastUsed string
 				var enabled int
 				if err := rows.Scan(&k.ID, &k.Name, &k.Prefix, &scopesJSON, &enabled, &k.CreatedAt, &lastUsed, &k.UsageCount); err == nil {
-					k.Scopes = parseJSONArray(scopesJSON); k.Enabled = enabled != 0; k.LastUsedAt = nullIfEmpty(lastUsed)
+					k.Scopes = parseJSONArray(scopesJSON)
+					k.Enabled = enabled != 0
+					k.LastUsedAt = nullIfEmpty(lastUsed)
 					keys = append(keys, k)
 				}
 			}
 			rows.Close()
 		}
 		rows2, err := db.Query(`SELECT id, name, url, secret_hint, events_json, enabled, COALESCE(last_triggered_at,''), COALESCE(last_status_code,0), failure_count FROM webhooks ORDER BY created_at DESC`)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer rows2.Close()
 		// note: webhooks table has no created_at column; query above ordering may fail silently on some DBs
 		for rows2.Next() {
@@ -269,9 +308,12 @@ func (s *Server) handleIntegrations(w http.ResponseWriter, r *http.Request, u *A
 			var eventsJSON, lastTriggered string
 			var enabled, statusCode int
 			if err := rows2.Scan(&wh.ID, &wh.Name, &wh.URL, &wh.SecretHint, &eventsJSON, &enabled, &lastTriggered, &statusCode, &wh.FailureCount); err == nil {
-				wh.Events = parseJSONArray(eventsJSON); wh.Enabled = enabled != 0
+				wh.Events = parseJSONArray(eventsJSON)
+				wh.Enabled = enabled != 0
 				wh.LastTriggeredAt = nullIfEmpty(lastTriggered)
-				if statusCode > 0 { wh.LastStatusCode = &statusCode }
+				if statusCode > 0 {
+					wh.LastStatusCode = &statusCode
+				}
 				webhooks = append(webhooks, wh)
 			}
 		}
@@ -291,7 +333,9 @@ func (s *Server) handleCreateApiKey(w http.ResponseWriter, r *http.Request, u *A
 	}
 	rawKey := "sn_live_" + randomHex(16)
 	scopes := req.Scopes
-	if len(scopes) == 0 { scopes = []string{"verify:read", "mcp:invoke"} }
+	if len(scopes) == 0 {
+		scopes = []string{"verify:read", "mcp:invoke"}
+	}
 	sum := sha256.Sum256([]byte(rawKey))
 	keyHash := hex.EncodeToString(sum[:])
 	rec := ApiKeyRecord{
@@ -312,7 +356,9 @@ func (s *Server) handleDeleteApiKey(w http.ResponseWriter, r *http.Request, u *A
 	id := r.PathValue("id")
 	var name string
 	err := s.withStore(func(db *sql.DB) error {
-		if err := db.QueryRow(`SELECT name FROM api_keys WHERE id=?`, id).Scan(&name); err != nil { return err }
+		if err := db.QueryRow(`SELECT name FROM api_keys WHERE id=?`, id).Scan(&name); err != nil {
+			return err
+		}
 		_, err := db.ExecContext(r.Context(), `DELETE FROM api_keys WHERE id=?`, id)
 		return err
 	})
@@ -341,7 +387,9 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request, u *
 	rawSecret := "whsec_" + randomHex(16)
 	hint := "whsec_••••" + rawSecret[len(rawSecret)-4:]
 	events := req.Events
-	if len(events) == 0 { events = []string{"risk.high", "scan.forged"} }
+	if len(events) == 0 {
+		events = []string{"risk.high", "scan.forged"}
+	}
 	wh := WebhookConfig{
 		ID: newID("wh"), Name: strings.TrimSpace(req.Name), URL: strings.TrimSpace(req.URL),
 		SecretHint: hint, Events: events, Enabled: true, LastTriggeredAt: nil, LastStatusCode: nil, FailureCount: 0,
@@ -407,7 +455,7 @@ func (s *Server) settingsFromConfig() SystemSettings {
 		DBDriver: cfg.DBDriver, DBSqlitePath: cfg.DBDSN, DBBackupRetentionDays: cfg.DBBackupRetentionDays,
 		CacheMode: cfg.CacheMode, RedisURL: cfg.RedisURL,
 		RedisFallbackActive: s.cache != nil && s.cache.IsFallbackActive(),
-		AllowRegistration: cfg.AllowRegistration, AuditMaxRows: cfg.AuditMaxRows, AuditMaxDays: cfg.AuditMaxDays,
+		AllowRegistration:   cfg.AllowRegistration, AuditMaxRows: cfg.AuditMaxRows, AuditMaxDays: cfg.AuditMaxDays,
 		RateLimitMaxReq: cfg.RateLimitMaxReq, RateLimitWindowSec: cfg.RateLimitWindowSec,
 		RiskRegionThreshold: cfg.RiskRegionThreshold, RiskDeviceThreshold: cfg.RiskDeviceThreshold,
 		OAuth: OAuthSettings{
@@ -429,26 +477,64 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u 
 		return
 	}
 	_ = s.cfgMgr.Update(func(cfg *config.Config) {
-		if v, ok := body["siteName"].(string); ok && strings.TrimSpace(v) != "" { cfg.SiteName = strings.TrimSpace(v) }
-		if v, ok := body["issuerUrl"].(string); ok && strings.TrimSpace(v) != "" { cfg.IssuerURL = strings.TrimRight(strings.TrimSpace(v), "/") }
-		if v, ok := body["allowRegistration"].(bool); ok { cfg.AllowRegistration = v }
-		if v, ok := numValue(body["dbBackupRetentionDays"]); ok && v >= 1 { cfg.DBBackupRetentionDays = v }
-		if v, ok := body["cacheMode"].(string); ok && (v == "redis" || v == "sql_cache") { cfg.CacheMode = v }
-		if v, ok := body["redisUrl"].(string); ok { cfg.RedisURL = strings.TrimSpace(v) }
-		if v, ok := numValue(body["auditMaxRows"]); ok && v >= 50 { cfg.AuditMaxRows = v }
-		if v, ok := numValue(body["auditMaxDays"]); ok && v >= 1 { cfg.AuditMaxDays = v }
-		if v, ok := numValue(body["rateLimitMaxReq"]); ok && v >= 5 { cfg.RateLimitMaxReq = v }
-		if v, ok := numValue(body["rateLimitWindowSec"]); ok && v >= 10 { cfg.RateLimitWindowSec = v }
-		if v, ok := numValue(body["riskRegionThreshold"]); ok && v >= 2 { cfg.RiskRegionThreshold = v }
-		if v, ok := numValue(body["riskDeviceThreshold"]); ok && v >= 2 { cfg.RiskDeviceThreshold = v }
+		if v, ok := body["siteName"].(string); ok && strings.TrimSpace(v) != "" {
+			cfg.SiteName = strings.TrimSpace(v)
+		}
+		if v, ok := body["issuerUrl"].(string); ok && strings.TrimSpace(v) != "" {
+			cfg.IssuerURL = strings.TrimRight(strings.TrimSpace(v), "/")
+		}
+		if v, ok := body["allowRegistration"].(bool); ok {
+			cfg.AllowRegistration = v
+		}
+		if v, ok := numValue(body["dbBackupRetentionDays"]); ok && v >= 1 {
+			cfg.DBBackupRetentionDays = v
+		}
+		if v, ok := body["cacheMode"].(string); ok && (v == "redis" || v == "sql_cache") {
+			cfg.CacheMode = v
+		}
+		if v, ok := body["redisUrl"].(string); ok {
+			cfg.RedisURL = strings.TrimSpace(v)
+		}
+		if v, ok := numValue(body["auditMaxRows"]); ok && v >= 50 {
+			cfg.AuditMaxRows = v
+		}
+		if v, ok := numValue(body["auditMaxDays"]); ok && v >= 1 {
+			cfg.AuditMaxDays = v
+		}
+		if v, ok := numValue(body["rateLimitMaxReq"]); ok && v >= 5 {
+			cfg.RateLimitMaxReq = v
+		}
+		if v, ok := numValue(body["rateLimitWindowSec"]); ok && v >= 10 {
+			cfg.RateLimitWindowSec = v
+		}
+		if v, ok := numValue(body["riskRegionThreshold"]); ok && v >= 2 {
+			cfg.RiskRegionThreshold = v
+		}
+		if v, ok := numValue(body["riskDeviceThreshold"]); ok && v >= 2 {
+			cfg.RiskDeviceThreshold = v
+		}
 		if oauth, ok := body["oauth"].(map[string]any); ok {
-			if v, ok := oauth["wimotekEnabled"].(bool); ok { cfg.OAuth.WimotekEnabled = v }
-			if v, ok := oauth["issuerUrl"].(string); ok { cfg.OAuth.IssuerURL = strings.TrimSpace(v) }
-			if v, ok := oauth["clientId"].(string); ok { cfg.OAuth.ClientID = strings.TrimSpace(v) }
-			if v, ok := oauth["redirectUri"].(string); ok { cfg.OAuth.RedirectURI = strings.TrimSpace(v) }
-			if v, ok := oauth["scopes"].(string); ok { cfg.OAuth.Scopes = strings.TrimSpace(v) }
-			if v, ok := oauth["autoProvisionRole"].(string); ok && validRole(v) { cfg.OAuth.AutoProvisionRole = v }
-			if v, ok := oauth["clientSecret"].(string); ok && strings.TrimSpace(v) != "" { cfg.OAuth.ClientSecret = strings.TrimSpace(v) }
+			if v, ok := oauth["wimotekEnabled"].(bool); ok {
+				cfg.OAuth.WimotekEnabled = v
+			}
+			if v, ok := oauth["issuerUrl"].(string); ok {
+				cfg.OAuth.IssuerURL = strings.TrimSpace(v)
+			}
+			if v, ok := oauth["clientId"].(string); ok {
+				cfg.OAuth.ClientID = strings.TrimSpace(v)
+			}
+			if v, ok := oauth["redirectUri"].(string); ok {
+				cfg.OAuth.RedirectURI = strings.TrimSpace(v)
+			}
+			if v, ok := oauth["scopes"].(string); ok {
+				cfg.OAuth.Scopes = strings.TrimSpace(v)
+			}
+			if v, ok := oauth["autoProvisionRole"].(string); ok && validRole(v) {
+				cfg.OAuth.AutoProvisionRole = v
+			}
+			if v, ok := oauth["clientSecret"].(string); ok && strings.TrimSpace(v) != "" {
+				cfg.OAuth.ClientSecret = strings.TrimSpace(v)
+			}
 		}
 	})
 	s.writeAudit(r, u, "settings.update", "system_settings", "success", fmt.Sprintf("Updated platform settings (allowRegistration=%t, cache=%s)", s.cfgMgr.Get().AllowRegistration, s.cfgMgr.Get().CacheMode))
@@ -458,8 +544,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u 
 // helpers for settings numeric parsing
 func numValue(v any) (int, bool) {
 	switch n := v.(type) {
-	case float64: return int(n), true
-	case int: return n, true
+	case float64:
+		return int(n), true
+	case int:
+		return n, true
 	}
 	return 0, false
 }

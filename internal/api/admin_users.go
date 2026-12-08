@@ -16,7 +16,9 @@ func (s *Server) handleRiskAlerts(w http.ResponseWriter, r *http.Request, u *Aut
 	alerts := []RiskAlert{}
 	_ = s.withStore(func(db *sql.DB) error {
 		rows, err := db.Query(`SELECT id, code, reason, severity, status, region_count, device_count, regions_json, detail, created_at, COALESCE(resolved_at,''), COALESCE(resolved_by,'') FROM risk_alerts ORDER BY created_at DESC`)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer rows.Close()
 		for rows.Next() {
 			var a RiskAlert
@@ -36,12 +38,12 @@ func (s *Server) handleRiskAlerts(w http.ResponseWriter, r *http.Request, u *Aut
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"alerts": alerts,
+		"alerts":             alerts,
 		"rateLimitActiveIps": []any{},
 		"thresholds": map[string]any{
-			"regionThreshold": cfg.RiskRegionThreshold,
-			"deviceThreshold": cfg.RiskDeviceThreshold,
-			"rateLimitMaxReq": cfg.RateLimitMaxReq,
+			"regionThreshold":    cfg.RiskRegionThreshold,
+			"deviceThreshold":    cfg.RiskDeviceThreshold,
+			"rateLimitMaxReq":    cfg.RateLimitMaxReq,
 			"rateLimitWindowSec": cfg.RateLimitWindowSec,
 		},
 	})
@@ -58,7 +60,9 @@ func (s *Server) handleRiskAlertUpdate(w http.ResponseWriter, r *http.Request, u
 	var code, reason string
 	err := s.withStore(func(db *sql.DB) error {
 		tx, err := db.BeginTx(r.Context(), nil)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer tx.Rollback()
 		if err := tx.QueryRowContext(r.Context(), `SELECT code, reason FROM risk_alerts WHERE id=?`, id).Scan(&code, &reason); err != nil {
 			return err
@@ -99,7 +103,9 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request, u *Auth
 	users := []UserAccount{}
 	_ = s.withStore(func(db *sql.DB) error {
 		rows, err := db.Query(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,'') FROM users ORDER BY created_at DESC`)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer rows.Close()
 		for rows.Next() {
 			var acc UserAccount
@@ -113,9 +119,9 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request, u *Auth
 		return nil
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"users": users,
+		"users":             users,
 		"allowRegistration": s.cfgMgr.Get().AllowRegistration,
-		"rolePermissions": rolePermissions,
+		"rolePermissions":   rolePermissions,
 	})
 }
 
@@ -146,18 +152,26 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		return
 	}
 	role := req.Role
-	if !validRole(role) { role = "viewer" }
+	if !validRole(role) {
+		role = "viewer"
+	}
 	perms := req.Permissions
-	if len(perms) == 0 { perms = rolePermissions[role] }
+	if len(perms) == 0 {
+		perms = rolePermissions[role]
+	}
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to hash password"})
 		return
 	}
 	email := strings.TrimSpace(req.Email)
-	if email == "" { email = cleanUser + "@sn-verify.io" }
+	if email == "" {
+		email = cleanUser + "@sn-verify.io"
+	}
 	display := strings.TrimSpace(req.DisplayName)
-	if display == "" { display = cleanUser }
+	if display == "" {
+		display = cleanUser
+	}
 	acc := UserAccount{
 		ID: newID("usr"), Username: cleanUser, Email: email, DisplayName: display,
 		Role: role, Permissions: perms, Status: "active", Provider: "local", CreatedAt: nowISO(), LastLoginAt: nil,
@@ -194,7 +208,9 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 	}
 	err := s.withStore(func(db *sql.DB) error {
 		tx, err := db.BeginTx(r.Context(), nil)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer tx.Rollback()
 		var role, status, display string
 		var permsJSON string
@@ -203,11 +219,19 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		}
 		if validRole(req.Role) {
 			role = req.Role
-			if len(req.Permissions) == 0 { permsJSON = marshalJSON(rolePermissions[role]) }
+			if len(req.Permissions) == 0 {
+				permsJSON = marshalJSON(rolePermissions[role])
+			}
 		}
-		if len(req.Permissions) > 0 { permsJSON = marshalJSON(req.Permissions) }
-		if req.Status == "active" || req.Status == "locked" { status = req.Status }
-		if strings.TrimSpace(req.DisplayName) != "" { display = strings.TrimSpace(req.DisplayName) }
+		if len(req.Permissions) > 0 {
+			permsJSON = marshalJSON(req.Permissions)
+		}
+		if req.Status == "active" || req.Status == "locked" {
+			status = req.Status
+		}
+		if strings.TrimSpace(req.DisplayName) != "" {
+			display = strings.TrimSpace(req.DisplayName)
+		}
 		_, _ = tx.ExecContext(r.Context(), `UPDATE users SET role=?, status=?, permissions_json=?, display_name=? WHERE id=?`, role, status, permsJSON, display, id)
 		return tx.Commit()
 	})
@@ -221,7 +245,10 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		var permsJSON, lastLogin string
 		err := db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,'') FROM users WHERE id=?`, id).
 			Scan(&acc.ID, &acc.Username, &acc.Email, &acc.DisplayName, &permsJSON, &acc.Role, &acc.Status, &acc.Provider, &acc.CreatedAt, &lastLogin)
-		if err == nil { acc.Permissions = parseJSONArray(permsJSON); acc.LastLoginAt = nullIfEmpty(lastLogin) }
+		if err == nil {
+			acc.Permissions = parseJSONArray(permsJSON)
+			acc.LastLoginAt = nullIfEmpty(lastLogin)
+		}
 		return err
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"user": acc})
@@ -235,7 +262,9 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, u *Aut
 	}
 	var username string
 	err := s.withStore(func(db *sql.DB) error {
-		if err := db.QueryRow(`SELECT username FROM users WHERE id=?`, id).Scan(&username); err != nil { return err }
+		if err := db.QueryRow(`SELECT username FROM users WHERE id=?`, id).Scan(&username); err != nil {
+			return err
+		}
 		_, err := db.ExecContext(r.Context(), `DELETE FROM users WHERE id=?`, id)
 		return err
 	})

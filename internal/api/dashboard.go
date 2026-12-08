@@ -40,7 +40,9 @@ func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request, u 
 	}
 
 	err := s.withStore(func(db *sql.DB) error {
-		if err := db.QueryRow(`SELECT COUNT(*) FROM serial_codes`).Scan(&totalCodes); err != nil { return err }
+		if err := db.QueryRow(`SELECT COUNT(*) FROM serial_codes`).Scan(&totalCodes); err != nil {
+			return err
+		}
 		_ = db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE status='active'`).Scan(&activeCodes)
 		_ = db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE status='unactivated'`).Scan(&unactivatedCodes)
 		_ = db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE status='revoked'`).Scan(&revokedCodes)
@@ -48,11 +50,15 @@ func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request, u 
 		_ = db.QueryRow(`SELECT COUNT(*) FROM batches`).Scan(&totalBatches)
 
 		rows, err := db.Query(`SELECT outcome, country, city, scanned_at FROM scan_logs ORDER BY scanned_at DESC`)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer rows.Close()
 		for rows.Next() {
 			var outcome, country, city, scannedAt string
-			if err := rows.Scan(&outcome, &country, &city, &scannedAt); err != nil { continue }
+			if err := rows.Scan(&outcome, &country, &city, &scannedAt); err != nil {
+				continue
+			}
 			totalScans++
 			outcomeCounts[outcome]++
 			geoKey := country + " / " + city
@@ -62,15 +68,22 @@ func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request, u 
 				geoMap[geoKey] = g
 			}
 			g.Scans++
-			if outcome == "FORGED" || outcome == "RATE_LIMITED" { g.Forged++ }
-			if outcome == "REPEAT_SCAN" { g.RiskCount++ }
+			if outcome == "FORGED" || outcome == "RATE_LIMITED" {
+				g.Forged++
+			}
+			if outcome == "REPEAT_SCAN" {
+				g.RiskCount++
+			}
 			if len(scannedAt) >= 10 {
 				dayKey := scannedAt[5:10]
 				if b := dayMap[dayKey]; b != nil {
 					switch outcome {
-					case "FIRST_GENUINE": b.Genuine++
-					case "REPEAT_SCAN": b.Repeat++
-					default: b.Blocked++
+					case "FIRST_GENUINE":
+						b.Genuine++
+					case "REPEAT_SCAN":
+						b.Repeat++
+					default:
+						b.Blocked++
 					}
 				}
 			}
@@ -88,7 +101,9 @@ func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request, u 
 	})
 
 	topRegions := make([]*geoBucket, 0, len(geoMap))
-	for _, g := range geoMap { topRegions = append(topRegions, g) }
+	for _, g := range geoMap {
+		topRegions = append(topRegions, g)
+	}
 	sort.Slice(topRegions, func(i, j int) bool { return topRegions[i].Scans > topRegions[j].Scans })
 
 	trend := make([]*dayBucket, 0, 7)
@@ -101,7 +116,9 @@ func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request, u 
 	recentScans := []ScanLogRecord{}
 	_ = s.withStore(func(db *sql.DB) error {
 		rows, err := db.Query(`SELECT id, code, outcome, ip, country, region, city, device_hash, user_agent, latency_ms, scanned_at FROM scan_logs ORDER BY scanned_at DESC LIMIT 12`)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer rows.Close()
 		for rows.Next() {
 			var rec ScanLogRecord
@@ -116,7 +133,9 @@ func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request, u 
 	openAlerts := []RiskAlert{}
 	_ = s.withStore(func(db *sql.DB) error {
 		rows, err := db.Query(`SELECT id, code, reason, severity, status, region_count, device_count, regions_json, detail, created_at FROM risk_alerts WHERE status='open' ORDER BY created_at DESC LIMIT 6`)
-		if err != nil { return err }
+		if err != nil {
+			return err
+		}
 		defer rows.Close()
 		for rows.Next() {
 			var a RiskAlert
@@ -143,26 +162,28 @@ func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request, u 
 		return nil
 	})
 	cacheMode := cfg.CacheMode
-	if s.cache != nil && s.cache.IsFallbackActive() { cacheMode = "sql_cache" }
+	if s.cache != nil && s.cache.IsFallbackActive() {
+		cacheMode = "sql_cache"
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"summary": map[string]any{
 			"totalCodes": totalCodes, "activeCodes": activeCodes,
 			"unactivatedCodes": unactivatedCodes, "revokedCodes": revokedCodes,
 			"totalBatches": totalBatches, "totalScans": totalScans,
-			"forgedIntercepted": outcomeCounts["FORGED"] + outcomeCounts["RATE_LIMITED"],
+			"forgedIntercepted":  outcomeCounts["FORGED"] + outcomeCounts["RATE_LIMITED"],
 			"openHighRiskAlerts": openHighRisk, "riskFlaggedCodes": riskFlaggedCodes,
 		},
 		"outcomeCounts": outcomeCounts,
-		"trend": trend,
-		"geoBreakdown": topRegions,
-		"recentScans": recentScans,
-		"openAlerts": openAlerts,
+		"trend":         trend,
+		"geoBreakdown":  topRegions,
+		"recentScans":   recentScans,
+		"openAlerts":    openAlerts,
 		"infrastructure": map[string]any{
-			"dbDriver": cfg.DBDriver,
-			"cacheMode": cacheMode,
+			"dbDriver":            cfg.DBDriver,
+			"cacheMode":           cacheMode,
 			"redisFallbackActive": s.cache != nil && s.cache.IsFallbackActive(),
-			"latestBackup": latestBackup,
+			"latestBackup":        latestBackup,
 		},
 	})
 }
