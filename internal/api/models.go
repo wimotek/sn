@@ -79,6 +79,9 @@ type WarrantyPolicy struct {
 	CreatedAt     string `json:"createdAt"`
 	// CodeCount is how many serial codes reference this exact policy version.
 	CodeCount int `json:"codeCount"`
+	// BatchRefs is how many batches still carry this policy. Retiring a policy
+	// with live batch references blocks future outbound fulfilment.
+	BatchRefs int `json:"batchRefs"`
 }
 
 type SerialCodeRecord struct {
@@ -228,25 +231,37 @@ type OAuthSettings struct {
 	AutoProvisionRole string `json:"autoProvisionRole"`
 }
 
+type CodeSchemeSetting struct {
+	ID          string `json:"id"`
+	Prefix      string `json:"prefix"`
+	TotalLength int    `json:"totalLength"`
+	Status      string `json:"status"`
+	CreatedAt   string `json:"createdAt"`
+}
+
 type SystemSettings struct {
-	Initialized           bool          `json:"initialized"`
-	SiteName              string        `json:"siteName"`
-	IssuerURL             string        `json:"issuerUrl"`
-	DBDriver              string        `json:"dbDriver"`
-	DBHost                string        `json:"dbHost,omitempty"`
-	DBPort                int           `json:"dbPort,omitempty"`
-	DBName                string        `json:"dbName,omitempty"`
-	DBSqlitePath          string        `json:"dbSqlitePath"`
-	DBBackupRetentionDays int           `json:"dbBackupRetentionDays"`
-	CacheMode             string        `json:"cacheMode"`
-	RedisURL              string        `json:"redisUrl,omitempty"`
-	RedisFallbackActive   bool          `json:"redisFallbackActive"`
-	AllowRegistration     bool          `json:"allowRegistration"`
-	AuditMaxRows          int           `json:"auditMaxRows"`
-	AuditMaxDays          int           `json:"auditMaxDays"`
-	RateLimitMaxReq       int           `json:"rateLimitMaxReq"`
-	RateLimitWindowSec    int           `json:"rateLimitWindowSec"`
-	RiskRegionThreshold   int           `json:"riskRegionThreshold"`
-	RiskDeviceThreshold   int           `json:"riskDeviceThreshold"`
-	OAuth                 OAuthSettings `json:"oauth"`
+	Initialized           bool                `json:"initialized"`
+	SiteName              string              `json:"siteName"`
+	IssuerURL             string              `json:"issuerUrl"`
+	DBDriver              string              `json:"dbDriver"`
+	DBHost                string              `json:"dbHost,omitempty"`
+	DBPort                int                 `json:"dbPort,omitempty"`
+	DBName                string              `json:"dbName,omitempty"`
+	DBSqlitePath          string              `json:"dbSqlitePath"`
+	DBBackupRetentionDays int                 `json:"dbBackupRetentionDays"`
+	CacheMode             string              `json:"cacheMode"`
+	RedisURL              string              `json:"redisUrl,omitempty"`
+	RedisFallbackActive   bool                `json:"redisFallbackActive"`
+	AllowRegistration     bool                `json:"allowRegistration"`
+	AuditMaxRows          int                 `json:"auditMaxRows"`
+	AuditMaxDays          int                 `json:"auditMaxDays"`
+	RateLimitMaxReq       int                 `json:"rateLimitMaxReq"`
+	RateLimitWindowSec    int                 `json:"rateLimitWindowSec"`
+	RiskRegionThreshold   int                 `json:"riskRegionThreshold"`
+	RiskDeviceThreshold   int                 `json:"riskDeviceThreshold"`
+	CodePrefix            string              `json:"codePrefix"`
+	CodeLength            int                 `json:"codeLength"`
+	CodeSchemes           []CodeSchemeSetting `json:"codeSchemes"`
+	AliasLookupEnabled    bool                `json:"aliasLookupEnabled"`
+	OAuth                 OAuthSettings       `json:"oauth"`
 }

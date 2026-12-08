@@ -155,4 +155,37 @@ func TestMigrateLegacySerialCodeColumns(t *testing.T) {
 	if dealerCount2 != dealerCount {
 		t.Fatalf("dealers duplicated after re-run: %d -> %d", dealerCount, dealerCount2)
 	}
+
+	// Upgrading a pre-alias database must create the alias table and the two
+	// audit columns. A missing column here previously produced HTTP 500 on the
+	// console, so assert with real inserts rather than pragma inspection.
+	if _, err := store.DB.Exec(
+		`INSERT INTO serial_code_aliases (alias_code, official_code, source, note, created_at) VALUES (?,?,?,?,?)`,
+		"LEGACY-000001", "SN-TEST-0001-0001-00", "legacy_import", "", "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatalf("alias table missing after migration: %v", err)
+	}
+	var mappedOfficial string
+	if err := store.DB.QueryRow(`SELECT official_code FROM serial_code_aliases WHERE alias_code = ?`, "LEGACY-000001").
+		Scan(&mappedOfficial); err != nil {
+		t.Fatalf("alias lookup after migration: %v", err)
+	}
+	if mappedOfficial != "SN-TEST-0001-0001-00" {
+		t.Fatalf("alias mapped to %q, want the official code", mappedOfficial)
+	}
+
+	if _, err := store.DB.Exec(
+		`INSERT INTO scan_logs (id, code, query_code, code_source, outcome, ip, country, region, city, device_hash, user_agent, latency_ms, scanned_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		"scn-migrate-test", "SN-TEST-0001-0001-00", "LEGACY-000001", "alias", "FIRST_GENUINE",
+		"127.0.0.1", "CN", "Shanghai", "Shanghai", "dev", "test", 1, "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatalf("scan_logs audit columns missing after migration: %v", err)
+	}
+	var savedQuery, savedSource string
+	if err := store.DB.QueryRow(`SELECT query_code, code_source FROM scan_logs WHERE id = ?`, "scn-migrate-test").
+		Scan(&savedQuery, &savedSource); err != nil {
+		t.Fatalf("read scan_logs audit columns: %v", err)
+	}
+	if savedQuery != "LEGACY-000001" || savedSource != "alias" {
+		t.Fatalf("scan log audit = %q / %q, want LEGACY-000001 / alias", savedQuery, savedSource)
+	}
 }

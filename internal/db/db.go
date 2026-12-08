@@ -171,6 +171,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 			effective_from VARCHAR(32) NOT NULL DEFAULT '',
 			created_at VARCHAR(64) NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS serial_code_aliases (
+			alias_code VARCHAR(128) PRIMARY KEY,
+			official_code VARCHAR(32) NOT NULL,
+			source VARCHAR(32) NOT NULL DEFAULT 'legacy_import',
+			note VARCHAR(255) NOT NULL DEFAULT '',
+			created_at VARCHAR(64) NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_alias_official ON serial_code_aliases (official_code)`,
 		`CREATE TABLE IF NOT EXISTS serial_codes (
 			code VARCHAR(32) PRIMARY KEY,
 			serial VARCHAR(32) NOT NULL,
@@ -421,6 +429,15 @@ func (s *Store) migrateLegacySerialCodeColumns(ctx context.Context) error {
 		{name: "policy_id", definition: "VARCHAR(64)"},
 	}
 	if err := s.ensureColumns(ctx, "batches", batchColumns); err != nil {
+		return err
+	}
+	// Audit the exact string a customer typed. A legacy alias can be longer
+	// than the 32-char official code column, so this is a separate wide column
+	// (MySQL would silently truncate if we reused scan_logs.code).
+	if err := s.ensureColumns(ctx, "scan_logs", []migrationColumn{
+		{name: "query_code", definition: "VARCHAR(128) NOT NULL DEFAULT ''"},
+		{name: "code_source", definition: "VARCHAR(16) NOT NULL DEFAULT 'official'"},
+	}); err != nil {
 		return err
 	}
 

@@ -56,25 +56,60 @@ type OAuthConfig struct {
 	AutoProvisionRole string `json:"autoProvisionRole"`
 }
 
+// CodeScheme is an immutable entry in the code-format registry. Changing the
+// prefix or length NEVER mutates an existing scheme: the old one is retired and
+// a new active scheme is appended, so every code ever issued stays verifiable.
+// TotalLength counts normalized characters (prefix + payload + 2 check digits),
+// separators are not counted. Valid range is 8..20.
+type CodeScheme struct {
+	ID          string `json:"id"`
+	Prefix      string `json:"prefix"`
+	TotalLength int    `json:"totalLength"`
+	Status      string `json:"status"` // active | retired
+	CreatedAt   string `json:"createdAt"`
+}
+
+func (s CodeScheme) PayloadLength() int { return s.TotalLength - len(s.Prefix) - 2 }
+
 type Config struct {
-	Initialized           bool        `json:"initialized"`
-	SiteName              string      `json:"siteName"`
-	IssuerURL             string      `json:"issuerUrl"`
-	DBDriver              string      `json:"dbDriver"` // sqlite3 | mysql
-	DBDSN                 string      `json:"dbDsn"`
-	DBBackupRetentionDays int         `json:"dbBackupRetentionDays"`
-	CacheMode             string      `json:"cacheMode"` // redis | sql_cache
-	RedisURL              string      `json:"redisUrl,omitempty"`
-	AllowRegistration     bool        `json:"allowRegistration"`
-	AuditMaxRows          int         `json:"auditMaxRows"`
-	AuditMaxDays          int         `json:"auditMaxDays"`
-	RateLimitMaxReq       int         `json:"rateLimitMaxReq"`
-	RateLimitWindowSec    int         `json:"rateLimitWindowSec"`
-	RiskRegionThreshold   int         `json:"riskRegionThreshold"`
-	RiskDeviceThreshold   int         `json:"riskDeviceThreshold"`
-	SessionSecret         string      `json:"sessionSecret"`
-	CodeHMACKey           string      `json:"codeHmacKey"`
-	OAuth                 OAuthConfig `json:"oauth"`
+	Initialized           bool   `json:"initialized"`
+	SiteName              string `json:"siteName"`
+	IssuerURL             string `json:"issuerUrl"`
+	DBDriver              string `json:"dbDriver"` // sqlite3 | mysql
+	DBDSN                 string `json:"dbDsn"`
+	DBBackupRetentionDays int    `json:"dbBackupRetentionDays"`
+	CacheMode             string `json:"cacheMode"` // redis | sql_cache
+	RedisURL              string `json:"redisUrl,omitempty"`
+	AllowRegistration     bool   `json:"allowRegistration"`
+	AuditMaxRows          int    `json:"auditMaxRows"`
+	AuditMaxDays          int    `json:"auditMaxDays"`
+	RateLimitMaxReq       int    `json:"rateLimitMaxReq"`
+	RateLimitWindowSec    int    `json:"rateLimitWindowSec"`
+	RiskRegionThreshold   int    `json:"riskRegionThreshold"`
+	RiskDeviceThreshold   int    `json:"riskDeviceThreshold"`
+	SessionSecret         string `json:"sessionSecret"`
+	CodeHMACKey           string `json:"codeHmacKey"`
+	// CodeSchemes is append-only and MAY BE EMPTY. An empty registry is a valid
+	// state right after installation: no code has been issued yet, so there is
+	// no format to preserve. The administrator creates the first entry from the
+	// console before any generation is allowed. Verification walks ALL entries
+	// including retired ones; generation uses ActiveCodeScheme() only.
+	CodeSchemes        []CodeScheme `json:"codeSchemes"`
+	AliasLookupEnabled bool         `json:"aliasLookupEnabled"`
+	OAuth              OAuthConfig  `json:"oauth"`
+}
+
+// ActiveCodeScheme returns the format used for newly generated codes. The
+// second return value is false when the registry is empty or has no active row;
+// callers MUST check it instead of silently generating codes under a made-up
+// format, which would make those codes permanently unverifiable.
+func (c Config) ActiveCodeScheme() (CodeScheme, bool) {
+	for _, s := range c.CodeSchemes {
+		if s.Status == "active" {
+			return s, true
+		}
+	}
+	return CodeScheme{}, false
 }
 
 type Manager struct {
@@ -114,6 +149,11 @@ func (m *Manager) defaultConfig() Config {
 		RiskDeviceThreshold:   4,
 		SessionSecret:         randomHex(32),
 		CodeHMACKey:           randomHex(32),
+		// No format is pre-registered. Setup only provisions the database and
+		// the super admin; the first code format is created afterwards from the
+		// console. This keeps a fresh installation free of a never-used SN row.
+		CodeSchemes:        []CodeScheme{},
+		AliasLookupEnabled: false,
 		OAuth: OAuthConfig{
 			WimotekEnabled:           envBoolOr("OAUTH_ENABLED", false),
 			IssuerURL:                envOr("OAUTH_ISSUER", "https://auth.wimotek.com"),
@@ -181,6 +221,11 @@ func (m *Manager) load() error {
 	if loaded.CodeHMACKey == "" {
 		loaded.CodeHMACKey = randomHex(32)
 	}
+	// A config.json written by an older build has no codeSchemes field; an
+	// empty registry is deliberately left empty. Such a deployment never issued
+	// a code under a built-in format, so there is nothing to preserve. The
+	// administrator creates the first entry from the console.
+	loaded.CodeSchemes = normalizeSchemes(loaded.CodeSchemes)
 	// The client secret is ALWAYS sourced from the server environment,
 	// never from config.json (which may be world-readable in a container).
 	loaded.OAuth.ClientSecret = os.Getenv("OAUTH_CLIENT_SECRET")
@@ -215,6 +260,9 @@ func (m *Manager) CompleteSetup(next Config) error {
 	if next.CodeHMACKey == "" {
 		next.CodeHMACKey = m.cfg.CodeHMACKey
 	}
+	// An empty code-format registry is valid at the end of setup. Do not seed a
+	// default format: first generation is blocked until one is created.
+	next.CodeSchemes = normalizeSchemes(next.CodeSchemes)
 	next.Initialized = true
 
 	if err := m.writeAtomicLocked(next); err != nil {
@@ -255,4 +303,35 @@ func randomHex(n int) string {
 	buf := make([]byte, n)
 	_, _ = rand.Read(buf)
 	return hex.EncodeToString(buf)
+}
+
+// normalizeSchemes guarantees at most one active scheme. An EMPTY registry is
+// valid and stays empty: a fresh installation has no issued codes yet, so
+// inventing a default format would create a misleading, never-used entry.
+func normalizeSchemes(in []CodeScheme) []CodeScheme {
+	out := make([]CodeScheme, 0, len(in))
+	activeSeen := false
+	for _, s := range in {
+		if s.ID == "" || s.Prefix == "" || s.TotalLength == 0 {
+			continue
+		}
+		if s.Status != "active" && s.Status != "retired" {
+			s.Status = "retired"
+		}
+		if s.Status == "active" {
+			if activeSeen {
+				s.Status = "retired"
+			} else {
+				activeSeen = true
+			}
+		}
+		out = append(out, s)
+	}
+	if len(out) == 0 {
+		return out
+	}
+	if !activeSeen {
+		out[len(out)-1].Status = "active"
+	}
+	return out
 }

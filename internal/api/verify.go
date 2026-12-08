@@ -46,8 +46,12 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	now := nowISO()
 
-	extracted, _ := sncrypto.ExtractFromInput(req.Code)
-	validChecksum, formatted := sncrypto.VerifyCodeChecksum(extracted, cfg.CodeHMACKey)
+	// Resolve a legacy alias BEFORE checksum evaluation. The checksum is always
+	// computed on the official signed code, never skipped for an alias.
+	schemes := cryptoSchemes(cfg)
+	candidate, codeSource := s.resolveOfficialCode(r.Context(), req.Code, schemes)
+	queryCode := strings.ToUpper(strings.TrimSpace(req.Code))
+	validChecksum, formatted, _ := sncrypto.VerifyCodeChecksum(candidate, cfg.CodeHMACKey, schemes)
 
 	allowed, remaining := s.cache.AllowRate(r.Context(), ip, cfg.RateLimitMaxReq, cfg.RateLimitWindowSec)
 
@@ -169,8 +173,8 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.withStore(func(db *sql.DB) error {
 		_, err := db.ExecContext(r.Context(),
-			`INSERT INTO scan_logs (id, code, outcome, ip, country, region, city, device_hash, user_agent, latency_ms, scanned_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			newID("scn"), formatted, outcome, ip, geo.Country, geo.Region, geo.City, device, userAgent, latency, now)
+			`INSERT INTO scan_logs (id, code, query_code, code_source, outcome, ip, country, region, city, device_hash, user_agent, latency_ms, scanned_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			newID("scn"), formatted, queryCode, codeSource, outcome, ip, geo.Country, geo.Region, geo.City, device, userAgent, latency, now)
 		return err
 	})
 
@@ -227,6 +231,7 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, status, map[string]any{
 		"outcome": outcome, "code": formatted, "validChecksum": validChecksum,
+		"queryCode": queryCode, "resolvedCode": formatted, "codeSource": codeSource,
 		"product": product, "gs1DigitalLink": gs1Link,
 		"scanCount": rec.ScanCount, "firstScanAt": rec.FirstScanAt, "firstScanRegion": rec.FirstScanRegion,
 		"currentRegion": geo.Label, "riskFlagged": rec.RiskFlagged, "riskReasons": riskReasons,

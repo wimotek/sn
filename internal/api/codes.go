@@ -201,7 +201,8 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request, u *A
 	policies := []WarrantyPolicy{}
 	err := s.withStore(func(db *sql.DB) error {
 		rows, err := db.Query(`SELECT p.id, p.name, p.version, p.months, p.start_rule, p.terms, p.status, p.effective_from, p.created_at,
-			(SELECT COUNT(*) FROM serial_codes sc WHERE sc.policy_id = p.id)
+			(SELECT COUNT(*) FROM serial_codes sc WHERE sc.policy_id = p.id),
+			(SELECT COUNT(*) FROM batches b WHERE b.policy_id = p.id)
 			FROM warranty_policies p ORDER BY p.name, p.version`)
 		if err != nil {
 			return err
@@ -209,7 +210,7 @@ func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request, u *A
 		defer rows.Close()
 		for rows.Next() {
 			var p WarrantyPolicy
-			if err := rows.Scan(&p.ID, &p.Name, &p.Version, &p.Months, &p.StartRule, &p.Terms, &p.Status, &p.EffectiveFrom, &p.CreatedAt, &p.CodeCount); err == nil {
+			if err := rows.Scan(&p.ID, &p.Name, &p.Version, &p.Months, &p.StartRule, &p.Terms, &p.Status, &p.EffectiveFrom, &p.CreatedAt, &p.CodeCount, &p.BatchRefs); err == nil {
 				policies = append(policies, p)
 			}
 		}
@@ -303,6 +304,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, u *A
 		Status *string `json:"status"`
 		Months *int    `json:"months"`
 		Terms  *string `json:"terms"`
+		Force  *bool   `json:"force"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -323,7 +325,10 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, u *A
 	}
 
 	var policy WarrantyPolicy
-	notFound := false
+	var impact struct{ batchRefs, codeRefs int }
+	samples := []string{}
+	notFound, blocked := false, false
+	force := req.Force != nil && *req.Force
 	err := s.withStore(func(db *sql.DB) error {
 		err := db.QueryRow(`SELECT id, name, version, months, start_rule, terms, status, effective_from, created_at FROM warranty_policies WHERE id = ?`, id).
 			Scan(&policy.ID, &policy.Name, &policy.Version, &policy.Months, &policy.StartRule, &policy.Terms, &policy.Status, &policy.EffectiveFrom, &policy.CreatedAt)
@@ -334,6 +339,29 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, u *A
 		if err != nil {
 			return err
 		}
+
+		// Retiring a policy that still owns live batches silently breaks every
+		// future outbound fulfilment (handleCodeFulfillment rejects retired
+		// policies). Surface the blast radius instead of letting an operator
+		// discover it after the fact. force=true is an explicit override.
+		if status == "retired" && policy.Status != "retired" {
+			_ = db.QueryRow(`SELECT COUNT(*) FROM batches WHERE policy_id = ?`, id).Scan(&impact.batchRefs)
+			_ = db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE policy_id = ?`, id).Scan(&impact.codeRefs)
+			if (impact.batchRefs > 0 || impact.codeRefs > 0) && !force {
+				if rows, qerr := db.Query(`SELECT batch_no FROM batches WHERE policy_id = ? ORDER BY created_at DESC LIMIT 5`, id); qerr == nil {
+					for rows.Next() {
+						var b string
+						if rows.Scan(&b) == nil {
+							samples = append(samples, b)
+						}
+					}
+					_ = rows.Close()
+				}
+				blocked = true
+				return nil
+			}
+		}
+
 		policy.Status = status
 		_, err = db.ExecContext(r.Context(), `UPDATE warranty_policies SET status=? WHERE id=?`, status, id)
 		return err
@@ -347,10 +375,28 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, u *A
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Warranty policy not found"})
 		return
 	}
+	if blocked {
+		s.writeAudit(r, u, "warranty_policies.update", id, "blocked",
+			fmt.Sprintf("Retire blocked: %d batches / %d codes still reference %s v%d", impact.batchRefs, impact.codeRefs, policy.Name, policy.Version))
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":         "Policy is still referenced by batches or codes; rebind them to a new version before retiring",
+			"code":          "policy_in_use",
+			"batchRefs":     impact.batchRefs,
+			"codeRefs":      impact.codeRefs,
+			"sampleBatches": samples,
+		})
+		return
+	}
 	_ = s.withStore(func(db *sql.DB) error {
-		return db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE policy_id = ?`, id).Scan(&policy.CodeCount)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE policy_id = ?`, id).Scan(&policy.CodeCount)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM batches WHERE policy_id = ?`, id).Scan(&policy.BatchRefs)
+		return nil
 	})
-	s.writeAudit(r, u, "warranty_policies.update", id, "success", fmt.Sprintf("%s v%d -> %s", policy.Name, policy.Version, policy.Status))
+	auditDetail := fmt.Sprintf("%s v%d -> %s", policy.Name, policy.Version, policy.Status)
+	if force && (impact.batchRefs > 0 || impact.codeRefs > 0) {
+		auditDetail += fmt.Sprintf(" (forced, %d batches / %d codes still referenced)", impact.batchRefs, impact.codeRefs)
+	}
+	s.writeAudit(r, u, "warranty_policies.update", id, "success", auditDetail)
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
 }
 
@@ -529,6 +575,14 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 	}
 
 	cfg := s.cfgMgr.Get()
+	scheme, hasScheme := activeScheme(cfg)
+	if !hasScheme {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":   "code_scheme_not_configured",
+			"message": "No code format is registered. Create one in Settings before generating codes.",
+		})
+		return
+	}
 	created := []SerialCodeRecord{}
 	err := s.withStore(func(db *sql.DB) error {
 		tx, err := db.BeginTx(r.Context(), nil)
@@ -537,7 +591,7 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 		}
 		defer tx.Rollback()
 		for i := 0; i < req.Quantity; i++ {
-			code, serial, err := sncrypto.GenerateSingleCode(cfg.CodeHMACKey, batchNo)
+			code, serial, err := sncrypto.GenerateSingleCode(cfg.CodeHMACKey, batchNo, scheme)
 			if err != nil {
 				return err
 			}
@@ -786,6 +840,11 @@ func (s *Server) handleCodeFulfillment(w http.ResponseWriter, r *http.Request, u
 		if err != nil {
 			return err
 		}
+		// Record the policy version at batch level (first binding wins) so the
+		// retire-impact check can report how many batches would be affected.
+		_, _ = tx.ExecContext(r.Context(),
+			`UPDATE batches SET policy_id=? WHERE id=(SELECT batch_id FROM serial_codes WHERE code=?) AND COALESCE(policy_id,'')=''`,
+			policyID, code)
 		_, err = tx.ExecContext(r.Context(),
 			`INSERT INTO epcis_events (id, event_type, code, gtin, batch_no, biz_step, disposition, read_point, biz_location, actor, event_time, note) VALUES (?,?,?,?,?,'shipping','in_transit',?,?,?,?,?)`,
 			newID("epc"), "ObjectEvent", code, gtin, batchNo, "urn:epc:id:sgln:0697123.outbound.1", location, u.Username, now, note)
@@ -1097,6 +1156,12 @@ var importTemplates = map[string]struct{ Filename, Content string }{
 			"SN-XXXX-XXXX-XXXX-CC,activate,BOX-202612-001,Warehouse outbound scan\n" +
 			"SN-YYYY-YYYY-YYYY-DD,revoke,,Damaged packaging recall",
 	},
+	"code_aliases": {
+		"sn_legacy_alias_template.csv",
+		"alias_code,official_code\n" +
+			"LEGACY-000001,SN-XXXX-XXXX-XXXX-CC\n" +
+			"LEGACY-000002,SN-YYYY-YYYY-YYYY-DD",
+	},
 	"epcis_events": {
 		"sn_epcis_events_template.csv",
 		"code,event_type,biz_step,disposition,read_point,biz_location,note\n" +
@@ -1143,6 +1208,14 @@ func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 	cfg := s.cfgMgr.Get()
+	scheme, hasScheme := activeScheme(cfg)
+	if !hasScheme {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":   "code_scheme_not_configured",
+			"message": "No code format is registered. Create one in Settings before importing batches.",
+		})
+		return
+	}
 	now := nowISO()
 	totalGenerated := 0
 	err := s.withStore(func(db *sql.DB) error {
@@ -1154,7 +1227,7 @@ func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request, u *
 		for _, row := range rows {
 			batchID := newID("batch-imp")
 			for i := 0; i < row.Quantity; i++ {
-				code, serial, err := sncrypto.GenerateSingleCode(cfg.CodeHMACKey, row.BatchNo)
+				code, serial, err := sncrypto.GenerateSingleCode(cfg.CodeHMACKey, row.BatchNo, scheme)
 				if err != nil {
 					return err
 				}

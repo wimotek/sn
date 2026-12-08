@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Boxes, CirclePause, CirclePlay, Plus, ShieldCheck, X } from 'lucide-react';
 import type { Dealer, Language, WarrantyPolicy } from '../core/types';
-import { apiFetch } from '../lib/api';
+import { apiFetch, ApiError } from '../lib/api';
 import { useToast } from './ToastProvider';
 
 type Tab = 'dealers' | 'policies';
@@ -57,6 +57,11 @@ interface Copy {
   saveFailed: string;
   confirmSuspendDealer: string;
   confirmRetirePolicy: string;
+  /** Template: {batches} / {codes} are replaced with the live impact counts. */
+  confirmRetireImpact: string;
+  policyInUse: string;
+  policyForceRetired: string;
+  batchRefs: string;
   immutableHint: string;
   policyVersionHint: string;
   dealerHint: string;
@@ -103,6 +108,10 @@ const COPY: Record<Language, Copy> = {
     saveFailed: '操作失败',
     confirmSuspendDealer: '停用后该经销商不能再登记出库，已绑定的码保留历史记录。确认停用？',
     confirmRetirePolicy: '停用后该政策不能再被新出库引用，已绑定的码继续按原条款保修。确认停用？',
+    confirmRetireImpact: '该政策仍被 {batches} 个在产批次、{codes} 个已绑定码引用。停用后新出库登记将被拦截，历史码继续按原条款保修。确认强制停用？',
+    policyInUse: '政策仍被批次或码引用，请刷新后重试',
+    policyForceRetired: '已强制停用，影响面已写入审计日志',
+    batchRefs: '在产批次',
     immutableHint: '月数与条款不可直接修改，变更请新建版本；同名政策版本号自动递增。',
     policyVersionHint: '新建同名政策会自动生成下一个版本，老码继续绑定原版本。',
     dealerHint: '停用经销商只影响后续出库登记，不影响已绑定的码。',
@@ -147,6 +156,10 @@ const COPY: Record<Language, Copy> = {
     saveFailed: 'Operation failed',
     confirmSuspendDealer: 'Suspending blocks new fulfillment for this dealer; already bound codes keep their history. Continue?',
     confirmRetirePolicy: 'Retiring blocks new fulfillment references; bound codes keep the original terms. Continue?',
+    confirmRetireImpact: 'This policy is still referenced by {batches} production batches and {codes} bound codes. Retiring blocks new fulfillment; bound codes keep the original terms. Force retire?',
+    policyInUse: 'Policy is still in use; refresh and try again',
+    policyForceRetired: 'Force-retired; impact recorded in the audit log',
+    batchRefs: 'Batches',
     immutableHint: 'Months and terms cannot be edited in place — create a new version instead.',
     policyVersionHint: 'Creating a policy with an existing name appends the next version; older codes stay on their version.',
     dealerHint: 'Suspending a dealer only blocks new fulfillment; already bound codes are unaffected.',
@@ -191,6 +204,10 @@ const COPY: Record<Language, Copy> = {
     saveFailed: '操作に失敗しました',
     confirmSuspendDealer: '停止するとこの代理店の新規出庫登録ができなくなります。既存コードの履歴は保持されます。続行しますか？',
     confirmRetirePolicy: '停止すると新しい出庫で参照できなくなります。既存コードは元の条項で保証されます。続行しますか？',
+    confirmRetireImpact: 'このポリシーは {batches} 件の生産バッチと {codes} 件のコードから参照されています。停止すると新規出庫は拒否され、既存コードは元の条項で保証されます。強制停止しますか？',
+    policyInUse: 'ポリシーはまだ使用中です。更新して再試行してください',
+    policyForceRetired: '強制停止しました（影響範囲は監査ログに記録）',
+    batchRefs: 'バッチ',
     immutableHint: '月数と条項は直接変更できません。変更する場合は新しいバージョンを作成してください。',
     policyVersionHint: '同名ポリシーを作成すると次のバージョンが自動採番され、既存コードは元のバージョンに残ります。',
     dealerHint: '代理店の停止は新規出庫のみに影響し、既存コードには影響しません。',
@@ -329,17 +346,36 @@ export function MasterDataView({ lang }: { lang: Language }) {
 
   const togglePolicy = async (policy: WarrantyPolicy) => {
     const next = policy.status === 'active' ? 'retired' : 'active';
-    if (next === 'retired' && !window.confirm(c.confirmRetirePolicy)) return;
+    let force = false;
+    if (next === 'retired') {
+      const batchRefs = policy.batchRefs ?? 0;
+      const codeRefs = policy.codeCount ?? 0;
+      if (batchRefs > 0 || codeRefs > 0) {
+        // Show the live impact surface before retiring; the backend also
+        // returns 409 so a stale client can never silently force it through.
+        const message = c.confirmRetireImpact
+          .replace('{batches}', String(batchRefs))
+          .replace('{codes}', String(codeRefs));
+        if (!window.confirm(message)) return;
+        force = true;
+      } else if (!window.confirm(c.confirmRetirePolicy)) {
+        return;
+      }
+    }
     setBusyId(policy.id);
     try {
       await apiFetch(`/api/reference/warranty-policies/${encodeURIComponent(policy.id)}`, {
         method: 'PATCH',
-        body: { status: next },
+        body: { status: next, ...(force ? { force: true } : {}) },
       });
-      toast.success(c.policyUpdated);
+      toast.success(force ? c.policyForceRetired : c.policyUpdated);
       await load();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : c.saveFailed);
+      if (err instanceof ApiError && err.status === 409) {
+        toast.error(c.policyInUse);
+      } else {
+        toast.error(err instanceof Error ? err.message : c.saveFailed);
+      }
     } finally {
       setBusyId(null);
     }
@@ -720,6 +756,11 @@ export function MasterDataView({ lang }: { lang: Language }) {
                     <td className="px-3 py-3 font-mono text-slate-600 dark:text-slate-300">{p.effectiveFrom || '-'}</td>
                     <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
                       {p.codeCount ?? 0}
+                      {(p.batchRefs ?? 0) > 0 && (
+                        <div className="mt-0.5 whitespace-nowrap text-[10px] text-amber-600 dark:text-amber-400">
+                          {p.batchRefs} {c.batchRefs}
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-3">
                       <StatusBadge active={p.status === 'active'} label={policyStatusLabel(p.status)} />

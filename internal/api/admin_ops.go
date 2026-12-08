@@ -450,6 +450,16 @@ func (s *Server) handleTestWebhook(w http.ResponseWriter, r *http.Request, u *Au
 
 func (s *Server) settingsFromConfig() SystemSettings {
 	cfg := s.cfgMgr.Get()
+	// No active format is a legitimate state right after installation; report
+	// empty values so the console can prompt for the first entry.
+	active, _ := cfg.ActiveCodeScheme()
+	schemeSettings := make([]CodeSchemeSetting, 0, len(cfg.CodeSchemes))
+	for _, sc := range cfg.CodeSchemes {
+		schemeSettings = append(schemeSettings, CodeSchemeSetting{
+			ID: sc.ID, Prefix: sc.Prefix, TotalLength: sc.TotalLength,
+			Status: sc.Status, CreatedAt: sc.CreatedAt,
+		})
+	}
 	return SystemSettings{
 		Initialized: s.cfgMgr.IsInitialized(), SiteName: cfg.SiteName, IssuerURL: cfg.IssuerURL,
 		DBDriver: cfg.DBDriver, DBSqlitePath: cfg.DBDSN, DBBackupRetentionDays: cfg.DBBackupRetentionDays,
@@ -458,6 +468,8 @@ func (s *Server) settingsFromConfig() SystemSettings {
 		AllowRegistration:   cfg.AllowRegistration, AuditMaxRows: cfg.AuditMaxRows, AuditMaxDays: cfg.AuditMaxDays,
 		RateLimitMaxReq: cfg.RateLimitMaxReq, RateLimitWindowSec: cfg.RateLimitWindowSec,
 		RiskRegionThreshold: cfg.RiskRegionThreshold, RiskDeviceThreshold: cfg.RiskDeviceThreshold,
+		CodePrefix: active.Prefix, CodeLength: active.TotalLength,
+		CodeSchemes: schemeSettings, AliasLookupEnabled: cfg.AliasLookupEnabled,
 		OAuth: OAuthSettings{
 			WimotekEnabled: cfg.OAuth.WimotekEnabled, IssuerURL: cfg.OAuth.IssuerURL,
 			ClientID: cfg.OAuth.ClientID, HasClientSecret: cfg.OAuth.ClientSecret != "",
@@ -512,6 +524,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u 
 		}
 		if v, ok := numValue(body["riskDeviceThreshold"]); ok && v >= 2 {
 			cfg.RiskDeviceThreshold = v
+		}
+		if v, ok := body["aliasLookupEnabled"].(bool); ok {
+			cfg.AliasLookupEnabled = v
 		}
 		if oauth, ok := body["oauth"].(map[string]any); ok {
 			if v, ok := oauth["wimotekEnabled"].(bool); ok {

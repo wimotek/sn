@@ -1,4 +1,5 @@
 import { verifyCodeChecksum } from './crypto';
+import type { CodeFormat } from './crypto';
 import type { RiskAlert, SerialCodeRecord, VerifyOutcome } from './types';
 
 export interface RateLimitDecision {
@@ -77,6 +78,8 @@ export interface VerificationEvaluationInput {
   regionThreshold: number;
   deviceThreshold: number;
   nowIso: string;
+  /** All registered code formats, including retired ones (defaults to V1). */
+  formats?: CodeFormat[];
 }
 
 export interface VerificationEvaluationResult {
@@ -98,7 +101,7 @@ export interface VerificationEvaluationResult {
  *   - Rate limit exceeded
  */
 export function evaluateVerification(input: VerificationEvaluationInput): VerificationEvaluationResult {
-  const check = verifyCodeChecksum(input.rawCode, input.secretKey);
+  const check = verifyCodeChecksum(input.rawCode, input.secretKey, input.formats);
   const alerts: Array<Omit<RiskAlert, 'id'>> = [];
   const riskReasons: string[] = [];
 

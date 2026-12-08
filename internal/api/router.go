@@ -159,6 +159,11 @@ func (s *Server) Router() http.Handler {
 	// Codes, generation, EPCIS, import & export
 	mux.HandleFunc("GET /api/codes", s.chainPerm("codes:read", s.handleListCodes))
 	mux.HandleFunc("GET /api/reference/dealers", s.chainPerm("codes:read", s.handleListDealers))
+	mux.HandleFunc("GET /api/code-schemes", s.chainPerm("codes:read", s.handleGetCodeSchemes))
+	mux.HandleFunc("POST /api/code-schemes", s.chainPerm("settings:write", s.handleCreateCodeScheme))
+	mux.HandleFunc("GET /api/code-aliases", s.chainPerm("codes:read", s.handleListAliases))
+	mux.HandleFunc("POST /api/code-aliases/import", s.chainPerm("codes:import", s.handleImportAliases))
+	mux.HandleFunc("DELETE /api/code-aliases/{alias}", s.chainPerm("codes:manage", s.handleDeleteAlias))
 	mux.HandleFunc("POST /api/reference/dealers", s.chainPerm("codes:manage", s.handleCreateDealer))
 	mux.HandleFunc("PATCH /api/reference/dealers/{id}", s.chainPerm("codes:manage", s.handleUpdateDealer))
 	mux.HandleFunc("GET /api/reference/warranty-policies", s.chainPerm("codes:read", s.handleListPolicies))
@@ -420,14 +425,16 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Get()
 	ip := extractClientIP(r)
 	allowed, remaining := s.cache.AllowRate(r.Context(), ip, cfg.RateLimitMaxReq, cfg.RateLimitWindowSec)
-	extracted, _ := sncrypto.ExtractFromInput(req.Code)
-	validChecksum, formatted := sncrypto.VerifyCodeChecksum(extracted, cfg.CodeHMACKey)
+	schemes := cryptoSchemes(cfg)
+	candidate, codeSource := s.resolveOfficialCode(r.Context(), req.Code, schemes)
+	validChecksum, formatted, _ := sncrypto.VerifyCodeChecksum(candidate, cfg.CodeHMACKey, schemes)
 
 	if !allowed {
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{
 			"outcome":            "RATE_LIMITED",
 			"code":               formatted,
 			"validChecksum":      validChecksum,
+			"codeSource":         codeSource,
 			"rateLimitRemaining": 0,
 		})
 		return
@@ -437,6 +444,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 			"outcome":            "FORGED",
 			"code":               formatted,
 			"validChecksum":      false,
+			"codeSource":         codeSource,
 			"rateLimitRemaining": remaining,
 		})
 		return
@@ -453,6 +461,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 			"outcome":            "FORGED",
 			"code":               formatted,
 			"validChecksum":      true,
+			"codeSource":         codeSource,
 			"rateLimitRemaining": remaining,
 		})
 		return
@@ -483,6 +492,7 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 		"outcome":            outcome,
 		"code":               formatted,
 		"validChecksum":      true,
+		"codeSource":         codeSource,
 		"scanCount":          scanCount,
 		"firstScanAt":        firstScanAt,
 		"firstScanRegion":    firstScanRegion,
@@ -493,8 +503,8 @@ func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGS1Resolver(w http.ResponseWriter, r *http.Request) {
 	gtin := r.PathValue("gtin")
 	serial := r.PathValue("serial")
-	code := sncrypto.FormatSerialCode("SN" + serial)
-	valid, formatted := sncrypto.VerifyCodeChecksum(code, s.cfgMgr.Get().CodeHMACKey)
+	cfg := s.cfgMgr.Get()
+	formatted, valid := sncrypto.ResolveSerial(serial, cfg.CodeHMACKey, cryptoSchemes(cfg))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"gs1:gtin":      gtin,
 		"gs1:serial":    serial,

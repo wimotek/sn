@@ -123,6 +123,28 @@ export interface WarrantyPolicy {
   createdAt: string;
   /** How many serial codes reference this exact policy version (derived on read). */
   codeCount?: number;
+  /** How many production batches still reference this policy (derived on read). */
+  batchRefs?: number;
+}
+
+/** An append-only entry in the code-format registry. Retired entries stay
+ *  verifiable forever; only the active one is used for newly generated codes. */
+export interface CodeScheme {
+  id: string;
+  prefix: string;
+  totalLength: number;
+  status: 'active' | 'retired';
+  createdAt: string;
+}
+
+/** A legacy, unsigned customer code mapped to one official signed code.
+ *  Aliases are query-only: they never become ownership credentials. */
+export interface CodeAlias {
+  aliasCode: string;
+  officialCode: string;
+  source: string;
+  note: string;
+  createdAt: string;
 }
 
 export interface ProductBatch {
@@ -328,12 +350,24 @@ export interface SystemSettings {
   rateLimitWindowSec: number;
   riskRegionThreshold: number;
   riskDeviceThreshold: number;
+  /** Active code format (read-only, managed through /api/code-schemes). */
+  codePrefix: string;
+  codeLength: number;
+  codeSchemes: CodeScheme[];
+  /** When true, legacy unsigned codes resolve through /api/code-aliases. */
+  aliasLookupEnabled: boolean;
   oauth: OAuthSettings;
 }
 
 export interface VerifyResponse {
   outcome: VerifyOutcome;
   code: string;
+  /** Exactly what the customer typed (may be an unsigned legacy code). */
+  queryCode?: string;
+  /** The official signed code that owns the database row. */
+  resolvedCode?: string;
+  /** 'official' when the query was already signed, 'alias' when mapped. */
+  codeSource?: 'official' | 'alias';
   validChecksum: boolean;
   product?: {
     name: string;

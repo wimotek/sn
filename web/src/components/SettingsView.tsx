@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Save } from 'lucide-react';
-import type { Language, SystemSettings } from '../core/types';
+import { Boxes, Link2, Save, Trash2, Upload } from 'lucide-react';
+import type { CodeAlias, CodeScheme, Language, SystemSettings } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import { useToast } from './ToastProvider';
@@ -17,6 +17,21 @@ export function SettingsView({
   const [settings, setSettings] = useState<SystemSettings | null>(null);
   const [clientSecretDraft, setClientSecretDraft] = useState('');
   const [saving, setSaving] = useState(false);
+
+  // Code-format registry + legacy unsigned code aliases
+  const [schemes, setSchemes] = useState<CodeScheme[]>([]);
+  const [minLength, setMinLength] = useState(8);
+  const [maxLength, setMaxLength] = useState(20);
+  // Empty on a fresh install: no format is registered, so the form must not
+  // imply that SN is already configured.
+  const [schemeDraft, setSchemeDraft] = useState({ prefix: '', totalLength: 16 });
+  const [schemeBusy, setSchemeBusy] = useState(false);
+  const [aliases, setAliases] = useState<CodeAlias[]>([]);
+  const [aliasCsv, setAliasCsv] = useState('');
+  const [aliasSource, setAliasSource] = useState('legacy_import');
+  const [aliasNote, setAliasNote] = useState('');
+  const [aliasBusy, setAliasBusy] = useState(false);
+
   const [discovery, setDiscovery] = useState<{
     ok: boolean;
     issuer?: string;
@@ -30,9 +45,30 @@ export function SettingsView({
     try {
       const res = await apiFetch<{ settings: SystemSettings }>('/api/settings');
       setSettings(res.settings);
+      setSchemeDraft({
+        prefix: res.settings.codePrefix || '',
+        totalLength: res.settings.codeLength || 16,
+      });
     } catch (err: any) {
       toast.error(err.message);
     }
+    // Registries are additive; a failure here must not break the settings page.
+    void (async () => {
+      try {
+        const [sRes, aRes] = await Promise.all([
+          apiFetch<{ schemes: CodeScheme[]; minLength: number; maxLength: number }>(
+            '/api/code-schemes'
+          ),
+          apiFetch<{ aliases: CodeAlias[] }>('/api/code-aliases'),
+        ]);
+        setSchemes(sRes.schemes ?? []);
+        setMinLength(sRes.minLength ?? 8);
+        setMaxLength(sRes.maxLength ?? 20);
+        setAliases(aRes.aliases ?? []);
+      } catch {
+        // Older backends without these endpoints still render the page.
+      }
+    })();
   }, [toast]);
 
   const loadDiscovery = useCallback(async () => {
@@ -80,6 +116,110 @@ export function SettingsView({
       toast.error(err.message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const L = (zh: string, en: string, ja: string) =>
+    lang === 'zh-CN' ? zh : lang === 'ja-JP' ? ja : en;
+
+  const noActiveScheme = schemes.length === 0;
+
+  const applyScheme = async () => {
+    if (!schemeDraft.prefix.trim()) return;
+    setSchemeBusy(true);
+    try {
+      const isFirst = noActiveScheme;
+      const res = await apiFetch<{ schemes: CodeScheme[] }>('/api/code-schemes', {
+        method: 'POST',
+        body: {
+          prefix: schemeDraft.prefix.trim(),
+          totalLength: Number(schemeDraft.totalLength),
+        },
+      });
+      setSchemes(res.schemes ?? []);
+      const sRes = await apiFetch<{ settings: SystemSettings }>('/api/settings');
+      setSettings(sRes.settings);
+      onSettingsUpdated(sRes.settings);
+      toast.success(
+        L(
+          isFirst ? '码制已创建，现在可以生成防伪码' : '码制已切换，旧格式停止生成新码但仍可验',
+          isFirst
+            ? 'Code format created; you can now generate codes'
+            : 'Format switched; previous formats stop issuing new codes but remain verifiable',
+          isFirst
+            ? 'コード形式を作成しました。これでコードを生成できます'
+            : '形式を変更しました。旧形式は新規発行を停止しますが検証可能です'
+        )
+      );
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setSchemeBusy(false);
+    }
+  };
+
+  const toggleAliasLookup = async (enabled: boolean) => {
+    try {
+      const res = await apiFetch<{ settings: SystemSettings }>('/api/settings', {
+        method: 'PUT',
+        body: { aliasLookupEnabled: enabled },
+      });
+      setSettings(res.settings);
+      onSettingsUpdated(res.settings);
+      toast.success(
+        L(
+          enabled ? '已启用历史码查询' : '已关闭历史码查询',
+          enabled ? 'Legacy code lookup enabled' : 'Legacy code lookup disabled',
+          enabled ? '旧コード照会を有効化しました' : '旧コード照会を無効化しました'
+        )
+      );
+    } catch (err: any) {
+      toast.error(err.message);
+    }
+  };
+
+  const importAliases = async () => {
+    if (!aliasCsv.trim()) return;
+    setAliasBusy(true);
+    try {
+      const res = await apiFetch<{ inserted: number; skipped: string[] }>(
+        '/api/code-aliases/import',
+        {
+          method: 'POST',
+          body: { csvText: aliasCsv, source: aliasSource, note: aliasNote },
+        }
+      );
+      const aRes = await apiFetch<{ aliases: CodeAlias[] }>('/api/code-aliases');
+      setAliases(aRes.aliases ?? []);
+      setAliasCsv('');
+      toast.success(
+        L(
+          `已导入 ${res.inserted} 条映射${res.skipped?.length ? `，跳过 ${res.skipped.length} 条` : ''}`,
+          `Imported ${res.inserted} mapping(s)${res.skipped?.length ? `, ${res.skipped.length} skipped` : ''}`,
+          `${res.inserted} 件のマッピングを登録${res.skipped?.length ? `（${res.skipped.length} 件スキップ）` : ''}`
+        )
+      );
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setAliasBusy(false);
+    }
+  };
+
+  const deleteAlias = async (alias: string) => {
+    if (
+      !window.confirm(
+        L(`确认删除映射 ${alias}？`, `Delete mapping ${alias}?`, `マッピング ${alias} を削除しますか？`)
+      )
+    ) {
+      return;
+    }
+    try {
+      await apiFetch(`/api/code-aliases/${encodeURIComponent(alias)}`, { method: 'DELETE' });
+      setAliases((prev) => prev.filter((a) => a.aliasCode !== alias));
+      toast.success(L('映射已删除', 'Mapping deleted', 'マッピングを削除しました'));
+    } catch (err: any) {
+      toast.error(err.message);
     }
   };
 
@@ -416,6 +556,325 @@ export function SettingsView({
             </p>
           )}
         </div>
+      </section>
+
+      {/* Code-format registry: custom prefix + configurable 8..20 length */}
+      <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center gap-2">
+          <Boxes className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {L(
+              '码制档案（自定义前缀 / 8–20 位）',
+              'Code Format Registry (custom prefix / 8–20 chars)',
+              'コード形式レジストリ（プレフィックス / 8〜20 桁）'
+            )}
+          </h2>
+        </div>
+        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          {L(
+            '前缀 1–4 位（Crockford Base32，排除易混淆的 I / L / O / U），总长度 8–20 位，末 2 位为校验位。安装后不预置任何码制，需先在此创建首条才能生成防伪码。切换格式只影响新生成的码；档案只增不改，停用格式仍可用于核验。',
+            'Prefix is 1–4 Crockford Base32 characters (no ambiguous I/L/O/U); total length 8–20 with 2 trailing check digits. No format is pre-configured after installation — create the first one here before generating codes. Switching only affects newly generated codes. The registry is append-only: inactive formats remain verifiable.',
+            'プレフィックスは Crockford Base32 の 1〜4 文字（曖昧な I/L/O/U を除外）、総桁数 8〜20、末尾 2 桁がチェックディジットです。インストール直後は形式が未設定です。ここで最初の形式を作成してからコードを生成してください。切替は新規生成コードのみに影響し、停止済み形式も検証可能です。'
+          )}
+        </p>
+
+        {noActiveScheme && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
+            {L(
+              '尚未配置码制：生成防伪码与批量导入会被拒绝（409）。请在下方填写前缀与总长度，创建首条码制。',
+              'No code format is configured: code generation and batch import are rejected (409). Fill in the prefix and total length below to create the first format.',
+              'コード形式が未設定です。コード生成と一括インポートは拒否されます（409）。下記でプレフィックスと総桁数を入力し、最初の形式を作成してください。'
+            )}
+          </div>
+        )}
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          {[
+            {
+              label: L('当前前缀', 'Active prefix', '現在のプレフィックス'),
+              value: settings.codePrefix || '—',
+            },
+            {
+              label: L('总长度', 'Total length', '総桁数'),
+              value: settings.codeLength ? String(settings.codeLength) : '—',
+            },
+            {
+              label: L('已登记格式', 'Registered formats', '登録済み形式'),
+              value: String(schemes.length || settings.codeSchemes?.length || 0),
+            },
+          ].map((x) => (
+            <div
+              key={x.label}
+              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-800/50"
+            >
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">{x.label}</div>
+              <div className="mt-1 font-mono text-lg font-semibold text-slate-900 dark:text-slate-100">
+                {x.value}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-end gap-3">
+          <div className="space-y-1">
+            <label
+              htmlFor="set-scheme-prefix"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              {L('新前缀', 'New prefix', '新プレフィックス')}
+            </label>
+            <input
+              id="set-scheme-prefix"
+              type="text"
+              maxLength={4}
+              placeholder={L('如 SN / WX', 'e.g. SN / WX', '例: SN / WX')}
+              value={schemeDraft.prefix}
+              onChange={(e) => setSchemeDraft({ ...schemeDraft, prefix: e.target.value.toUpperCase() })}
+              className="ergo-input block w-32 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm uppercase dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+          <div className="space-y-1">
+            <label
+              htmlFor="set-scheme-len"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              {L('总长度', 'Total length', '総桁数')} ({minLength}–{maxLength})
+            </label>
+            <input
+              id="set-scheme-len"
+              type="number"
+              min={minLength}
+              max={maxLength}
+              value={schemeDraft.totalLength}
+              onChange={(e) => setSchemeDraft({ ...schemeDraft, totalLength: Number(e.target.value) })}
+              className="ergo-input block w-32 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => void applyScheme()}
+            disabled={schemeBusy}
+            className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+          >
+            {schemeBusy
+              ? t('loading')
+              : L(
+                  noActiveScheme ? '创建首条码制' : '切换码制',
+                  noActiveScheme ? 'Create first format' : 'Switch format',
+                  noActiveScheme ? '最初の形式を作成' : '形式を切替'
+                )}
+          </button>
+        </div>
+
+        {schemes.length > 0 && (
+          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-700">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
+                <tr>
+                  <th className="px-3 py-2 font-medium">ID</th>
+                  <th className="px-3 py-2 font-medium">{L('前缀', 'Prefix', 'プレフィックス')}</th>
+                  <th className="px-3 py-2 font-medium">{L('总长度', 'Length', '桁数')}</th>
+                  <th className="px-3 py-2 font-medium">{L('状态', 'Status', 'ステータス')}</th>
+                  <th className="px-3 py-2 font-medium">{L('创建时间', 'Created', '作成日時')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {schemes.map((s) => (
+                  <tr key={s.id}>
+                    <td className="px-3 py-2 font-mono text-slate-500 dark:text-slate-400">{s.id}</td>
+                    <td className="px-3 py-2 font-mono font-semibold text-slate-900 dark:text-slate-100">
+                      {s.prefix}
+                    </td>
+                    <td className="px-3 py-2 font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                      {s.totalLength}
+                    </td>
+                    <td className="px-3 py-2">
+                      <span
+                        className={`rounded px-2 py-0.5 text-[10px] font-medium ${
+                          s.status === 'active'
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
+                        }`}
+                      >
+                        {s.status === 'active'
+                          ? L('生效中', 'Active', '有効')
+                          : L('已停用（仅停止生成，仍可验）', 'Inactive (no new codes, still valid)', '停止（新規発行なし、検証可）')}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 text-slate-400">
+                      {s.createdAt ? new Date(s.createdAt).toLocaleString() : '-'}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Legacy unsigned code -> official signed code mapping */}
+      <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center gap-2">
+          <Link2 className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {L(
+              '历史原码映射（无校验码）',
+              'Legacy Unsigned Code Mapping',
+              '旧コード（チェックディジットなし）マッピング'
+            )}
+          </h2>
+        </div>
+        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          {L(
+            '原码不改动、不写入码主表，仅保存「原码 → 官方签名码」的精确映射。客户用原码查询时，产品、保修、经销商与溯源事件与官方码完全一致；原码本身不含校验位，只作查询别名，不能充当激活或保修登记等所有权凭证。',
+            'The original code is never modified or stored in the codes table; only an exact "alias → official signed code" mapping is kept. Business results are identical to the official code. A legacy code has no check digits, works as a query alias only, and must never be used as an ownership credential for activation or warranty registration.',
+            '元コードは変更せず、コード主表にも登録せず、「元コード → 公式署名コード」の完全一致マッピングのみ保存します。照会結果は公式コードと同一です。元コードにチェックディジットはなく、照会用エイリアスに限られ、アクティベートや保証登録の所有権証明には利用できません。'
+          )}
+        </p>
+
+        <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
+          <input
+            type="checkbox"
+            checked={settings.aliasLookupEnabled}
+            onChange={(e) => void toggleAliasLookup(e.target.checked)}
+            className="h-4 w-4 rounded border-slate-300 text-blue-600"
+          />
+          <span>
+            {L(
+              '启用历史码查询（过渡期双码并存）',
+              'Enable legacy code lookup (dual-code transition period)',
+              '旧コード照会を有効化（移行期の二コード併用）'
+            )}
+          </span>
+        </label>
+        <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+          {L(
+            '关闭后原码立即回到 FORGED / UNKNOWN，映射表保留只读用于历史审计；退役时无需迁移任何业务数据。',
+            'Turning this off makes legacy codes resolve to FORGED / UNKNOWN again. The mapping table stays read-only for audit; retiring the feature needs no data migration.',
+            '無効化すると旧コードは FORGED / UNKNOWN に戻ります。マッピング表は監査用に読み取り専用で残り、機能退役時にデータ移行は不要です。'
+          )}
+        </p>
+
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="space-y-1">
+            <label
+              htmlFor="alias-source"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              {L('来源标记', 'Source tag', '出所タグ')}
+            </label>
+            <input
+              id="alias-source"
+              type="text"
+              value={aliasSource}
+              onChange={(e) => setAliasSource(e.target.value)}
+              className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+          <div className="space-y-1">
+            <label
+              htmlFor="alias-note"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              {L('备注', 'Note', '備考')}
+            </label>
+            <input
+              id="alias-note"
+              type="text"
+              value={aliasNote}
+              onChange={(e) => setAliasNote(e.target.value)}
+              className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          <label
+            htmlFor="alias-csv"
+            className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+          >
+            {L('映射 CSV（两列，含表头）', 'Mapping CSV (2 columns, with header)', 'マッピング CSV（2 列・ヘッダー必須）')}
+          </label>
+          <textarea
+            id="alias-csv"
+            rows={4}
+            spellCheck={false}
+            placeholder={'alias_code,official_code\nLEGACY-000001,SN-XXXX-XXXX-XXXX-CC'}
+            value={aliasCsv}
+            onChange={(e) => setAliasCsv(e.target.value)}
+            className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+          />
+          <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+            {L(
+              '官方码可写带连字符的显示格式或纯字符串；重复原码、不存在的官方码会被跳过并回报。查询为精确匹配，禁止模糊或前缀匹配。',
+              'Official codes may use the grouped display form or a plain string. Duplicate aliases and unknown official codes are skipped and reported. Lookup is exact — no fuzzy or prefix matching.',
+              '公式コードはハイフン付き表示形式または純文字列で指定できます。重複する旧コードや存在しない公式コードはスキップされ報告されます。照会は完全一致のみで、曖昧・前方一致検索は行いません。'
+            )}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void importAliases()}
+          disabled={aliasBusy || !aliasCsv.trim()}
+          className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+        >
+          <Upload className="h-3.5 w-3.5" />
+          {aliasBusy ? t('loading') : L('导入映射', 'Import mappings', 'マッピングを登録')}
+        </button>
+
+        <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-700">
+          {aliases.length === 0 ? (
+            <div className="px-4 py-6 text-center text-xs text-slate-400">{t('noData')}</div>
+          ) : (
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
+                <tr>
+                  <th className="px-3 py-2 font-medium">{L('原码', 'Legacy code', '旧コード')}</th>
+                  <th className="px-3 py-2 font-medium">{L('官方码', 'Official code', '公式コード')}</th>
+                  <th className="px-3 py-2 font-medium">{L('来源', 'Source', '出所')}</th>
+                  <th className="px-3 py-2 font-medium">{L('备注', 'Note', '備考')}</th>
+                  <th className="px-3 py-2 text-right font-medium">{t('delete')}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {aliases.slice(0, 100).map((a) => (
+                  <tr key={a.aliasCode}>
+                    <td className="px-3 py-2 font-mono text-slate-900 dark:text-slate-100">{a.aliasCode}</td>
+                    <td className="px-3 py-2 font-mono text-blue-700 dark:text-blue-300">
+                      {a.officialCode}
+                    </td>
+                    <td className="px-3 py-2 text-slate-500 dark:text-slate-400">{a.source}</td>
+                    <td
+                      className="max-w-[14rem] truncate px-3 py-2 text-slate-500 dark:text-slate-400"
+                      title={a.note}
+                    >
+                      {a.note || '-'}
+                    </td>
+                    <td className="px-3 py-2 text-right">
+                      <button
+                        type="button"
+                        onClick={() => void deleteAlias(a.aliasCode)}
+                        className="inline-flex items-center gap-1 rounded border border-rose-200 px-2 py-1 text-[11px] text-rose-700 hover:bg-rose-50 dark:border-rose-900 dark:text-rose-300 dark:hover:bg-rose-950/40"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+        {aliases.length > 100 && (
+          <p className="text-[11px] text-slate-400 dark:text-slate-500">
+            {L(
+              `仅显示前 100 条，共 ${aliases.length} 条`,
+              `Showing first 100 of ${aliases.length}`,
+              `先頭 100 件を表示（全 ${aliases.length} 件）`
+            )}
+          </p>
+        )}
       </section>
     </form>
   );
