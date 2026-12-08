@@ -6,6 +6,7 @@
 #   2. 仅上传 preview   → 改 PUBLISH_MODE 为 preview
 #   3. 控制推哪个仓库   → 改 ENABLE_GHCR / ENABLE_DOCKERHUB
 #   4. 不发 GitHub Release → 改 CREATE_GITHUB_RELEASE 为 false
+#   5. 产物直挂 Release  → 改 EXPORT_DEPLOY_ARTIFACTS（宿主机免 Docker 部署）
 #
 # 三种发布模式：
 #   release    - 正式版：分支/tag 推送，带 semver / latest，自动递增 patch tag
@@ -88,6 +89,14 @@ env:
   RELEASE_DRAFT: "false"
   RELEASE_PRERELEASE: "false"
   RELEASE_ASSETS: ""                # 附加文件，支持通配符，多个用换行分隔
+
+  # ---------- 可部署产物：把镜像内的二进制打包上传到 Release ----------
+  # 触发条件：release 模式 + 镜像推送成功 + 已创建 Release，三者同时满足。
+  # 产物为静态二进制（若项目用 go:embed 打包前端，则前端已内含），宿主机免 Docker 运行。
+  EXPORT_DEPLOY_ARTIFACTS: "true"                # 总开关
+  ARTIFACT_BINARY_PATH: ""                       # 镜像内二进制路径；留空 = /app/<仓库名>
+  ARTIFACT_PLATFORMS: ""                         # 导出平台；留空 = 自动跟随本次构建的平台
+  ARTIFACT_EXTRA_FILES: ""                       # 额外塞进包内的仓库文件（相对 WORKING_DIR），换行分隔
 
 permissions:
   contents: write   # 自动递增版本并推送 tag、创建 GitHub Release
@@ -302,7 +311,107 @@ jobs:
             APP_NAME=${{ env.PROJECT_NAME }}
             GIT_SHA=${{ github.sha }}
 
-      # ---------- 5. 可选：更新 Docker Hub 描述 ----------
+      # ---------- 5. 导出可部署产物（从已推送镜像提取，宿主机免 Docker 运行） ----------
+      - name: Export deployable artifacts
+        id: artifact
+        if: |
+          env.EXPORT_DEPLOY_ARTIFACTS == 'true' &&
+          steps.config.outputs.push == 'true' &&
+          steps.version.outputs.release_enabled == 'true'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+          BUILD_PLATFORMS: ${{ steps.config.outputs.platforms }}
+        run: |
+          set -euo pipefail
+
+          # 二进制路径：留空按仓库名推导，与 Dockerfile 的 ENTRYPOINT /app/<name> 对应
+          BIN_PATH="${ARTIFACT_BINARY_PATH:-/app/${PROJECT_NAME}}"
+
+          # 导出平台：留空则完全跟随本次实际构建的平台。
+          # 因此「只构建了 amd64」时不会去拉 arm64，天然不会报错；
+          # 即使显式写错，下面的 pull 失败也会降级跳过而不是中断。
+          PLATS="${ARTIFACT_PLATFORMS:-${BUILD_PLATFORMS}}"
+
+          # metadata-action 的多行 tags 取第一行作为主引用（刚推成功，必然存在）
+          PRIMARY_IMAGE="$(printf '%s\n' "${IMAGE_TAGS}" | sed '/^[[:space:]]*$/d' | head -n1)"
+          if [ -z "${PRIMARY_IMAGE}" ]; then
+            echo "::warning::未能确定镜像引用，跳过产物导出"
+            exit 0
+          fi
+
+          VERSION="${{ steps.version.outputs.release_tag }}"
+          VERSION="${VERSION#v}"
+          BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          mkdir -p release-out staging
+          FOUND=0
+
+          for PLAT in $(printf '%s' "${PLATS}" | tr ',' ' '); do
+            [ -z "${PLAT}" ] && continue
+            ARCH="${PLAT#*/}"; ARCH="${ARCH//\//-}"        # linux/arm/v7 → arm-v7
+            PKG="${PROJECT_NAME}-${VERSION}-${ARCH}"
+            echo "── 导出 ${PLAT} → ${PKG}.tar.gz"
+
+            if ! docker pull --platform "${PLAT}" "${PRIMARY_IMAGE}" >/dev/null 2>&1; then
+              echo "::warning::无法拉取 ${PLAT} 镜像（该平台可能未构建），跳过"
+              continue
+            fi
+
+            CID="$(docker create --platform "${PLAT}" "${PRIMARY_IMAGE}")"
+            if ! docker cp "${CID}:${BIN_PATH}" "staging/${PROJECT_NAME}" 2>/dev/null; then
+              echo "::warning::镜像内不存在 ${BIN_PATH}，跳过 ${PLAT}"
+              docker rm -f "${CID}" >/dev/null 2>&1 || true
+              continue
+            fi
+            docker rm "${CID}" >/dev/null
+
+            mkdir -p "release-out/${PKG}"
+            cp "staging/${PROJECT_NAME}" "release-out/${PKG}/${PROJECT_NAME}"
+            chmod +x "release-out/${PKG}/${PROJECT_NAME}"
+
+            # 附加仓库文件（README / .env.example / systemd unit 等）
+            while IFS= read -r f; do
+              [ -z "${f}" ] && continue
+              if [ -f "${WORKING_DIR}/${f}" ]; then
+                cp "${WORKING_DIR}/${f}" "release-out/${PKG}/"
+              fi
+            done <<< "${ARTIFACT_EXTRA_FILES}"
+
+            cat > "release-out/${PKG}/DEPLOY.txt" <<DEPLOY_EOF
+          ${PROJECT_NAME} ${VERSION} (${PLAT})
+          built: ${BUILT_AT}
+          commit: ${GITHUB_SHA}
+
+          运行（无需 Docker）：
+            chmod +x ${PROJECT_NAME}
+            ./${PROJECT_NAME}
+
+          说明：若该二进制通过 go:embed 内含前端静态资源，则无需单独部署前端。
+                具体环境变量、端口与数据目录请参见包内附带文档。
+          DEPLOY_EOF
+
+            tar -czf "release-out/${PKG}.tar.gz" -C release-out "${PKG}"
+            rm -rf "release-out/${PKG}"
+            ls -lh "release-out/${PKG}.tar.gz"
+            FOUND=$((FOUND + 1))
+          done
+
+          if [ "${FOUND}" -eq 0 ]; then
+            echo "::warning::未生成任何部署产物（已跳过，不影响镜像发布与 Release）"
+            echo "artifact_generated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          {
+            echo "artifact_generated=true"
+            echo "artifact_files<<ARTIFACT_LIST_EOF"
+            ls release-out/*.tar.gz
+            echo "ARTIFACT_LIST_EOF"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "共产出 ${FOUND} 个部署包"
+
+      # ---------- 6. 可选：更新 Docker Hub 描述 ----------
       - name: Update Docker Hub description
         if: steps.config.outputs.push == 'true' && steps.config.outputs.dockerhub_enabled == 'true' && env.SHORT_DESCRIPTION != ''
         continue-on-error: true
@@ -314,7 +423,7 @@ jobs:
           readme-filepath: ${{ steps.config.outputs.readme_path }}
           short-description: ${{ env.SHORT_DESCRIPTION }}
 
-      # ---------- 6. 可选：创建 GitHub Release（仅 release 模式） ----------
+      # ---------- 7. 可选：创建 GitHub Release（仅 release 模式） ----------
       - name: Create GitHub Release
         if: steps.version.outputs.release_enabled == 'true'
         uses: softprops/action-gh-release@v2
@@ -325,7 +434,9 @@ jobs:
           generate_release_notes: ${{ env.RELEASE_BODY == '' }}
           draft: ${{ env.RELEASE_DRAFT == 'true' }}
           prerelease: ${{ env.RELEASE_PRERELEASE == 'true' }}
-          files: ${{ env.RELEASE_ASSETS }}
+          files: |
+            release-out/*.tar.gz
+            ${{ env.RELEASE_ASSETS }}
           fail_on_unmatched_files: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -345,4 +456,5 @@ jobs:
             echo "- Docker Hub: \`${DOCKERHUB_REGISTRY}/${{ steps.config.outputs.dockerhub_repo }}\` (启用: \`${{ steps.config.outputs.dockerhub_enabled }}\`)"
             echo "- 自动版本: \`${{ steps.version.outputs.new_tag }}\`"
             echo "- GitHub Release: \`${{ steps.version.outputs.release_tag }}\` (创建: \`${{ steps.version.outputs.release_enabled }}\`)"
+            echo "- 部署产物: \`${{ steps.artifact.outputs.artifact_generated || 'false' }}\`（见 Release Assets）"
           } >> "$GITHUB_STEP_SUMMARY"
