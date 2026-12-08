@@ -143,9 +143,28 @@ func writeFulfillmentError(w http.ResponseWriter, err error, code string) {
 
 // ---------- Batch outbound ----------
 
-// batchOutboundLimit caps one request so a typo in a CSV cannot lock the write
-// path for minutes on SQLite (single writer).
-const batchOutboundLimit = 5000
+// Outbound batch caps are driver-specific. SQLite has a single writer: one
+// huge transaction blocks every other write (including verification scans)
+// until it commits, so it needs a low cap. MySQL uses row-level locks and can
+// stream a large batch; the higher value there is only a safety net against a
+// malformed CSV shipping millions of codes, not a lock constraint. Applying
+// the SQLite cap to MySQL would reject legitimate 10k-code shipments.
+const (
+	sqliteOutboundBatchLimit = 5000
+	mysqlOutboundBatchLimit  = 50000
+)
+
+// outboundBatchLimit resolves the cap for the currently configured driver.
+// A nil store (before setup) falls back to the conservative SQLite value.
+func (s *Server) outboundBatchLimit() (int, string) {
+	s.mu.RLock()
+	store := s.store
+	s.mu.RUnlock()
+	if store != nil && store.Driver != "sqlite3" {
+		return mysqlOutboundBatchLimit, "mysql"
+	}
+	return sqliteOutboundBatchLimit, "sqlite3"
+}
 
 type batchOutboundRequest struct {
 	BatchNo        string   `json:"batchNo"`
@@ -248,10 +267,12 @@ func (s *Server) handleBatchFulfillment(w http.ResponseWriter, r *http.Request, 
 		writeFulfillmentError(w, err, batchNo)
 		return
 	}
-	if len(pending) > batchOutboundLimit {
+	batchLimit, driverName := s.outboundBatchLimit()
+	if len(pending) > batchLimit {
 		writeJSON(w, http.StatusBadRequest, map[string]any{
-			"error": fmt.Sprintf("This batch has %d codes; split the outbound into chunks of %d", len(pending), batchOutboundLimit),
-			"limit": batchOutboundLimit,
+			"error":  fmt.Sprintf("This batch has %d codes; split the outbound into chunks of %d (%s batch cap)", len(pending), batchLimit, driverName),
+			"limit":  batchLimit,
+			"driver": driverName,
 		})
 		return
 	}
@@ -417,11 +438,12 @@ func (s *Server) handleImportOutbound(w http.ResponseWriter, r *http.Request, u 
 	}
 
 	status := "active"
+	batchLimit, driverName := s.outboundBatchLimit()
 	updated := 0
 	failed := 0
 	errorsOut := append([]string{}, rowErrors...)
 	for _, row := range rows {
-		rowUpdated, rowErr := s.fulfillOutboundRow(r, u, row, status)
+		rowUpdated, rowErr := s.fulfillOutboundRow(r, u, row, status, batchLimit, driverName)
 		if rowErr != nil {
 			failed++
 			errorsOut = append(errorsOut, fmt.Sprintf("Row %d: %s", row.LineNo, rowErr.Error()))
@@ -441,7 +463,7 @@ func (s *Server) handleImportOutbound(w http.ResponseWriter, r *http.Request, u 
 }
 
 // fulfillOutboundRow ships one CSV row (a single code or a whole batch).
-func (s *Server) fulfillOutboundRow(r *http.Request, u *AuthedRequest, row outboundRow, status string) (int, error) {
+func (s *Server) fulfillOutboundRow(r *http.Request, u *AuthedRequest, row outboundRow, status string, batchLimit int, driverName string) (int, error) {
 	updated := 0
 	var failure error
 	err := s.withStore(func(db *sql.DB) error {
@@ -478,8 +500,8 @@ func (s *Server) fulfillOutboundRow(r *http.Request, u *AuthedRequest, row outbo
 			failure = fmt.Errorf("batch %s has no shippable codes", row.BatchNo)
 			return nil
 		}
-		if len(pending) > batchOutboundLimit {
-			failure = fmt.Errorf("batch %s has %d codes; split it into chunks of %d", row.BatchNo, len(pending), batchOutboundLimit)
+		if len(pending) > batchLimit {
+			failure = fmt.Errorf("batch %s has %d codes; split it into chunks of %d (%s batch cap)", row.BatchNo, len(pending), batchLimit, driverName)
 			return nil
 		}
 		fallback := ""

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Boxes, CirclePause, CirclePlay, History, Plus, ShieldCheck, X } from 'lucide-react';
+import { Boxes, CirclePause, CirclePlay, Download, History, Plus, ShieldCheck, X } from 'lucide-react';
 import type { Dealer, Language, MasterDataChange, WarrantyPolicy } from '../core/types';
-import { apiFetch, ApiError } from '../lib/api';
+import { apiFetch, ApiError, downloadBlob } from '../lib/api';
 import { useToast } from './ToastProvider';
 
 type Tab = 'dealers' | 'policies' | 'changes';
@@ -78,6 +78,10 @@ interface Copy {
   noChanges: string;
   filterHint: string;
   clearFilter: string;
+  exportChanges: string;
+  exportingChanges: string;
+  exportChangesDone: string;
+  exportChangesHint: string;
   actionCreate: string;
   actionUpdate: string;
   actionSuspend: string;
@@ -146,6 +150,10 @@ const COPY: Record<Language, Copy> = {
     noChanges: '暂无变更记录',
     filterHint: '仅显示该对象的变更',
     clearFilter: '查看全部',
+    exportChanges: '导出 CSV',
+    exportingChanges: '导出中…',
+    exportChangesDone: '变更记录已导出',
+    exportChangesHint: '页面仅显示最近 200 条，导出包含全部匹配记录',
     actionCreate: '新建',
     actionUpdate: '修改',
     actionSuspend: '停用',
@@ -221,6 +229,10 @@ const COPY: Record<Language, Copy> = {
     noChanges: 'No changes recorded yet',
     filterHint: 'Showing changes for this record only',
     clearFilter: 'Show all',
+    exportChanges: 'Export CSV',
+    exportingChanges: 'Exporting…',
+    exportChangesDone: 'Change log exported',
+    exportChangesHint: 'The page shows the latest 200 entries; the export contains every matching record',
     actionCreate: 'Created',
     actionUpdate: 'Updated',
     actionSuspend: 'Suspended',
@@ -296,6 +308,10 @@ const COPY: Record<Language, Copy> = {
     noChanges: '変更履歴はまだありません',
     filterHint: 'この対象の変更のみ表示しています',
     clearFilter: 'すべて表示',
+    exportChanges: 'CSV 出力',
+    exportingChanges: '出力中…',
+    exportChangesDone: '変更履歴を出力しました',
+    exportChangesHint: '画面には直近 200 件のみ表示、出力には一致する全件が含まれます',
     actionCreate: '新規作成',
     actionUpdate: '更新',
     actionSuspend: '停止',
@@ -339,6 +355,7 @@ export function MasterDataView({ lang }: { lang: Language }) {
   // operator arrived here through a row's "history" action.
   const [changes, setChanges] = useState<MasterDataChange[]>([]);
   const [changesLoading, setChangesLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [entityFilter, setEntityFilter] = useState<{ type: 'dealer' | 'policy'; id: string; name: string } | null>(null);
 
   const [showDealerForm, setShowDealerForm] = useState(false);
@@ -405,6 +422,29 @@ export function MasterDataView({ lang }: { lang: Language }) {
   const openHistory = (type: 'dealer' | 'policy', id: string, name: string) => {
     setEntityFilter({ type, id, name });
     setTab('changes');
+  };
+
+  // The export reuses the server-side filters (rather than dumping the loaded
+  // 200 rows), so a filtered view downloads exactly the history it shows.
+  const handleExportChanges = async () => {
+    setExporting(true);
+    try {
+      const params = new URLSearchParams();
+      if (entityFilter) {
+        params.set('entityType', entityFilter.type);
+        params.set('entityId', entityFilter.id);
+      }
+      const qs = params.toString();
+      await downloadBlob(
+        `/api/reference/changes/export${qs ? `?${qs}` : ''}`,
+        `sn-master-data-changes-${new Date().toISOString().slice(0, 10)}.csv`
+      );
+      toast.success(c.exportChangesDone);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : c.loadFailed);
+    } finally {
+      setExporting(false);
+    }
   };
 
   const submitDealer = async (e: React.FormEvent) => {
@@ -971,20 +1011,33 @@ export function MasterDataView({ lang }: { lang: Language }) {
           </div>
         ) : (
           <div>
-            {entityFilter && (
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/60 px-5 py-2.5 dark:border-slate-800 dark:bg-slate-900/60">
-                <span className="text-[11px] text-slate-600 dark:text-slate-300">
-                  {entityFilter.type === 'dealer' ? c.dealers : c.policies} · {entityFilter.name} — {c.filterHint}
-                </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/60 px-5 py-2.5 dark:border-slate-800 dark:bg-slate-900/60">
+              <span className="text-[11px] text-slate-600 dark:text-slate-300">
+                {entityFilter
+                  ? `${entityFilter.type === 'dealer' ? c.dealers : c.policies} · ${entityFilter.name} — ${c.filterHint}`
+                  : c.exportChangesHint}
+              </span>
+              <div className="flex items-center gap-2">
+                {entityFilter && (
+                  <button
+                    type="button"
+                    onClick={() => setEntityFilter(null)}
+                    className="rounded-lg border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    {c.clearFilter}
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => setEntityFilter(null)}
-                  className="rounded-lg border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  disabled={exporting}
+                  onClick={() => void handleExportChanges()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 transition-colors hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
                 >
-                  {c.clearFilter}
+                  <Download className="h-3.5 w-3.5" />
+                  {exporting ? c.exportingChanges : c.exportChanges}
                 </button>
               </div>
-            )}
+            </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
                 <thead>

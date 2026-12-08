@@ -168,6 +168,7 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("PATCH /api/reference/dealers/{id}", s.chainPerm("codes:manage", s.handleUpdateDealer))
 	mux.HandleFunc("GET /api/reference/warranty-policies", s.chainPerm("codes:read", s.handleListPolicies))
 	mux.HandleFunc("GET /api/reference/changes", s.chainPerm("codes:read", s.handleListMasterDataChanges))
+	mux.HandleFunc("GET /api/reference/changes/export", s.chainPerm("codes:read", s.handleExportMasterDataChanges))
 	mux.HandleFunc("POST /api/reference/warranty-policies", s.chainPerm("codes:manage", s.handleCreatePolicy))
 	mux.HandleFunc("PATCH /api/reference/warranty-policies/{id}", s.chainPerm("codes:manage", s.handleUpdatePolicy))
 	mux.HandleFunc("POST /api/codes/generate", s.chainPerm("codes:generate", s.handleGenerateCodes))

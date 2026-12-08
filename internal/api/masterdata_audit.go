@@ -2,7 +2,9 @@ package api
 
 import (
 	"database/sql"
+	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"strconv"
@@ -38,6 +40,10 @@ type FieldChange struct {
 const (
 	masterEntityDealer = "dealer"
 	masterEntityPolicy = "policy"
+	// The console page shows a short recent window; an export is expected to
+	// contain the whole filtered history, capped only to protect memory.
+	masterChangePageLimit   = 200
+	masterChangeExportLimit = 100000
 )
 
 // masterChange builds a MasterDataChange, dropping unchanged fields so the log
@@ -95,16 +101,19 @@ func (s *Server) recordMasterChange(r *http.Request, u *AuthedRequest, change Ma
 	}
 }
 
-// handleListMasterDataChanges serves the master-data change log. Filters are
-// pushed into SQL so a long-lived installation does not scan the whole table
-// on every page load; only the free-text query is applied in Go.
-func (s *Server) handleListMasterDataChanges(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+// masterChangeFilter is shared by the console list and the CSV export so a
+// filtered view always exports exactly what the operator is looking at.
+type masterChangeFilter struct {
+	EntityType string
+	EntityID   string
+	Action     string
+	Query      string
+	Limit      int
+}
+
+func masterChangeFilterFromQuery(r *http.Request) masterChangeFilter {
 	query := r.URL.Query()
-	entityType := strings.ToLower(strings.TrimSpace(query.Get("entityType")))
-	entityID := strings.TrimSpace(query.Get("entityId"))
-	action := strings.ToLower(strings.TrimSpace(query.Get("action")))
-	q := strings.ToLower(strings.TrimSpace(query.Get("q")))
-	limit := 200
+	limit := masterChangePageLimit
 	if raw := query.Get("limit"); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
 			limit = parsed
@@ -113,20 +122,32 @@ func (s *Server) handleListMasterDataChanges(w http.ResponseWriter, r *http.Requ
 	if limit > 1000 {
 		limit = 1000
 	}
+	return masterChangeFilter{
+		EntityType: strings.ToLower(strings.TrimSpace(query.Get("entityType"))),
+		EntityID:   strings.TrimSpace(query.Get("entityId")),
+		Action:     strings.ToLower(strings.TrimSpace(query.Get("action"))),
+		Query:      strings.ToLower(strings.TrimSpace(query.Get("q"))),
+		Limit:      limit,
+	}
+}
 
+// queryMasterDataChanges pushes the structured filters into SQL so a
+// long-lived installation does not scan the whole table on every page load;
+// only the free-text query is applied in Go.
+func (s *Server) queryMasterDataChanges(f masterChangeFilter) ([]MasterDataChange, error) {
 	where := []string{}
 	args := []any{}
-	if entityType == masterEntityDealer || entityType == masterEntityPolicy {
+	if f.EntityType == masterEntityDealer || f.EntityType == masterEntityPolicy {
 		where = append(where, "entity_type = ?")
-		args = append(args, entityType)
+		args = append(args, f.EntityType)
 	}
-	if entityID != "" {
+	if f.EntityID != "" {
 		where = append(where, "entity_id = ?")
-		args = append(args, entityID)
+		args = append(args, f.EntityID)
 	}
-	if action != "" {
+	if f.Action != "" {
 		where = append(where, "action = ?")
-		args = append(args, action)
+		args = append(args, f.Action)
 	}
 	stmt := "SELECT id, entity_type, entity_id, entity_name, entity_version, action, actor, actor_role, changes_json, note, created_at FROM master_data_changes"
 	if len(where) > 0 {
@@ -155,26 +176,85 @@ func (s *Server) handleListMasterDataChanges(w http.ResponseWriter, r *http.Requ
 			if item.Changes == nil {
 				item.Changes = []FieldChange{}
 			}
-			if q != "" {
+			if f.Query != "" {
 				hay := strings.ToLower(item.EntityName + " " + item.EntityID + " " + item.Actor + " " + item.Note)
 				for _, change := range item.Changes {
 					hay += " " + strings.ToLower(change.Field+" "+change.From+" "+change.To)
 				}
-				if !strings.Contains(hay, q) {
+				if !strings.Contains(hay, f.Query) {
 					continue
 				}
 			}
-			if len(changes) >= limit {
+			if len(changes) >= f.Limit {
 				continue
 			}
 			changes = append(changes, item)
 		}
 		return rows.Err()
 	})
+	return changes, err
+}
+
+func (s *Server) handleListMasterDataChanges(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	f := masterChangeFilterFromQuery(r)
+	changes, err := s.queryMasterDataChanges(f)
 	if err != nil {
 		log.Printf("[sn] failed to load master data changes: %v", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load master data changes"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"changes": changes, "limit": limit})
+	writeJSON(w, http.StatusOK, map[string]any{"changes": changes, "limit": f.Limit})
+}
+
+// handleExportMasterDataChanges streams the filtered change log as CSV. It
+// accepts exactly the same filters as the list endpoint but deliberately
+// ignores the 200-row page window: an export that silently drops history would
+// be worse than no export at all for a compliance audit.
+func (s *Server) handleExportMasterDataChanges(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	f := masterChangeFilterFromQuery(r)
+	f.Limit = masterChangeExportLimit
+	changes, err := s.queryMasterDataChanges(f)
+	if err != nil {
+		log.Printf("[sn] failed to export master data changes: %v", err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to export master data changes"})
+		return
+	}
+	truncated := len(changes) >= masterChangeExportLimit
+	s.writeAudit(r, u, "master_data.export", fmt.Sprintf("%d changes", len(changes)), "success",
+		fmt.Sprintf("Exported %d master data changes (truncated=%t, filters: type=%s id=%s action=%s q=%s)",
+			len(changes), truncated, f.EntityType, f.EntityID, f.Action, f.Query))
+
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="sn-master-data-changes-`+nowISO()[:10]+`.csv"`)
+	w.Header().Set("X-SN-Exported-Rows", strconv.Itoa(len(changes)))
+	w.Header().Set("X-SN-Truncated", strconv.FormatBool(truncated))
+	_, _ = w.Write([]byte("\uFEFF"))
+	cw := csv.NewWriter(w)
+	defer cw.Flush()
+	_ = cw.Write([]string{
+		"created_at", "entity_type", "entity_id", "entity_name", "entity_version",
+		"action", "actor", "actor_role", "changes", "note",
+	})
+	for _, item := range changes {
+		parts := make([]string, 0, len(item.Changes))
+		for _, change := range item.Changes {
+			parts = append(parts, fmt.Sprintf("%s: %s -> %s", change.Field, change.From, change.To))
+		}
+		_ = cw.Write([]string{
+			csvSafeCell(item.CreatedAt), csvSafeCell(item.EntityType), csvSafeCell(item.EntityID),
+			csvSafeCell(item.EntityName), strconv.Itoa(item.EntityVersion), csvSafeCell(item.Action),
+			csvSafeCell(item.Actor), csvSafeCell(item.ActorRole),
+			csvSafeCell(strings.Join(parts, "; ")), csvSafeCell(item.Note),
+		})
+	}
+}
+
+// csvSafeCell neutralises spreadsheet formula injection. csv.Writer quotes
+// separators correctly but Excel still evaluates a leading =, +, - or @.
+func csvSafeCell(value string) string {
+	if strings.HasPrefix(value, "=") || strings.HasPrefix(value, "+") ||
+		strings.HasPrefix(value, "-") || strings.HasPrefix(value, "@") {
+		return "'" + value
+	}
+	return value
 }
