@@ -7,6 +7,7 @@
 #   3. 控制推哪个仓库   → 改 ENABLE_GHCR / ENABLE_DOCKERHUB
 #   4. 不发 GitHub Release → 改 CREATE_GITHUB_RELEASE 为 false
 #   5. 产物直挂 Release  → 改 EXPORT_DEPLOY_ARTIFACTS（宿主机免 Docker 部署）
+#   6. 手动发指定版本    → Actions 里 Run workflow，version 填 1.0.0（v1 / v1.2 也行，自动补成三段）
 #
 # 三种发布模式：
 #   release    - 正式版：分支/tag 推送，带 semver / latest，自动递增 patch tag
@@ -44,6 +45,12 @@ on:
       - "LICENSE"
       - "docs/**"
   workflow_dispatch:
+    inputs:
+      version:
+        description: '手动指定版本（如 1.0.0 或 v1.0.0；留空 = 复用最新 tag，仓库无 tag 时自动建首个）'
+        required: false
+        default: ''
+        type: string
 
 # 同一分支/PR 只保留最新一次运行
 concurrency:
@@ -120,6 +127,7 @@ jobs:
         id: config
         env:
           RAW_OWNER: ${{ github.repository_owner }}
+          MANUAL_VERSION: ${{ inputs.version }}
           SECRET_DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
@@ -176,12 +184,25 @@ jobs:
             META_GHCR_ENABLED=true
           fi
 
-          # 自动递增版本：仅 release 模式 + 分支推送
+          # 仓库现有最新 tag（checkout 带 fetch-depth: 0，tag 历史完整可用）
+          LATEST_TAG="$(git tag --list 'v*' --sort=-v:refname | head -n1 || true)"
+          if [ -z "${LATEST_TAG}" ]; then
+            LATEST_TAG="$(git tag --list --sort=-v:refname | head -n1 || true)"
+          fi
+
+          # 自动递增版本：release + 分支推送；手动运行时仅在「仓库还没有任何 tag」时建首个，
+          # 已有 tag 的手动运行一律复用最新 tag（补发同一个版本，不重复涨版）。
           SHOULD_BUMP=false
-          if [ "${AUTO_TAG}" = "true" ] && [ "${MODE}" = "release" ] \
-             && [ "${PUSH}" = "true" ] && [ "${EVENT}" = "push" ] \
-             && [[ "${REF}" == refs/heads/* ]]; then
-            SHOULD_BUMP=true
+          if [ "${AUTO_TAG}" = "true" ] && [ "${MODE}" = "release" ] && [ "${PUSH}" = "true" ]; then
+            if [ "${EVENT}" = "push" ] && [[ "${REF}" == refs/heads/* ]]; then
+              SHOULD_BUMP=true
+            elif [ "${EVENT}" = "workflow_dispatch" ] && [ -z "${LATEST_TAG}" ]; then
+              SHOULD_BUMP=true
+            fi
+          fi
+          # 手动指定版本时不递增，直接按指定值发版
+          if [ -n "${MANUAL_VERSION:-}" ]; then
+            SHOULD_BUMP=false
           fi
 
           PLAT="${PLATFORMS}"
@@ -220,10 +241,31 @@ jobs:
         id: version
         env:
           RAW_NEW_TAG: ${{ steps.tag_version.outputs.new_tag }}
+          MANUAL_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
 
-          NEW_TAG="${RAW_NEW_TAG}"
+          # 手动指定版本优先：允许 1.0.0 / v1.0.0 两种写法，统一补 v 前缀
+          MANUAL=""
+          if [ -n "${MANUAL_VERSION:-}" ]; then
+            MANUAL="${MANUAL_VERSION#v}"
+            MANUAL="${MANUAL#V}"
+            # 补全成三段式 semver：v1 → v1.0.0，v1.2 → v1.2.0
+            # （tag-action 只认 semver，非三段 tag 会让后续自动递增失效）
+            if printf '%s' "${MANUAL}" | grep -qE '^[0-9]+$'; then
+              MANUAL="${MANUAL}.0.0"
+            elif printf '%s' "${MANUAL}" | grep -qE '^[0-9]+\.[0-9]+$'; then
+              MANUAL="${MANUAL}.0"
+            fi
+            if ! printf '%s' "${MANUAL}" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+'; then
+              echo "::error::版本号格式无法识别：${MANUAL_VERSION}（请用 1.0.0 / v1.0.0 / v1 / v1.2）"
+              exit 1
+            fi
+            MANUAL="v${MANUAL}"
+            echo "手动指定版本：${MANUAL}"
+          fi
+
+          NEW_TAG="${MANUAL:-${RAW_NEW_TAG}}"
           NEW_VERSION="${NEW_TAG#v}"
 
           # 仅 release 模式、非 PR、开关打开时才创建 GitHub Release
@@ -232,7 +274,7 @@ jobs:
           if [ "${CREATE_GITHUB_RELEASE}" = "true" ] \
              && [ "${{ steps.config.outputs.mode }}" = "release" ] \
              && [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
-            # RELEASE_TAG 由 workflow 级 env 自动注入；留空则依次取自动 tag / 当前 tag push
+            # 优先级：workflow 级 RELEASE_TAG > 手动指定/自动递增 > 当前 tag push > 仓库最新 tag
             if [ -n "${RELEASE_TAG}" ]; then
               FINAL_TAG="${RELEASE_TAG}"
             elif [ -n "${NEW_TAG}" ]; then
@@ -240,9 +282,24 @@ jobs:
             elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
               FINAL_TAG="${GITHUB_REF_NAME}"
             else
-              echo "::warning::未找到可发布的 tag（AUTO_TAG 已关闭且未推送 v* tag），跳过 GitHub Release"
+              # 手动重跑：复用仓库最新 tag，补发同一个版本而不是又涨一版
+              FINAL_TAG="$(git tag --list 'v*' --sort=-v:refname | head -n1 || true)"
+              if [ -z "${FINAL_TAG}" ]; then
+                FINAL_TAG="$(git tag --list --sort=-v:refname | head -n1 || true)"
+              fi
+              if [ -n "${FINAL_TAG}" ]; then
+                echo "复用最新 tag：${FINAL_TAG}"
+              else
+                echo "::warning::仓库还没有任何 tag（AUTO_TAG 已关闭且未推送 v* tag），跳过 GitHub Release"
+              fi
             fi
             [ -n "${FINAL_TAG}" ] && RELEASE_ENABLED=true
+          fi
+
+          # 没有新递增的 tag 时，让镜像标签跟随 FINAL_TAG（否则手动运行只有 sha-xxx）
+          if [ -z "${NEW_TAG}" ] && [ -n "${FINAL_TAG}" ]; then
+            NEW_TAG="${FINAL_TAG}"
+            NEW_VERSION="${FINAL_TAG#v}"
           fi
 
           {
