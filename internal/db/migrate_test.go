@@ -188,4 +188,31 @@ func TestMigrateLegacySerialCodeColumns(t *testing.T) {
 	if savedQuery != "LEGACY-000001" || savedSource != "alias" {
 		t.Fatalf("scan log audit = %q / %q, want LEGACY-000001 / alias", savedQuery, savedSource)
 	}
+
+	// The master-data change log is read by the console on every master-data
+	// page load. It must exist after upgrading a database that predates it,
+	// and its entity index has to be in place before the first real query.
+	if _, err := store.DB.Exec(
+		`INSERT INTO master_data_changes (id, entity_type, entity_id, entity_name, entity_version, action, actor, actor_role, changes_json, note, created_at)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		"mdc-migrate-test", "dealer", "dlr-legacy", "East China Distributor", 0, "create",
+		"admin", "admin", `[{"field":"contractStatus","from":"","to":"active"}]`, "", "2026-01-01T00:00:00Z"); err != nil {
+		t.Fatalf("master_data_changes table missing after migration: %v", err)
+	}
+	var changeAction, changeJSON string
+	if err := store.DB.QueryRow(`SELECT action, changes_json FROM master_data_changes WHERE id = ?`, "mdc-migrate-test").
+		Scan(&changeAction, &changeJSON); err != nil {
+		t.Fatalf("read master_data_changes row: %v", err)
+	}
+	if changeAction != "create" || changeJSON == "" {
+		t.Fatalf("master_data_changes row = %q / %q, want create with a diff payload", changeAction, changeJSON)
+	}
+	var indexCount int
+	if err := store.DB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, "idx_master_changes_entity").
+		Scan(&indexCount); err != nil {
+		t.Fatalf("inspect master data change index: %v", err)
+	}
+	if indexCount != 1 {
+		t.Fatal("idx_master_changes_entity missing after migration")
+	}
 }

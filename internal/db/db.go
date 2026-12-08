@@ -178,7 +178,23 @@ func (s *Store) Migrate(ctx context.Context) error {
 			note VARCHAR(255) NOT NULL DEFAULT '',
 			created_at VARCHAR(64) NOT NULL
 		)`,
-		`CREATE INDEX IF NOT EXISTS idx_alias_official ON serial_code_aliases (official_code)`,
+		// Master-data change log. Deliberately a separate table from audit_logs:
+		// audit_logs is pruned by retention policy, whereas "who changed this
+		// dealer's contract status and when" has to survive for the lifetime of
+		// the codes that reference it.
+		`CREATE TABLE IF NOT EXISTS master_data_changes (
+			id VARCHAR(64) PRIMARY KEY,
+			entity_type VARCHAR(32) NOT NULL,
+			entity_id VARCHAR(64) NOT NULL,
+			entity_name VARCHAR(128) NOT NULL DEFAULT '',
+			entity_version INT NOT NULL DEFAULT 0,
+			action VARCHAR(32) NOT NULL,
+			actor VARCHAR(128) NOT NULL,
+			actor_role VARCHAR(32) NOT NULL,
+			changes_json TEXT NOT NULL,
+			note VARCHAR(512) NOT NULL DEFAULT '',
+			created_at VARCHAR(64) NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS serial_codes (
 			code VARCHAR(32) PRIMARY KEY,
 			serial VARCHAR(32) NOT NULL,
@@ -312,14 +328,26 @@ func (s *Store) Migrate(ctx context.Context) error {
 			email VARCHAR(255) NOT NULL DEFAULT '',
 			linked_at VARCHAR(64) NOT NULL
 		)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_oauth_identities_provider_sub
-			ON user_oauth_identities(provider, provider_sub)`,
-		`CREATE INDEX IF NOT EXISTS idx_oauth_identities_user_id
-			ON user_oauth_identities(user_id)`,
 	}
 
 	for _, stmt := range stmts {
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migration error: %w", err)
+		}
+	}
+
+	// Indexes go through ensureIndex instead of "CREATE INDEX IF NOT EXISTS":
+	// SQLite and MariaDB accept that syntax, MySQL 8 does not, and a hard
+	// syntax error here would abort startup on MySQL deployments.
+	indexes := []migrationIndex{
+		{table: "serial_code_aliases", name: "idx_alias_official", columns: []string{"official_code"}},
+		{table: "user_oauth_identities", name: "idx_oauth_identities_provider_sub", columns: []string{"provider", "provider_sub"}, unique: true},
+		{table: "user_oauth_identities", name: "idx_oauth_identities_user_id", columns: []string{"user_id"}},
+		{table: "master_data_changes", name: "idx_master_changes_entity", columns: []string{"entity_type", "entity_id", "created_at"}},
+		{table: "master_data_changes", name: "idx_master_changes_created", columns: []string{"created_at"}},
+	}
+	for _, idx := range indexes {
+		if err := s.ensureIndex(ctx, idx); err != nil {
 			return fmt.Errorf("migration error: %w", err)
 		}
 	}
@@ -401,6 +429,48 @@ func (s *Store) ensureColumns(ctx context.Context, table string, columns []migra
 		if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("add %s.%s: %w", table, column.name, err)
 		}
+	}
+	return nil
+}
+
+type migrationIndex struct {
+	table   string
+	name    string
+	columns []string
+	unique  bool
+}
+
+// ensureIndex creates an index only when it is missing. Table, index and column
+// names are internal constants, so building the statement this way is safe.
+func (s *Store) ensureIndex(ctx context.Context, idx migrationIndex) error {
+	var found int
+	switch s.Driver {
+	case "sqlite3":
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?`, idx.name).Scan(&found); err != nil {
+			return err
+		}
+	case "mysql":
+		if err := s.DB.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM information_schema.STATISTICS
+			 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND INDEX_NAME = ?`,
+			idx.table, idx.name).Scan(&found); err != nil {
+			return err
+		}
+	default:
+		return fmt.Errorf("unsupported database driver: %s", s.Driver)
+	}
+	if found > 0 {
+		return nil
+	}
+	kind := ""
+	if idx.unique {
+		kind = "UNIQUE "
+	}
+	stmt := fmt.Sprintf("CREATE %sINDEX %s ON %s (%s)",
+		kind, idx.name, idx.table, strings.Join(idx.columns, ", "))
+	if _, err := s.DB.ExecContext(ctx, stmt); err != nil {
+		return fmt.Errorf("create index %s: %w", idx.name, err)
 	}
 	return nil
 }

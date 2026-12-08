@@ -6,6 +6,7 @@ import {
   Plus,
   QrCode,
   ShieldAlert,
+  Truck,
   Upload,
   X,
   XCircle,
@@ -59,7 +60,7 @@ export function CodesView({ lang }: { lang: Language }) {
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
   // Expandable panels (normal card forms obey .ergo-input!)
-  const [activePanel, setActivePanel] = useState<'none' | 'generate' | 'import'>('none');
+  const [activePanel, setActivePanel] = useState<'none' | 'generate' | 'import' | 'outbound'>('none');
 
   // Generate Batch Form
   const [productName, setProductName] = useState('Kestrel Reserve Edition 500ml');
@@ -79,6 +80,17 @@ export function CodesView({ lang }: { lang: Language }) {
   const [csvText, setCsvText] = useState('');
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
+  /** Which importer the panel is wired to: batch generation or outbound sheet. */
+  const [importMode, setImportMode] = useState<'batches' | 'outbound'>('batches');
+
+  // Batch outbound (ship a whole production batch to one dealer)
+  const [outboundBatchNo, setOutboundBatchNo] = useState('');
+  const [outboundDealerId, setOutboundDealerId] = useState('');
+  const [outboundPolicyId, setOutboundPolicyId] = useState('');
+  const [outboundDate, setOutboundDate] = useState(new Date().toISOString().slice(0, 10));
+  const [outboundStatus, setOutboundStatus] = useState('active');
+  const [outboundSubmitting, setOutboundSubmitting] = useState(false);
+  const [outboundError, setOutboundError] = useState<string | null>(null);
 
   // Detail Modal (centered dialog: full-width inputs allowed)
   const [detail, setDetail] = useState<CodeDetailResponse | null>(null);
@@ -269,7 +281,9 @@ export function CodesView({ lang }: { lang: Language }) {
     }
   };
 
-  const handleDownloadTemplate = async (type: 'batches' | 'codes_activate' | 'epcis_events') => {
+  const handleDownloadTemplate = async (
+    type: 'batches' | 'codes_activate' | 'epcis_events' | 'codes_outbound'
+  ) => {
     try {
       await downloadBlob(`/api/import/template/${type}`, `sn_${type}_template.csv`);
       toast.success(lang === 'zh-CN' ? '导入模板已下载' : 'Import template downloaded');
@@ -287,22 +301,79 @@ export function CodesView({ lang }: { lang: Language }) {
     }
     setImporting(true);
     try {
-      const res = await apiFetch<{ importedBatches: number; generatedCodes: number }>(
-        '/api/import/batches',
-        { method: 'POST', body: { csvText } }
-      );
-      toast.success(
-        lang === 'zh-CN'
-          ? `导入完成：新增 ${res.importedBatches} 个批次，共 ${res.generatedCodes} 枚防伪码`
-          : `Imported ${res.importedBatches} batches (${res.generatedCodes} codes)`
-      );
-      setCsvText('');
-      setActivePanel('none');
+      if (importMode === 'outbound') {
+        const res = await apiFetch<{ rows: number; updatedCodes: number; failedRows: number; errors?: string[] }>(
+          '/api/import/outbound',
+          { method: 'POST', body: { csvText } }
+        );
+        const suffix = res.failedRows > 0 ? `，${res.failedRows} 行失败` : '';
+        toast.success(
+          lang === 'zh-CN'
+            ? `出库导入完成：${res.rows} 行，更新 ${res.updatedCodes} 枚码${suffix}`
+            : `Outbound import: ${res.rows} rows, ${res.updatedCodes} codes updated${suffix}`
+        );
+        if (res.errors && res.errors.length > 0) {
+          setImportError(res.errors.slice(0, 5).join(' / '));
+        }
+      } else {
+        const res = await apiFetch<{ importedBatches: number; generatedCodes: number }>(
+          '/api/import/batches',
+          { method: 'POST', body: { csvText } }
+        );
+        toast.success(
+          lang === 'zh-CN'
+            ? `导入完成：新增 ${res.importedBatches} 个批次，共 ${res.generatedCodes} 枚防伪码`
+            : `Imported ${res.importedBatches} batches (${res.generatedCodes} codes)`
+        );
+        setCsvText('');
+        setActivePanel('none');
+      }
       await loadCodes();
     } catch (err: any) {
       setImportError(err.message || 'CSV import failed');
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleBatchOutbound = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setOutboundError(null);
+    if (!outboundBatchNo) {
+      setOutboundError(lang === 'zh-CN' ? '请选择要出库的批次' : 'Select a batch to ship');
+      return;
+    }
+    if (!outboundDealerId) {
+      setOutboundError(lang === 'zh-CN' ? '请选择经销商' : 'Select a dealer');
+      return;
+    }
+    setOutboundSubmitting(true);
+    try {
+      const res = await apiFetch<{ updated: number; skipped: number; dealerName: string; warrantyEnd: string }>(
+        '/api/codes/batch-fulfillment',
+        {
+          method: 'POST',
+          body: {
+            batchNo: outboundBatchNo,
+            dealerId: outboundDealerId,
+            policyId: outboundPolicyId,
+            outboundDate: outboundDate,
+            warrantyStatus: outboundStatus,
+          },
+        }
+      );
+      const skipped = res.skipped > 0 ? `，跳过 ${res.skipped} 枚（作废/不存在）` : '';
+      toast.success(
+        lang === 'zh-CN'
+          ? `批次 ${outboundBatchNo} 已出库 ${res.updated} 枚码至 ${res.dealerName}${skipped}`
+          : `Shipped ${res.updated} codes to ${res.dealerName}${skipped}`
+      );
+      setActivePanel('none');
+      await loadCodes();
+    } catch (err: any) {
+      setOutboundError(err.message || 'Batch outbound failed');
+    } finally {
+      setOutboundSubmitting(false);
     }
   };
 
@@ -397,6 +468,22 @@ export function CodesView({ lang }: { lang: Language }) {
           >
             <Upload className="h-3.5 w-3.5" />
             {t('importCsv')}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const next = activePanel === 'outbound' ? 'none' : 'outbound';
+              // Reuse the active list filter so "filter to a batch, then ship it"
+              // does not require picking the same batch twice.
+              if (next === 'outbound' && !outboundBatchNo && batchFilter !== 'all') {
+                setOutboundBatchNo(batchFilter);
+              }
+              setActivePanel(next);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <Truck className="h-3.5 w-3.5" />
+            {lang === 'zh-CN' ? '批量出库' : 'Batch outbound'}
           </button>
           <button
             type="button"
@@ -603,6 +690,154 @@ export function CodesView({ lang }: { lang: Language }) {
         </form>
       )}
 
+      {/* Collapsible Panel: Batch outbound (whole batch -> one dealer) */}
+      {activePanel === 'outbound' && (
+        <form
+          onSubmit={handleBatchOutbound}
+          className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-4"
+        >
+          <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {lang === 'zh-CN' ? '按批次批量出库' : 'Batch outbound'}
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {lang === 'zh-CN'
+                  ? '整批一次性出库给同一经销商与保修政策；每枚码写入独立的 EPCIS 出库事件，已作废的码自动跳过。'
+                  : 'Ships an entire batch to one dealer and policy; each code gets its own EPCIS event and revoked codes are skipped.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label={t('close')}
+              onClick={() => setActivePanel('none')}
+              className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {outboundError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+              {outboundError}
+            </div>
+          )}
+
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <div className="space-y-1">
+              <label htmlFor="outbound-batch" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '生产批次' : 'Batch'}
+              </label>
+              <select
+                id="outbound-batch"
+                value={outboundBatchNo}
+                onChange={(e) => setOutboundBatchNo(e.target.value)}
+                className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                required
+              >
+                <option value="">{lang === 'zh-CN' ? '请选择批次' : 'Select a batch'}</option>
+                {batches.map((b) => (
+                  <option key={b.id} value={b.batchNo}>
+                    {b.batchNo} ({b.totalCodes})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="outbound-dealer" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '经销商' : 'Dealer'}
+              </label>
+              <select
+                id="outbound-dealer"
+                value={outboundDealerId}
+                onChange={(e) => setOutboundDealerId(e.target.value)}
+                className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                required
+              >
+                <option value="">{lang === 'zh-CN' ? '请选择经销商' : 'Select a dealer'}</option>
+                {dealers
+                  .filter((d) => d.contractStatus === 'active')
+                  .map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                      {d.authorizedRegion ? ` · ${d.authorizedRegion}` : ''}
+                    </option>
+                  ))}
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="outbound-policy" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '保修政策' : 'Warranty policy'}
+              </label>
+              <select
+                id="outbound-policy"
+                value={outboundPolicyId}
+                onChange={(e) => setOutboundPolicyId(e.target.value)}
+                className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="">{lang === 'zh-CN' ? '使用批次默认政策' : 'Use the batch default'}</option>
+                {policies
+                  .filter((p) => p.status === 'active')
+                  .map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} v{p.version} · {p.months}m
+                    </option>
+                  ))}
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="outbound-date" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '出库日期' : 'Outbound date'}
+              </label>
+              <input
+                id="outbound-date"
+                type="date"
+                value={outboundDate}
+                onChange={(e) => setOutboundDate(e.target.value)}
+                className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="outbound-status" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '保修状态' : 'Warranty status'}
+              </label>
+              <select
+                id="outbound-status"
+                value={outboundStatus}
+                onChange={(e) => setOutboundStatus(e.target.value)}
+                className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="active">{lang === 'zh-CN' ? '生效中' : 'Active'}</option>
+                <option value="pending">{lang === 'zh-CN' ? '待生效' : 'Pending'}</option>
+                <option value="expired">{lang === 'zh-CN' ? '已过期' : 'Expired'}</option>
+                <option value="void">{lang === 'zh-CN' ? '已作废' : 'Void'}</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <button
+              type="submit"
+              disabled={outboundSubmitting}
+              className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600"
+            >
+              {outboundSubmitting ? t('loading') : lang === 'zh-CN' ? '确认出库' : 'Ship batch'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActivePanel('none')}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+            >
+              {t('cancel')}
+            </button>
+          </div>
+        </form>
+      )}
+
       {/* Collapsible Panel: CSV Import & Templates */}
       {activePanel === 'import' && (
         <form
@@ -623,6 +858,33 @@ export function CodesView({ lang }: { lang: Language }) {
             </button>
           </div>
 
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              {lang === 'zh-CN' ? '导入类型' : 'Import type'}
+            </span>
+            <div className="flex items-center rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+              {(
+                [
+                  { key: 'batches' as const, zh: '批次生码', en: 'Batch generation' },
+                  { key: 'outbound' as const, zh: '出库登记', en: 'Outbound' },
+                ]
+              ).map((mode) => (
+                <button
+                  key={mode.key}
+                  type="button"
+                  onClick={() => setImportMode(mode.key)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                    importMode === mode.key
+                      ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
+                      : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                  }`}
+                >
+                  {lang === 'zh-CN' ? mode.zh : mode.en}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
@@ -631,6 +893,14 @@ export function CodesView({ lang }: { lang: Language }) {
             >
               <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
               {lang === 'zh-CN' ? '批次生码模板 (.csv)' : 'Batch Template (.csv)'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDownloadTemplate('codes_outbound')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-indigo-600" />
+              {lang === 'zh-CN' ? '出库单模板 (.csv)' : 'Outbound Template (.csv)'}
             </button>
             <button
               type="button"
@@ -677,9 +947,20 @@ export function CodesView({ lang }: { lang: Language }) {
               rows={4}
               value={csvText}
               onChange={(e) => setCsvText(e.target.value)}
-              placeholder="gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate"
+              placeholder={
+                importMode === 'outbound'
+                  ? 'batch_no,code,dealer_id,policy_id,outbound_date'
+                  : 'gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate'
+              }
               className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
+            {importMode === 'outbound' && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {lang === 'zh-CN'
+                  ? 'code 留空表示整批出库；每行必须带 dealer_id，policy_id 可留空沿用批次默认政策。'
+                  : 'Leave code empty to ship the whole batch; dealer_id is required and policy_id falls back to the batch default.'}
+              </p>
+            )}
           </div>
 
           <div className="flex items-center gap-3">
@@ -694,7 +975,9 @@ export function CodesView({ lang }: { lang: Language }) {
               type="button"
               onClick={() =>
                 setCsvText(
-                  'gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate\n06971234567991,SN-IMP-01,Imported Smart Watch Seal,Chronos Lab,B202612-IMP,Shenzhen CN,2026-12-01,2029-12-01,8,true'
+                  importMode === 'outbound'
+                    ? 'batch_no,dealer_id,policy_id,outbound_date\nB202612-IMP,dlr-1a2b3c,,2026-12-08'
+                    : 'gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate\n06971234567991,SN-IMP-01,Imported Smart Watch Seal,Chronos Lab,B202612-IMP,Shenzhen CN,2026-12-01,2029-12-01,8,true'
                 )
               }
               className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"

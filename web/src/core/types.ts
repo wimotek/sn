@@ -147,6 +147,31 @@ export interface CodeAlias {
   createdAt: string;
 }
 
+/** One field-level edit inside a master-data change entry. */
+export interface MasterFieldChange {
+  field: string;
+  from: string;
+  to: string;
+}
+
+/** Append-only log of dealer / policy mutations. Lives in its own table so it
+ *  outlives the retention-pruned audit log: "who suspended this dealer and
+ *  when" must stay readable while codes bound to it are still in the field. */
+export interface MasterDataChange {
+  id: string;
+  entityType: 'dealer' | 'policy';
+  entityId: string;
+  entityName: string;
+  entityVersion: number;
+  /** create | update | suspend | reactivate | retire | retire_blocked */
+  action: string;
+  actor: string;
+  actorRole: string;
+  changes: MasterFieldChange[];
+  note: string;
+  createdAt: string;
+}
+
 export interface ProductBatch {
   id: string;
   gtin: string;

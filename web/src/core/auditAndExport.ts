@@ -128,7 +128,10 @@ export function serializeCodesToCsv(codes: SerialCodeRecord[]): string {
   return lines.join('\n');
 }
 
-export const IMPORT_TEMPLATES: Record<'batches' | 'codes_activate' | 'epcis_events', { filename: string; content: string }> = {
+export const IMPORT_TEMPLATES: Record<
+  'batches' | 'codes_activate' | 'epcis_events' | 'codes_outbound',
+  { filename: string; content: string }
+> = {
   batches: {
     filename: 'sn_batch_import_template.csv',
     content: [
@@ -150,6 +153,15 @@ export const IMPORT_TEMPLATES: Record<'batches' | 'codes_activate' | 'epcis_even
     content: [
       'code,event_type,biz_step,disposition,read_point,biz_location,note',
       'SN-XXXX-XXXX-XXXX-CC,ObjectEvent,shipping,in_transit,urn:epc:id:sgln:0697123.00001.0,Shanghai Logistics Hub,Dispatched to regional distributor',
+    ].join('\n'),
+  },
+  // One row ships a whole batch (code empty) or a single code.
+  codes_outbound: {
+    filename: 'sn_outbound_template.csv',
+    content: [
+      'batch_no,code,dealer_id,policy_id,outbound_date',
+      'B202612-01,,dlr-1a2b3c,wrp-12m-v1,2026-12-08',
+      'B202612-02,SN-XXXX-XXXX-XXXX-CC,dlr-1a2b3c,wrp-12m-v1,2026-12-08',
     ].join('\n'),
   },
 };
@@ -227,6 +239,69 @@ export function parseBatchImportCsv(csvText: string): { rows: ParsedBatchRow[]; 
     });
   }
 
+  return { rows, errors };
+}
+
+export interface ParsedOutboundRow {
+  lineNo: number;
+  batchNo: string;
+  code: string;
+  dealerId: string;
+  policyId: string;
+  outboundDate: string;
+}
+
+/** Parses the outbound sheet. `code` empty means "ship every code of batch_no". */
+export function parseOutboundCsv(csvText: string): { rows: ParsedOutboundRow[]; errors: string[] } {
+  const lines = csvText
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  if (lines.length < 2) {
+    return { rows: [], errors: ['CSV must include a header row and at least one data row'] };
+  }
+
+  const headers = parseCsvLine(lines[0]).map((h) => h.trim().toLowerCase());
+  if (!headers.includes('dealer_id')) {
+    return { rows: [], errors: ['Missing required CSV column: dealer_id'] };
+  }
+  if (!headers.includes('batch_no') && !headers.includes('code')) {
+    return { rows: [], errors: ['Missing required CSV column: batch_no or code'] };
+  }
+
+  const rows: ParsedOutboundRow[] = [];
+  const errors: string[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = parseCsvLine(lines[i]);
+    const map: Record<string, string> = {};
+    headers.forEach((h, idx) => {
+      map[h] = (cols[idx] ?? '').trim();
+    });
+    const lineNo = i + 1;
+    if (!map.dealer_id) {
+      errors.push(`Row ${lineNo}: dealer_id is required`);
+      continue;
+    }
+    if (!map.batch_no && !map.code) {
+      errors.push(`Row ${lineNo}: batch_no or code is required`);
+      continue;
+    }
+    if (map.outbound_date && !/^\d{4}-\d{2}-\d{2}$/.test(map.outbound_date)) {
+      errors.push(`Row ${lineNo}: outbound_date must be YYYY-MM-DD`);
+      continue;
+    }
+    rows.push({
+      lineNo,
+      batchNo: map.batch_no || '',
+      code: map.code || '',
+      dealerId: map.dealer_id,
+      policyId: map.policy_id || '',
+      outboundDate: map.outbound_date || '',
+    });
+  }
   return { rows, errors };
 }
 

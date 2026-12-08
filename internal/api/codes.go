@@ -115,6 +115,12 @@ func (s *Server) handleCreateDealer(w http.ResponseWriter, r *http.Request, u *A
 		return
 	}
 	s.writeAudit(r, u, "dealers.create", dealer.ID, "success", dealer.Name+" / "+dealer.AuthorizedRegion)
+	s.recordMasterChange(r, u, masterChange(masterEntityDealer, dealer.ID, dealer.Name, 0, "create",
+		FieldChange{Field: "name", To: dealer.Name},
+		FieldChange{Field: "authorizedRegion", To: dealer.AuthorizedRegion},
+		FieldChange{Field: "channelType", To: dealer.ChannelType},
+		FieldChange{Field: "contractStatus", To: dealer.ContractStatus},
+	))
 	writeJSON(w, http.StatusCreated, map[string]any{"dealer": dealer})
 }
 
@@ -137,6 +143,7 @@ func (s *Server) handleUpdateDealer(w http.ResponseWriter, r *http.Request, u *A
 
 	var dealer Dealer
 	dealer.ID = id
+	var before Dealer
 	notFound := false
 	err := s.withStore(func(db *sql.DB) error {
 		err := db.QueryRow(`SELECT name, authorized_region, channel_type, contract_status, created_at FROM dealers WHERE id = ?`, id).
@@ -148,6 +155,7 @@ func (s *Server) handleUpdateDealer(w http.ResponseWriter, r *http.Request, u *A
 		if err != nil {
 			return err
 		}
+		before = dealer // snapshot for the change log
 		if v := strings.TrimSpace(req.Name); v != "" {
 			if len([]rune(v)) > 128 {
 				return errBadRequest
@@ -194,6 +202,22 @@ func (s *Server) handleUpdateDealer(w http.ResponseWriter, r *http.Request, u *A
 		return db.QueryRow(`SELECT (SELECT COUNT(*) FROM serial_codes sc WHERE sc.dealer_id = d.id) FROM dealers d WHERE d.id = ?`, id).Scan(&dealer.CodeCount)
 	})
 	s.writeAudit(r, u, "dealers.update", id, "success", dealer.Name+" -> "+dealer.ContractStatus)
+	// Status transitions get their own action verbs so the change log reads as
+	// "suspended" rather than a generic "update" with a field diff.
+	dealerAction := "update"
+	if before.ContractStatus != dealer.ContractStatus {
+		if dealer.ContractStatus == "active" {
+			dealerAction = "reactivate"
+		} else {
+			dealerAction = "suspend"
+		}
+	}
+	s.recordMasterChange(r, u, masterChange(masterEntityDealer, id, dealer.Name, 0, dealerAction,
+		FieldChange{Field: "name", From: before.Name, To: dealer.Name},
+		FieldChange{Field: "authorizedRegion", From: before.AuthorizedRegion, To: dealer.AuthorizedRegion},
+		FieldChange{Field: "channelType", From: before.ChannelType, To: dealer.ChannelType},
+		FieldChange{Field: "contractStatus", From: before.ContractStatus, To: dealer.ContractStatus},
+	))
 	writeJSON(w, http.StatusOK, map[string]any{"dealer": dealer})
 }
 
@@ -292,6 +316,12 @@ func (s *Server) handleCreatePolicy(w http.ResponseWriter, r *http.Request, u *A
 	}
 	s.writeAudit(r, u, "warranty_policies.create", policy.ID, "success",
 		fmt.Sprintf("%s v%d (%d months)", policy.Name, policy.Version, policy.Months))
+	s.recordMasterChange(r, u, masterChange(masterEntityPolicy, policy.ID, policy.Name, policy.Version, "create",
+		FieldChange{Field: "months", To: strconv.Itoa(policy.Months)},
+		FieldChange{Field: "startRule", To: policy.StartRule},
+		FieldChange{Field: "effectiveFrom", To: policy.EffectiveFrom},
+		FieldChange{Field: "status", To: policy.Status},
+	))
 	writeJSON(w, http.StatusCreated, map[string]any{"policy": policy})
 }
 
@@ -325,6 +355,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, u *A
 	}
 
 	var policy WarrantyPolicy
+	var statusBefore string
 	var impact struct{ batchRefs, codeRefs int }
 	samples := []string{}
 	notFound, blocked := false, false
@@ -339,6 +370,7 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, u *A
 		if err != nil {
 			return err
 		}
+		statusBefore = policy.Status
 
 		// Retiring a policy that still owns live batches silently breaks every
 		// future outbound fulfilment (handleCodeFulfillment rejects retired
@@ -376,8 +408,11 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, u *A
 		return
 	}
 	if blocked {
-		s.writeAudit(r, u, "warranty_policies.update", id, "blocked",
-			fmt.Sprintf("Retire blocked: %d batches / %d codes still reference %s v%d", impact.batchRefs, impact.codeRefs, policy.Name, policy.Version))
+		note := fmt.Sprintf("Retire blocked: %d batches / %d codes still reference %s v%d", impact.batchRefs, impact.codeRefs, policy.Name, policy.Version)
+		s.writeAudit(r, u, "warranty_policies.update", id, "blocked", note)
+		s.recordMasterChange(r, u, masterChange(masterEntityPolicy, id, policy.Name, policy.Version, "retire_blocked",
+			FieldChange{Field: "status", From: statusBefore, To: "retired"},
+		).withNote(note))
 		writeJSON(w, http.StatusConflict, map[string]any{
 			"error":         "Policy is still referenced by batches or codes; rebind them to a new version before retiring",
 			"code":          "policy_in_use",
@@ -397,6 +432,17 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, u *A
 		auditDetail += fmt.Sprintf(" (forced, %d batches / %d codes still referenced)", impact.batchRefs, impact.codeRefs)
 	}
 	s.writeAudit(r, u, "warranty_policies.update", id, "success", auditDetail)
+	policyAction := "reactivate"
+	if policy.Status == "retired" {
+		policyAction = "retire"
+	}
+	policyChange := masterChange(masterEntityPolicy, id, policy.Name, policy.Version, policyAction,
+		FieldChange{Field: "status", From: statusBefore, To: policy.Status},
+	)
+	if force {
+		policyChange = policyChange.withNote(fmt.Sprintf("forced while %d batches / %d codes still referenced", impact.batchRefs, impact.codeRefs))
+	}
+	s.recordMasterChange(r, u, policyChange)
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
 }
 
@@ -731,124 +777,39 @@ func (s *Server) handleCodeFulfillment(w http.ResponseWriter, r *http.Request, u
 		return
 	}
 
-	outbound := strings.TrimSpace(req.OutboundDate)
-	if outbound == "" {
-		outbound = nowISO()[:10]
-	}
-
 	// Resolve dealer and policy from master tables inside one store callback.
 	// Free-text dealerName / authorizedRegion / warrantyMonths are no longer
 	// accepted from the client: they are derived from the referenced records.
-	var gtin, batchNo, dealerName, authorizedRegion string
-	var policyID, policyName string
-	var months, policyVersion int
-	var startRule string
+	var target fulfillmentTarget
+	var gtin, batchNo, activatedAt string
 	err := s.withStore(func(db *sql.DB) error {
-		if err := db.QueryRow(`SELECT gtin, batch_no FROM serial_codes WHERE code=?`, code).Scan(&gtin, &batchNo); err != nil {
+		if err := db.QueryRow(`SELECT gtin, batch_no, COALESCE(activated_at,'') FROM serial_codes WHERE code=?`, code).
+			Scan(&gtin, &batchNo, &activatedAt); err != nil {
 			return errNotFound
 		}
-		var contract string
-		if err := db.QueryRow(`SELECT name, authorized_region, contract_status FROM dealers WHERE id=?`, dealerID).
-			Scan(&dealerName, &authorizedRegion, &contract); err != nil {
-			return errDealerNotFound
+		var fallbackPolicy string
+		_ = db.QueryRow(`SELECT COALESCE(policy_id,'') FROM batches WHERE id=(SELECT batch_id FROM serial_codes WHERE code=?)`, code).
+			Scan(&fallbackPolicy)
+		resolved, err := resolveFulfillmentTarget(db, dealerID, req.PolicyID, fallbackPolicy, req.OutboundDate, status)
+		if err != nil {
+			return err
 		}
-		if contract != "active" {
-			return errDealerInactive
-		}
-
-		resolvedPolicy := strings.TrimSpace(req.PolicyID)
-		if resolvedPolicy == "" {
-			// Fall back to the batch policy, then the legacy default.
-			_ = db.QueryRow(`SELECT policy_id FROM batches WHERE id=(SELECT batch_id FROM serial_codes WHERE code=?)`, code).Scan(&resolvedPolicy)
-		}
-		if resolvedPolicy == "" {
-			resolvedPolicy = "wrp-12m-v1"
-		}
-		var policyStatus string
-		if err := db.QueryRow(`SELECT name, version, months, start_rule, status FROM warranty_policies WHERE id=?`, resolvedPolicy).
-			Scan(&policyName, &policyVersion, &months, &startRule, &policyStatus); err != nil {
-			return errPolicyNotFound
-		}
-		if policyStatus != "active" {
-			return errPolicyInactive
-		}
-		policyID = resolvedPolicy
+		target = resolved
 		return nil
 	})
-	switch err {
-	case errNotFound:
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Code not found"})
-		return
-	case errDealerNotFound:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "dealerId does not match an active dealer"})
-		return
-	case errDealerInactive:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "dealer is not under active contract"})
-		return
-	case errPolicyNotFound:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "policyId does not match a warranty policy"})
-		return
-	case errPolicyInactive:
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "warranty policy is not active"})
-		return
-	case nil:
-	default:
-		log.Printf("[sn] failed to resolve fulfillment references for %s: %v", code, err)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load fulfillment references"})
+	if err != nil {
+		writeFulfillmentError(w, err, code)
 		return
 	}
 
-	warrantyStart := strings.TrimSpace(req.WarrantyStart)
-	if warrantyStart == "" {
-		if startRule == "activation" {
-			var activated string
-			_ = s.withStore(func(db *sql.DB) error {
-				return db.QueryRow(`SELECT COALESCE(activated_at,'') FROM serial_codes WHERE code=?`, code).Scan(&activated)
-			})
-			if activated != "" && len(activated) >= 10 {
-				warrantyStart = activated[:10]
-			}
-		}
-		if warrantyStart == "" {
-			warrantyStart = outbound
-		}
-	}
-	warrantyEnd := ""
-	if months > 0 {
-		warrantyEnd = addMonthsISO(warrantyStart, months)
-	}
-
-	now := nowISO()
-	location := dealerName
-	if location == "" {
-		location = authorizedRegion
-	}
-	if location == "" {
-		location = "Distribution Center"
-	}
-	note := fmt.Sprintf("Outbound to %s (%s); warranty %s v%d %d months", dealerName, authorizedRegion, policyID, policyVersion, months)
+	warrantyStart, warrantyEnd := target.window(req.WarrantyStart, activatedAt)
 	err = s.withStore(func(db *sql.DB) error {
 		tx, err := db.BeginTx(r.Context(), nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		_, err = tx.ExecContext(r.Context(),
-			`UPDATE serial_codes SET outbound_date=?, dealer_id=?, dealer_name=?, authorized_region=?, warranty_start=?, warranty_end=?, warranty_status=?, warranty_months=?, policy_id=? WHERE code=?`,
-			outbound, dealerID, dealerName, nullIfEmpty(authorizedRegion),
-			nullIfEmpty(warrantyStart), nullIfEmpty(warrantyEnd), status, months, policyID, code)
-		if err != nil {
-			return err
-		}
-		// Record the policy version at batch level (first binding wins) so the
-		// retire-impact check can report how many batches would be affected.
-		_, _ = tx.ExecContext(r.Context(),
-			`UPDATE batches SET policy_id=? WHERE id=(SELECT batch_id FROM serial_codes WHERE code=?) AND COALESCE(policy_id,'')=''`,
-			policyID, code)
-		_, err = tx.ExecContext(r.Context(),
-			`INSERT INTO epcis_events (id, event_type, code, gtin, batch_no, biz_step, disposition, read_point, biz_location, actor, event_time, note) VALUES (?,?,?,?,?,'shipping','in_transit',?,?,?,?,?)`,
-			newID("epc"), "ObjectEvent", code, gtin, batchNo, "urn:epc:id:sgln:0697123.outbound.1", location, u.Username, now, note)
-		if err != nil {
+		if err := applyFulfillmentTx(r.Context(), tx, code, gtin, batchNo, target, warrantyStart, warrantyEnd, u.Username); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -858,12 +819,13 @@ func (s *Server) handleCodeFulfillment(w http.ResponseWriter, r *http.Request, u
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to record fulfillment"})
 		return
 	}
-	s.writeAudit(r, u, "codes.fulfillment", code, "success", fmt.Sprintf("Outbound %s via %s, warranty %s v%d", outbound, dealerID, policyID, policyVersion))
+	s.writeAudit(r, u, "codes.fulfillment", code, "success",
+		fmt.Sprintf("Outbound %s via %s, warranty %s v%d", target.Outbound, target.DealerID, target.PolicyID, target.PolicyVersion))
 	writeJSON(w, http.StatusOK, map[string]any{
-		"code": code, "outboundDate": outbound, "dealerId": dealerID, "dealerName": dealerName,
-		"authorizedRegion": authorizedRegion, "warrantyStart": warrantyStart, "warrantyEnd": warrantyEnd,
-		"warrantyStatus": status, "warrantyMonths": months, "policyId": policyID,
-		"policyName": policyName, "policyVersion": policyVersion,
+		"code": code, "outboundDate": target.Outbound, "dealerId": target.DealerID, "dealerName": target.DealerName,
+		"authorizedRegion": target.Region, "warrantyStart": warrantyStart, "warrantyEnd": warrantyEnd,
+		"warrantyStatus": target.Status, "warrantyMonths": target.Months, "policyId": target.PolicyID,
+		"policyName": target.PolicyName, "policyVersion": target.PolicyVersion,
 	})
 }
 
@@ -1155,6 +1117,14 @@ var importTemplates = map[string]struct{ Filename, Content string }{
 		"code,action,parent_box_code,reason\n" +
 			"SN-XXXX-XXXX-XXXX-CC,activate,BOX-202612-001,Warehouse outbound scan\n" +
 			"SN-YYYY-YYYY-YYYY-DD,revoke,,Damaged packaging recall",
+	},
+	// Outbound sheet: one row ships a whole batch (leave code empty) or a single
+	// code. dealer_id and policy_id reference master data, never free text.
+	"codes_outbound": {
+		"sn_outbound_template.csv",
+		"batch_no,code,dealer_id,policy_id,outbound_date\n" +
+			"B202612-01,,dlr-1a2b3c,wrp-12m-v1,2026-12-08\n" +
+			"B202612-02,SN-XXXX-XXXX-XXXX-CC,dlr-1a2b3c,wrp-12m-v1,2026-12-08",
 	},
 	"code_aliases": {
 		"sn_legacy_alias_template.csv",
