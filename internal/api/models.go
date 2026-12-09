@@ -231,6 +231,21 @@ type OAuthSettings struct {
 	AutoProvisionRole string `json:"autoProvisionRole"`
 }
 
+// SMTPSettings is the admin-facing view of the mail relay. The password is
+// never returned to the browser — only a HasPassword flag — so the UI can show
+// "configured" without leaking the credential.
+type SMTPSettings struct {
+	Enabled     bool   `json:"enabled"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	Username    string `json:"username"`
+	HasPassword bool   `json:"hasPassword"`
+	From        string `json:"from"`
+	FromName    string `json:"fromName"`
+	StartTLS    bool   `json:"starttls"`
+	ImplicitTLS bool   `json:"implicitTls"`
+}
+
 type CodeSchemeSetting struct {
 	ID          string `json:"id"`
 	Prefix      string `json:"prefix"`
@@ -264,4 +279,5 @@ type SystemSettings struct {
 	CodeSchemes           []CodeSchemeSetting `json:"codeSchemes"`
 	AliasLookupEnabled    bool                `json:"aliasLookupEnabled"`
 	OAuth                 OAuthSettings       `json:"oauth"`
+	SMTP                  SMTPSettings        `json:"smtp"`
 }

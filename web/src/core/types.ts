@@ -271,6 +271,8 @@ export interface UserAccount {
   oauthIdentities?: OAuthIdentity[];
   /** Whether the account still has a usable local password (unlink lockout guard). */
   hasLocalPassword?: boolean;
+  /** Whether the account email has been verified (SMTP / IdP). Read-only in console. */
+  emailVerified?: boolean;
 }
 
 /** user_oauth_identities row: uniquely binds an IdP subject to a local account. */
@@ -355,6 +357,23 @@ export interface OAuthSettings {
   autoProvisionRole: RoleName;
 }
 
+/** Admin-facing view of the outbound mail relay. The password is never echoed
+ *  back — only a hasPassword flag — so the UI can show "configured" without
+ *  leaking the credential. */
+export interface SMTPSettings {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  hasPassword: boolean;
+  from: string;
+  fromName: string;
+  /** STARTTLS upgrade on a plain connection (default, port 587). */
+  starttls: boolean;
+  /** Implicit TLS / SMTPS from the start (port 465). */
+  implicitTls: boolean;
+}
+
 export interface SystemSettings {
   initialized: boolean;
   siteName: string;
@@ -382,6 +401,8 @@ export interface SystemSettings {
   /** When true, legacy unsigned codes resolve through /api/code-aliases. */
   aliasLookupEnabled: boolean;
   oauth: OAuthSettings;
+  /** Outbound mail relay. Older backends may omit it; components default it. */
+  smtp?: SMTPSettings;
 }
 
 export interface VerifyResponse {

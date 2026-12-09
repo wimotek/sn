@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -144,6 +145,82 @@ func isSafeWebhookURL(raw string) bool {
 	lower := strings.ToLower(raw)
 	for _, blocked := range []string{"localhost", "127.0.0.1", "0.0.0.0", "::1", "192.168.", "10.", "172.16."} {
 		if strings.Contains(lower, blocked) {
+			return false
+		}
+	}
+	return true
+}
+
+// emailLocalRe validates the local (before-@) part. It accepts the RFC 5321
+// "atom" character set plus a single dot, and forbids a leading/trailing dot or
+// consecutive dots (handled separately). It is a shape gate, not a full RFC 5322
+// grammar: quoted strings and angle-addr forms are deliberately not supported.
+var emailLocalRe = regexp.MustCompile(`^[A-Za-z0-9!#$%&'*+/=?^_` + "`" + `.-]+$`)
+
+// emailDomainLabelRe validates one dot-separated domain label: starts and ends
+// with an alphanumeric, with alphanumerics or hyphens in between. This accepts
+// punycode (xn--p1ai) and numeric labels (IP-literal domains) while rejecting
+// hyphen-anchored or empty labels.
+var emailDomainLabelRe = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$`)
+
+func validEmail(raw string) bool {
+	e := strings.TrimSpace(raw)
+	if len(e) == 0 || len(e) > 254 {
+		return false
+	}
+	// Exactly one structural '@'; a local part containing more than one '@' is
+	// rejected outright (quoted-local-parts are not supported).
+	at := strings.Index(e, "@")
+	if at <= 0 || at == len(e)-1 || strings.Count(e, "@") != 1 {
+		return false
+	}
+	local := e[:at]
+	domain := e[at+1:]
+	// Local part: length, no leading/trailing dot, no consecutive dots.
+	if len(local) > 64 || local[0] == '.' || local[len(local)-1] == '.' ||
+		strings.Contains(local, "..") || !emailLocalRe.MatchString(local) {
+		return false
+	}
+	// Domain: length, no leading/trailing dot, no consecutive dots, at least one
+	// dot (a TLD), and every label must be a valid DNS label with the final
+	// label (TLD) at least two characters long.
+	if len(domain) > 253 || strings.Contains(domain, "..") ||
+		domain[0] == '.' || domain[len(domain)-1] == '.' || !strings.Contains(domain, ".") {
+		return false
+	}
+	labels := strings.Split(domain, ".")
+	for i, label := range labels {
+		if !emailDomainLabelRe.MatchString(label) {
+			return false
+		}
+		if i == len(labels)-1 && len(label) < 2 {
+			return false
+		}
+	}
+	return true
+}
+
+// permissionSubset reports whether every permission in `granted` is also held
+// by `holder`. A holder containing "*" (super admin bootstrap) grants everything.
+// This is the core of the permission-isolation rule: an admin may only grant what
+// they already possess, so privilege cannot be escalated through user management.
+func permissionSubset(granted, holder []string) bool {
+	for _, p := range holder {
+		if p == "*" {
+			return true
+		}
+	}
+	held := make(map[string]struct{}, len(holder))
+	for _, p := range holder {
+		held[p] = struct{}{}
+	}
+	for _, p := range granted {
+		if p == "*" {
+			// Granting the wildcard is an escalation; only an existing
+			// super-admin (holder containing "*") passes the early return above.
+			return false
+		}
+		if _, ok := held[p]; !ok {
 			return false
 		}
 	}

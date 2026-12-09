@@ -143,6 +143,18 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Username must be at least 3 characters"})
 		return
 	}
+	email := strings.TrimSpace(req.Email)
+	if email == "" {
+		email = cleanUser + "@sn-verify.io"
+	}
+	if !validEmail(email) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Please provide a valid email address"})
+		return
+	}
+	if s.emailTaken(email) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Email address is already in use"})
+		return
+	}
 	if len(req.Password) < 8 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Password must be at least 8 characters"})
 		return
@@ -159,14 +171,21 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 	if len(perms) == 0 {
 		perms = rolePermissions[role]
 	}
+	// Permission isolation: an admin may not grant a role or permission set
+	// beyond what they themselves hold (super admin "*" excepted). This stops an
+	// operator/auditor from minting a more powerful account than their own.
+	if role == "super_admin" && !u.hasPermission("*") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin may create another super admin"})
+		return
+	}
+	if !permissionSubset(perms, u.Permissions) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Cannot grant permissions you do not hold"})
+		return
+	}
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to hash password"})
 		return
-	}
-	email := strings.TrimSpace(req.Email)
-	if email == "" {
-		email = cleanUser + "@sn-verify.io"
 	}
 	display := strings.TrimSpace(req.DisplayName)
 	if display == "" {
@@ -204,6 +223,26 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 	}
 	if id == u.UserID && req.Status == "locked" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Cannot lock your own active session account"})
+		return
+	}
+	// Permission isolation: determine the effective permission set that would be
+	// granted and ensure it does not exceed the caller's own holdings. An
+	// operator/auditor cannot promote a peer to a more powerful account than
+	// themselves, and only a super admin may confer super_admin.
+	effectiveRole := ""
+	effectivePerms := req.Permissions
+	if validRole(req.Role) {
+		effectiveRole = req.Role
+		if len(req.Permissions) == 0 {
+			effectivePerms = rolePermissions[req.Role]
+		}
+	}
+	if effectiveRole == "super_admin" && !u.hasPermission("*") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin may grant the super admin role"})
+		return
+	}
+	if len(effectivePerms) > 0 && !permissionSubset(effectivePerms, u.Permissions) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Cannot grant permissions you do not hold"})
 		return
 	}
 	err := s.withStore(func(db *sql.DB) error {

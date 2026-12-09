@@ -213,6 +213,10 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("GET /api/settings", s.chainPerm("dashboard:read", s.handleGetSettings))
 	mux.HandleFunc("PUT /api/settings", s.chainPerm("settings:write", s.handleUpdateSettings))
 
+	// Outbound mail relay (SMTP): verify the configuration and deliver a test.
+	mux.HandleFunc("POST /api/settings/smtp/test-connection", s.chainPerm("settings:write", s.handleTestSMTPConnection))
+	mux.HandleFunc("POST /api/settings/smtp/send-test", s.chainPerm("settings:write", s.handleSendTestSMTPEmail))
+
 	// Embedded React SPA
 	mux.Handle("/", s.spa)
 	return mux

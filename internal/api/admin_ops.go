@@ -475,6 +475,17 @@ func (s *Server) settingsFromConfig() SystemSettings {
 			ClientID: cfg.OAuth.ClientID, HasClientSecret: cfg.OAuth.ClientSecret != "",
 			RedirectURI: cfg.OAuth.RedirectURI, Scopes: cfg.OAuth.Scopes, AutoProvisionRole: cfg.OAuth.AutoProvisionRole,
 		},
+		SMTP: SMTPSettings{
+			Enabled:     cfg.SMTP.Enabled,
+			Host:        cfg.SMTP.Host,
+			Port:        cfg.SMTP.Port,
+			Username:    cfg.SMTP.Username,
+			HasPassword: cfg.SMTP.Password != "",
+			From:        cfg.SMTP.From,
+			FromName:    cfg.SMTP.FromName,
+			StartTLS:    cfg.SMTP.StartTLS,
+			ImplicitTLS: cfg.SMTP.ImplicitTLS,
+		},
 	}
 }
 
@@ -549,6 +560,37 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u 
 			}
 			if v, ok := oauth["clientSecret"].(string); ok && strings.TrimSpace(v) != "" {
 				cfg.OAuth.ClientSecret = strings.TrimSpace(v)
+			}
+		}
+		if smtp, ok := body["smtp"].(map[string]any); ok {
+			if v, ok := smtp["enabled"].(bool); ok {
+				cfg.SMTP.Enabled = v
+			}
+			if v, ok := smtp["host"].(string); ok {
+				cfg.SMTP.Host = strings.TrimSpace(v)
+			}
+			if v, ok := numValue(smtp["port"]); ok && v >= 1 && v <= 65535 {
+				cfg.SMTP.Port = v
+			}
+			if v, ok := smtp["username"].(string); ok {
+				cfg.SMTP.Username = strings.TrimSpace(v)
+			}
+			// The password is only ever replaced when a non-empty value is sent;
+			// an empty string means "keep the current password".
+			if v, ok := smtp["password"].(string); ok && strings.TrimSpace(v) != "" {
+				cfg.SMTP.Password = strings.TrimSpace(v)
+			}
+			if v, ok := smtp["from"].(string); ok {
+				cfg.SMTP.From = strings.TrimSpace(v)
+			}
+			if v, ok := smtp["fromName"].(string); ok {
+				cfg.SMTP.FromName = strings.TrimSpace(v)
+			}
+			if v, ok := smtp["starttls"].(bool); ok {
+				cfg.SMTP.StartTLS = v
+			}
+			if v, ok := smtp["implicitTls"].(bool); ok {
+				cfg.SMTP.ImplicitTLS = v
 			}
 		}
 	})

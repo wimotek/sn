@@ -71,6 +71,26 @@ type CodeScheme struct {
 
 func (s CodeScheme) PayloadLength() int { return s.TotalLength - len(s.Prefix) - 2 }
 
+// SMTPConfig holds the outbound mail relay used for account verification,
+// notifications and the admin "send a test email" feature. It is entirely
+// admin-configurable from the console. The password is persisted to config.json
+// (written 0o600, not world-readable) so the relay keeps working across restarts,
+// but it is ALWAYS masked in the API/settings response (returned as HasPassword)
+// and never echoed back to the browser. If SMTP_PASSWORD is set in the server
+// environment, it overrides the persisted value.
+type SMTPConfig struct {
+	Enabled  bool   `json:"enabled"`
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	From     string `json:"from"`
+	FromName string `json:"fromName"`
+	StartTLS bool   `json:"starttls"`
+	// ImplicitTLS forces an SMTPS (port 465) TLS connection from the start.
+	ImplicitTLS bool `json:"implicitTls"`
+}
+
 type Config struct {
 	Initialized           bool   `json:"initialized"`
 	SiteName              string `json:"siteName"`
@@ -97,6 +117,7 @@ type Config struct {
 	CodeSchemes        []CodeScheme `json:"codeSchemes"`
 	AliasLookupEnabled bool         `json:"aliasLookupEnabled"`
 	OAuth              OAuthConfig  `json:"oauth"`
+	SMTP               SMTPConfig   `json:"smtp"`
 }
 
 // ActiveCodeScheme returns the format used for newly generated codes. The
@@ -154,6 +175,15 @@ func (m *Manager) defaultConfig() Config {
 		// console. This keeps a fresh installation free of a never-used SN row.
 		CodeSchemes:        []CodeScheme{},
 		AliasLookupEnabled: false,
+		SMTP: SMTPConfig{
+			Enabled:  false,
+			Port:     587,
+			StartTLS: true,
+			From:     "no-reply@sn-verify.io",
+			FromName: "SN Anti-Counterfeit Platform",
+			Username: "",
+			Password: "",
+		},
 		OAuth: OAuthConfig{
 			WimotekEnabled:           envBoolOr("OAUTH_ENABLED", false),
 			IssuerURL:                envOr("OAUTH_ISSUER", "https://auth.wimotek.com"),
@@ -238,6 +268,14 @@ func (m *Manager) load() error {
 	if loaded.OAuth.RedirectURI == "" {
 		loaded.OAuth.RedirectURI = envOr("OAUTH_REDIRECT_URI", "https://verify.sn.cn/auth/callback")
 	}
+	// SMTP: legacy configs written before the SMTP block existed have a zero
+	// SMTPConfig. Normalize to sensible defaults so the console form is never
+	// blank on a previously working deployment.
+	loaded.SMTP = normalizeSMTP(loaded.SMTP)
+	// A server-side SMTP_PASSWORD env var overrides the persisted password.
+	if env := os.Getenv("SMTP_PASSWORD"); env != "" {
+		loaded.SMTP.Password = env
+	}
 	m.mu.Lock()
 	m.cfg = loaded
 	m.mu.Unlock()
@@ -303,6 +341,22 @@ func randomHex(n int) string {
 	buf := make([]byte, n)
 	_, _ = rand.Read(buf)
 	return hex.EncodeToString(buf)
+}
+
+// normalizeSMTP backfills sensible defaults for a zero SMTPConfig (a config.json
+// written before the SMTP block existed). Only zero values are replaced, so an
+// operator who deliberately set a custom host/port is preserved.
+func normalizeSMTP(s SMTPConfig) SMTPConfig {
+	if s.Port == 0 {
+		s.Port = 587
+	}
+	if s.From == "" {
+		s.From = "no-reply@sn-verify.io"
+	}
+	if s.FromName == "" {
+		s.FromName = "SN Anti-Counterfeit Platform"
+	}
+	return s
 }
 
 // normalizeSchemes guarantees at most one active scheme. An EMPTY registry is

@@ -1,9 +1,21 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Boxes, Link2, Save, Trash2, Upload } from 'lucide-react';
-import type { CodeAlias, CodeScheme, Language, SystemSettings } from '../core/types';
+import { Boxes, Link2, Mail, Save, Send, Trash2, Upload } from 'lucide-react';
+import type { CodeAlias, CodeScheme, Language, SMTPSettings, SystemSettings } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import { useToast } from './ToastProvider';
+
+const DEFAULT_SMTP: SMTPSettings = {
+  enabled: false,
+  host: '',
+  port: 587,
+  username: '',
+  hasPassword: false,
+  from: 'no-reply@sn-verify.io',
+  fromName: 'SN Anti-Counterfeit Platform',
+  starttls: true,
+  implicitTls: false,
+};
 
 export function SettingsView({
   lang,
@@ -32,6 +44,15 @@ export function SettingsView({
   const [aliasNote, setAliasNote] = useState('');
   const [aliasBusy, setAliasBusy] = useState(false);
 
+  // SMTP mail relay configuration + diagnostics
+  const [smtp, setSmtp] = useState<SMTPSettings>(DEFAULT_SMTP);
+  const [smtpPasswordDraft, setSmtpPasswordDraft] = useState('');
+  const [smtpTesting, setSmtpTesting] = useState(false);
+  const [smtpTestResult, setSmtpTestResult] = useState<{ ok: boolean; error?: string; transport?: string } | null>(null);
+  const [smtpSendTo, setSmtpSendTo] = useState('');
+  const [smtpSending, setSmtpSending] = useState(false);
+  const [smtpSendResult, setSmtpSendResult] = useState<{ ok: boolean; error?: string } | null>(null);
+
   const [discovery, setDiscovery] = useState<{
     ok: boolean;
     issuer?: string;
@@ -45,6 +66,7 @@ export function SettingsView({
     try {
       const res = await apiFetch<{ settings: SystemSettings }>('/api/settings');
       setSettings(res.settings);
+      setSmtp(res.settings.smtp ?? DEFAULT_SMTP);
       setSchemeDraft({
         prefix: res.settings.codePrefix || '',
         totalLength: res.settings.codeLength || 16,
@@ -105,10 +127,18 @@ export function SettingsView({
             ...settings.oauth,
             clientSecret: clientSecretDraft.trim() || undefined,
           },
+          smtp: {
+            ...smtp,
+            // Only send the password when the admin typed a new one; empty
+            // means "keep the current server-side password".
+            password: smtpPasswordDraft.trim() || undefined,
+          },
         },
       });
       setSettings(res.settings);
+      setSmtp(res.settings.smtp ?? smtp);
       setClientSecretDraft('');
+      setSmtpPasswordDraft('');
       onSettingsUpdated(res.settings);
       void loadDiscovery();
       toast.success(lang === 'zh-CN' ? '系统配置已保存并生效' : 'System settings saved');
@@ -220,6 +250,55 @@ export function SettingsView({
       toast.success(L('映射已删除', 'Mapping deleted', 'マッピングを削除しました'));
     } catch (err: any) {
       toast.error(err.message);
+    }
+  };
+
+  const testSmtp = async () => {
+    setSmtpTesting(true);
+    setSmtpTestResult(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; error?: string; transport?: string }>(
+        '/api/settings/smtp/test-connection',
+        { method: 'POST' }
+      );
+      setSmtpTestResult(res);
+      if (res.ok) {
+        toast.success(L('SMTP 连接测试成功', 'SMTP connection test succeeded', 'SMTP 接続テストに成功しました'));
+      } else {
+        toast.error(L('SMTP 连接测试失败', 'SMTP connection test failed', 'SMTP 接続テストに失敗しました'));
+      }
+    } catch (err: any) {
+      setSmtpTestResult({ ok: false, error: err.message });
+      toast.error(L('SMTP 连接测试失败：', 'SMTP connection test failed: ', 'SMTP 接続テストに失敗：') + err.message);
+    } finally {
+      setSmtpTesting(false);
+    }
+  };
+
+  const sendTestEmail = async () => {
+    if (!smtpSendTo.trim()) {
+      toast.error(L('请输入收件人邮箱', 'Enter a recipient email', '受信者メールを入力してください'));
+      return;
+    }
+    setSmtpSending(true);
+    setSmtpSendResult(null);
+    try {
+      const res = await apiFetch<{ ok: boolean; error?: string }>('/api/settings/smtp/send-test', {
+        method: 'POST',
+        body: { to: smtpSendTo.trim() },
+      });
+      setSmtpSendResult(res);
+      if (res.ok) {
+        toast.success(L('测试邮件已发送', 'Test email sent', 'テストメールを送信しました'));
+        setSmtpSendTo('');
+      } else {
+        toast.error(L('发送失败：', 'Send failed: ', '送信失敗：') + (res.error || ''));
+      }
+    } catch (err: any) {
+      setSmtpSendResult({ ok: false, error: err.message });
+      toast.error(err.message);
+    } finally {
+      setSmtpSending(false);
     }
   };
 
@@ -555,6 +634,196 @@ export function SettingsView({
                 (lang === 'zh-CN' ? '正在读取发现文档…' : 'Loading discovery document…')}
             </p>
           )}
+        </div>
+      </section>
+
+      {/* SMTP mail relay: outbound mail configuration + diagnostics */}
+      <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex items-center gap-2">
+          <Mail className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {L(
+              'SMTP 邮件服务器（发件）',
+              'SMTP Mail Relay (outbound)',
+              'SMTP メールサーバー（送信）'
+            )}
+          </h2>
+        </div>
+        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          {L(
+            '配置发件邮箱服务器，用于账户验证、通知与测试邮件。支持 STARTTLS（默认 587）与 SMTPS 隐式 TLS（465）。密码仅在服务端保存，界面不会回显。',
+            'Configure the outbound mail relay used for account verification, notifications, and test mail. Supports STARTTLS (default 587) and SMTPS implicit TLS (465). The password is stored server-side only and is never echoed back.',
+            '送信用メールサーバーを設定します。アカウント認証・通知・テストメールに使用します。STARTTLS（既定 587）と SMTPS 暗黙 TLS（465）に対応。パスワードはサーバー側のみ保存され、UI に表示されません。'
+          )}
+        </p>
+
+        <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
+          <input
+            type="checkbox"
+            checked={smtp.enabled}
+            onChange={(e) => setSmtp({ ...smtp, enabled: e.target.checked })}
+            className="h-4 w-4 rounded border-slate-300 text-blue-600"
+          />
+          <span>{L('启用邮件功能', 'Enable email', 'メール機能を有効化')}</span>
+        </label>
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div className="space-y-1">
+            <label htmlFor="smtp-host" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              {L('服务器地址', 'Host', 'サーバー')}
+            </label>
+            <input
+              id="smtp-host"
+              type="text"
+              placeholder="smtp.example.com"
+              value={smtp.host}
+              onChange={(e) => setSmtp({ ...smtp, host: e.target.value })}
+              className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="smtp-port" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              {L('端口', 'Port', 'ポート')}
+            </label>
+            <input
+              id="smtp-port"
+              type="number"
+              min={1}
+              max={65535}
+              value={smtp.port}
+              onChange={(e) => setSmtp({ ...smtp, port: Number(e.target.value) })}
+              className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="smtp-user" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              {L('用户名', 'Username', 'ユーザー名')}
+            </label>
+            <input
+              id="smtp-user"
+              type="text"
+              value={smtp.username}
+              onChange={(e) => setSmtp({ ...smtp, username: e.target.value })}
+              className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-3">
+          <div className="space-y-1">
+            <label htmlFor="smtp-pass" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              {L('密码', 'Password', 'パスワード')} {smtp.hasPassword ? '(已配置)' : ''}
+            </label>
+            <input
+              id="smtp-pass"
+              type="password"
+              placeholder={smtp.hasPassword ? '•••••••• (留空保留)' : 'SMTP password'}
+              value={smtpPasswordDraft}
+              onChange={(e) => setSmtpPasswordDraft(e.target.value)}
+              className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="smtp-from" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              {L('发件人地址', 'From address', '送信元アドレス')}
+            </label>
+            <input
+              id="smtp-from"
+              type="text"
+              placeholder="no-reply@sn-verify.io"
+              value={smtp.from}
+              onChange={(e) => setSmtp({ ...smtp, from: e.target.value })}
+              className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="smtp-fromname" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              {L('发件人名称', 'From name', '送信元名')}
+            </label>
+            <input
+              id="smtp-fromname"
+              type="text"
+              value={smtp.fromName}
+              onChange={(e) => setSmtp({ ...smtp, fromName: e.target.value })}
+              className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-5">
+          <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={smtp.starttls}
+              onChange={(e) => setSmtp({ ...smtp, starttls: e.target.checked })}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+            />
+            <span>{L('STARTTLS（587）', 'STARTTLS (587)', 'STARTTLS（587）')}</span>
+          </label>
+          <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+            <input
+              type="checkbox"
+              checked={smtp.implicitTls}
+              onChange={(e) => setSmtp({ ...smtp, implicitTls: e.target.checked })}
+              className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+            />
+            <span>{L('SMTPS 隐式 TLS（465）', 'SMTPS implicit TLS (465)', 'SMTPS 暗黙 TLS（465）')}</span>
+          </label>
+        </div>
+
+        {/* Diagnostics */}
+        <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 dark:border-slate-700 dark:bg-slate-800/50 space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void testSmtp()}
+              disabled={smtpTesting || !smtp.host.trim()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-blue-400 hover:text-blue-700 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            >
+              {smtpTesting ? t('loading') : L('测试连接', 'Test connection', '接続テスト')}
+            </button>
+            {smtpTestResult && (
+              <span
+                className={`rounded px-2 py-0.5 font-mono text-[10px] ${
+                  smtpTestResult.ok
+                    ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                    : 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300'
+                }`}
+              >
+                {smtpTestResult.ok
+                  ? `${L('连接成功', 'Connected', '接続成功')} · ${smtpTestResult.transport || ''}`
+                  : `${L('失败', 'Failed', '失敗')}: ${smtpTestResult.error || ''}`}
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-end gap-2 border-t border-slate-200 pt-3 dark:border-slate-700">
+            <div className="min-w-[12rem] flex-1 space-y-1">
+              <label htmlFor="smtp-sendto" className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                {L('发送测试邮件到', 'Send a test email to', 'テストメール送信先')}
+              </label>
+              <input
+                id="smtp-sendto"
+                type="email"
+                placeholder="you@example.com"
+                value={smtpSendTo}
+                onChange={(e) => setSmtpSendTo(e.target.value)}
+                className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => void sendTestEmail()}
+              disabled={smtpSending || !smtp.host.trim()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+            >
+              <Send className="h-3.5 w-3.5" />
+              {smtpSending ? t('loading') : L('发送测试邮件', 'Send test email', 'テストメール送信')}
+            </button>
+            {smtpSendResult && !smtpSendResult.ok && (
+              <span className="font-mono text-[10px] text-rose-700 dark:text-rose-300">{smtpSendResult.error}</span>
+            )}
+          </div>
         </div>
       </section>
 

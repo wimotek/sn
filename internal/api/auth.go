@@ -50,6 +50,21 @@ func (s *Server) findUserByUsername(username string) (UserAccount, string, error
 	return u, hash, nil
 }
 
+// emailTaken reports whether an active account already owns the (case-insensitive)
+// email. Emails are a unique login identity, so every creation path must reject
+// duplicates to prevent two accounts colliding on the same inbox.
+func (s *Server) emailTaken(email string) bool {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return false
+	}
+	var n int
+	_ = s.withStore(func(db *sql.DB) error {
+		return db.QueryRow(`SELECT COUNT(*) FROM users WHERE LOWER(email) = ?`, email).Scan(&n)
+	})
+	return n > 0
+}
+
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.cfgMgr.IsInitialized() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "system not initialized"})
@@ -109,7 +124,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Username must be at least 3 characters"})
 		return
 	}
-	if !strings.Contains(cleanEmail, "@") {
+	if !validEmail(cleanEmail) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Please provide a valid email address"})
 		return
 	}
@@ -119,6 +134,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	if _, _, err := s.findUserByUsername(cleanUser); err == nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Username already exists"})
+		return
+	}
+	if s.emailTaken(cleanEmail) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Email address is already in use"})
 		return
 	}
 	hash, err := auth.HashPassword(req.Password)
