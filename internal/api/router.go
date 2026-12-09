@@ -193,6 +193,12 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/users", s.chainPerm("users:manage", s.handleCreateUser))
 	mux.HandleFunc("PATCH /api/users/{id}", s.chainPerm("users:manage", s.handleUpdateUser))
 	mux.HandleFunc("DELETE /api/users/{id}", s.chainPerm("users:manage", s.handleDeleteUser))
+	// Quota tiers (flat user groups). Readable by anyone with users:read,
+	// mutable only by users:manage.
+	mux.HandleFunc("GET /api/user-groups", s.chainPerm("users:read", s.handleListGroups))
+	mux.HandleFunc("POST /api/user-groups", s.chainPerm("users:manage", s.handleCreateGroup))
+	mux.HandleFunc("PATCH /api/user-groups/{id}", s.chainPerm("users:manage", s.handleUpdateGroup))
+	mux.HandleFunc("DELETE /api/user-groups/{id}", s.chainPerm("users:manage", s.handleDeleteGroup))
 
 	// Audit & scheduled tasks
 	mux.HandleFunc("GET /api/audit", s.chainPerm("audit:read", s.handleAuditLogs))
@@ -240,7 +246,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"simulationMode":    true,
 		"siteName":          cfg.SiteName,
 		"issuerUrl":         cfg.IssuerURL,
-		"allowRegistration": cfg.AllowRegistration,
+		"allowRegistration": cfg.AllowAnyRegistration && cfg.AllowRegistration,
 		"wimotekEnabled":    cfg.OAuth.WimotekEnabled,
 		"geoPresets": []map[string]string{
 			{"ip": "116.228.89.14", "label": "CN / Shanghai"},

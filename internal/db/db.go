@@ -328,6 +328,17 @@ func (s *Store) Migrate(ctx context.Context) error {
 			email VARCHAR(255) NOT NULL DEFAULT '',
 			linked_at VARCHAR(64) NOT NULL
 		)`,
+		// User groups are quota tiers (flat, not a tree). Each group carries a
+		// default lifetime code quota; a user can override it individually.
+		// quota = -1 means unlimited. super_admin is always unlimited regardless.
+		`CREATE TABLE IF NOT EXISTS user_groups (
+			id VARCHAR(64) PRIMARY KEY,
+			name VARCHAR(128) NOT NULL UNIQUE,
+			quota INT NOT NULL DEFAULT -1,
+			description VARCHAR(255) NOT NULL DEFAULT '',
+			is_default INT NOT NULL DEFAULT 0,
+			created_at VARCHAR(64) NOT NULL
+		)`,
 	}
 
 	for _, stmt := range stmts {
@@ -356,6 +367,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 	// older releases. Without this step /api/codes queries fail against those
 	// databases because serial_codes lacks the batch/product metadata columns.
 	if err := s.migrateLegacySerialCodeColumns(ctx); err != nil {
+		return fmt.Errorf("migration error: %w", err)
+	}
+	// User groups / quota tiers: add columns to pre-existing databases and seed
+	// a single default group so every existing account has a valid tier.
+	if err := s.migrateUserQuotaSchema(ctx); err != nil {
 		return fmt.Errorf("migration error: %w", err)
 	}
 	// P1: promote free-text dealer/warranty values into master-data tables.
@@ -521,6 +537,50 @@ func (s *Store) migrateLegacySerialCodeColumns(ctx context.Context) error {
 		    brand = COALESCE(NULLIF(brand, ''), (SELECT b.brand FROM batches b WHERE b.id = serial_codes.batch_id), '')
 		WHERE batch_no = '' OR product_name = '' OR brand = ''`)
 	return err
+}
+
+// migrateUserQuotaSchema adds the quota-tier columns to users/serial_codes and
+// seeds a single default group. It is idempotent: on SQLite and MySQL alike,
+// ensureColumns only issues ALTER for missing columns, and the default group is
+// inserted only when no group with that id exists. Existing users default to
+// the "default" tier with no per-user override and a zeroed lifetime counter.
+func (s *Store) migrateUserQuotaSchema(ctx context.Context) error {
+	userColumns := []migrationColumn{
+		// group_id is the tier id; '-' means "no explicit group" (treated as default).
+		{name: "group_id", definition: "VARCHAR(64) NOT NULL DEFAULT 'default'"},
+		// quota_override < 0 means "inherit from group"; >= 0 is the user's own
+		// lifetime cap. Use -1 sentinel because nullable ints complicate scans.
+		{name: "quota_override", definition: "INT NOT NULL DEFAULT -1"},
+		{name: "codes_created", definition: "INT NOT NULL DEFAULT 0"},
+	}
+	if err := s.ensureColumns(ctx, "users", userColumns); err != nil {
+		return err
+	}
+	if err := s.ensureColumns(ctx, "serial_codes", []migrationColumn{
+		{name: "created_by", definition: "VARCHAR(128) NOT NULL DEFAULT ''"},
+	}); err != nil {
+		return err
+	}
+	if err := s.ensureColumns(ctx, "batches", []migrationColumn{
+		{name: "created_by", definition: "VARCHAR(128) NOT NULL DEFAULT ''"},
+	}); err != nil {
+		return err
+	}
+	// Seed the default group only once.
+	var groupCount int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM user_groups WHERE id = 'default'`).Scan(&groupCount); err != nil {
+		return err
+	}
+	if groupCount == 0 {
+		_, err := s.DB.ExecContext(ctx,
+			`INSERT INTO user_groups (id, name, quota, description, is_default, created_at)
+			 VALUES ('default', '默认组 / Default', -1, 'Default tier with unlimited quota', 1, ?)`,
+			time.Now().UTC().Format(time.RFC3339))
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // migrateReferenceData promotes the free-text dealer names and warranty

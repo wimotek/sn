@@ -465,7 +465,8 @@ func (s *Server) settingsFromConfig() SystemSettings {
 		DBDriver: cfg.DBDriver, DBSqlitePath: cfg.DBDSN, DBBackupRetentionDays: cfg.DBBackupRetentionDays,
 		CacheMode: cfg.CacheMode, RedisURL: cfg.RedisURL,
 		RedisFallbackActive: s.cache != nil && s.cache.IsFallbackActive(),
-		AllowRegistration:   cfg.AllowRegistration, AuditMaxRows: cfg.AuditMaxRows, AuditMaxDays: cfg.AuditMaxDays,
+		AllowRegistration:   cfg.AllowRegistration, AllowAnyRegistration: cfg.AllowAnyRegistration,
+		AuditMaxRows: cfg.AuditMaxRows, AuditMaxDays: cfg.AuditMaxDays,
 		RateLimitMaxReq: cfg.RateLimitMaxReq, RateLimitWindowSec: cfg.RateLimitWindowSec,
 		RiskRegionThreshold: cfg.RiskRegionThreshold, RiskDeviceThreshold: cfg.RiskDeviceThreshold,
 		CodePrefix: active.Prefix, CodeLength: active.TotalLength,
@@ -473,7 +474,9 @@ func (s *Server) settingsFromConfig() SystemSettings {
 		OAuth: OAuthSettings{
 			WimotekEnabled: cfg.OAuth.WimotekEnabled, IssuerURL: cfg.OAuth.IssuerURL,
 			ClientID: cfg.OAuth.ClientID, HasClientSecret: cfg.OAuth.ClientSecret != "",
-			RedirectURI: cfg.OAuth.RedirectURI, Scopes: cfg.OAuth.Scopes, AutoProvisionRole: cfg.OAuth.AutoProvisionRole,
+			RedirectURI: cfg.OAuth.RedirectURI, AllowNewUserRegistration: cfg.OAuth.AllowNewUserRegistration,
+			RegistrationLocked: !cfg.AllowAnyRegistration,
+			Scopes:             cfg.OAuth.Scopes, AutoProvisionRole: cfg.OAuth.AutoProvisionRole,
 		},
 		SMTP: SMTPSettings{
 			Enabled:     cfg.SMTP.Enabled,
@@ -499,6 +502,30 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
 		return
 	}
+	// Global registration kill switch: when off, the OIDC first-login toggle
+	// is read-only. Backend refuses writes even if the UI is bypassed.
+	current := s.cfgMgr.Get()
+	locked := !current.AllowAnyRegistration
+	if newGlobal, ok := body["allowAnyRegistration"].(bool); ok && newGlobal {
+		locked = false // turning the global switch back on in the same request
+	}
+	if locked {
+		// The console submits the whole settings object on every save, so this
+		// field is present even when the admin only changed, say, siteName.
+		// Reject only when the request actually tries to CHANGE the toggle's
+		// value; echoing the current value back is harmless and must not break
+		// unrelated saves while the global switch is off.
+		if oauth, ok := body["oauth"].(map[string]any); ok {
+			if v, ok := oauth["allowNewUserRegistration"].(bool); ok &&
+				v != current.OAuth.AllowNewUserRegistration {
+				writeJSON(w, http.StatusForbidden, map[string]string{
+					"error":   "registration_locked",
+					"message": "Turn on the global registration switch before changing the OIDC new-user toggle",
+				})
+				return
+			}
+		}
+	}
 	_ = s.cfgMgr.Update(func(cfg *config.Config) {
 		if v, ok := body["siteName"].(string); ok && strings.TrimSpace(v) != "" {
 			cfg.SiteName = strings.TrimSpace(v)
@@ -508,6 +535,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u 
 		}
 		if v, ok := body["allowRegistration"].(bool); ok {
 			cfg.AllowRegistration = v
+		}
+		if v, ok := body["allowAnyRegistration"].(bool); ok {
+			cfg.AllowAnyRegistration = v
 		}
 		if v, ok := numValue(body["dbBackupRetentionDays"]); ok && v >= 1 {
 			cfg.DBBackupRetentionDays = v
@@ -551,6 +581,11 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u 
 			}
 			if v, ok := oauth["redirectUri"].(string); ok {
 				cfg.OAuth.RedirectURI = strings.TrimSpace(v)
+			}
+			// Already gated by the locked pre-check; reaching here means the
+			// global switch is on (or is being switched on in this request).
+			if v, ok := oauth["allowNewUserRegistration"].(bool); ok {
+				cfg.OAuth.AllowNewUserRegistration = v
 			}
 			if v, ok := oauth["scopes"].(string); ok {
 				cfg.OAuth.Scopes = strings.TrimSpace(v)

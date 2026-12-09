@@ -630,12 +630,25 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 	created := []SerialCodeRecord{}
+	var quotaErr error
+	var quotaState quotaSnapshot
 	err := s.withStore(func(db *sql.DB) error {
 		tx, err := db.BeginTx(r.Context(), nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
+		// Quota check is inside the transaction so concurrent generations cannot
+		// both pass the check and overdraw the lifetime allowance.
+		q, err := quotaInTx(tx, r.Context(), u.UserID, u.Role)
+		if err != nil {
+			return err
+		}
+		quotaState = q
+		if err := checkQuota(q, req.Quantity); err != nil {
+			quotaErr = fmt.Errorf("%w: %v", errQuotaExceeded, err)
+			return quotaErr
+		}
 		for i := 0; i < req.Quantity; i++ {
 			code, serial, err := sncrypto.GenerateSingleCode(cfg.CodeHMACKey, batchNo, scheme)
 			if err != nil {
@@ -656,8 +669,8 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 				WarrantyMonths: req.WarrantyMonths, WarrantyStatus: "pending",
 			}
 			_, err = tx.ExecContext(r.Context(),
-				`INSERT INTO serial_codes (code, serial, gtin, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, parent_box_code, warranty_status, warranty_months) VALUES (?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,?,'pending',?)`,
-				code, serial, paddedGTIN, batchID, batchNo, strings.TrimSpace(req.ProductName), brand, status, now, activatedAt, parentBox, req.WarrantyMonths)
+				`INSERT INTO serial_codes (code, serial, gtin, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, parent_box_code, warranty_status, warranty_months, created_by) VALUES (?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,?,'pending',?,?)`,
+				code, serial, paddedGTIN, batchID, batchNo, strings.TrimSpace(req.ProductName), brand, status, now, activatedAt, parentBox, req.WarrantyMonths, u.Username)
 			if err != nil {
 				return err
 			}
@@ -671,14 +684,25 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 			created = append(created, rec)
 		}
 		_, err = tx.ExecContext(r.Context(),
-			`INSERT INTO batches (id, gtin, sku, product_name, brand, batch_no, origin, mfg_date, exp_date, warranty_months, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			batchID, paddedGTIN, sku, strings.TrimSpace(req.ProductName), brand, batchNo, origin, mfg, exp, req.WarrantyMonths, now)
+			`INSERT INTO batches (id, gtin, sku, product_name, brand, batch_no, origin, mfg_date, exp_date, warranty_months, created_at, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			batchID, paddedGTIN, sku, strings.TrimSpace(req.ProductName), brand, batchNo, origin, mfg, exp, req.WarrantyMonths, now, u.Username)
 		if err != nil {
+			return err
+		}
+		// Increment the caller's lifetime counter in the same transaction.
+		if _, err := tx.ExecContext(r.Context(), `UPDATE users SET codes_created = codes_created + ? WHERE id = ?`, req.Quantity, u.UserID); err != nil {
 			return err
 		}
 		return tx.Commit()
 	})
 	if err != nil {
+		if errors.Is(err, errQuotaExceeded) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error": "code_quota_exceeded", "message": quotaErr.Error(),
+				"quota": quotaState.Quota, "quotaLeft": quotaState.QuotaLeft, "codesCreated": quotaState.CodesCreated,
+			})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to generate codes: " + err.Error()})
 		return
 	}

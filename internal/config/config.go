@@ -101,14 +101,19 @@ type Config struct {
 	CacheMode             string `json:"cacheMode"` // redis | sql_cache
 	RedisURL              string `json:"redisUrl,omitempty"`
 	AllowRegistration     bool   `json:"allowRegistration"`
-	AuditMaxRows          int    `json:"auditMaxRows"`
-	AuditMaxDays          int    `json:"auditMaxDays"`
-	RateLimitMaxReq       int    `json:"rateLimitMaxReq"`
-	RateLimitWindowSec    int    `json:"rateLimitWindowSec"`
-	RiskRegionThreshold   int    `json:"riskRegionThreshold"`
-	RiskDeviceThreshold   int    `json:"riskDeviceThreshold"`
-	SessionSecret         string `json:"sessionSecret"`
-	CodeHMACKey           string `json:"codeHmacKey"`
+	// AllowAnyRegistration is the global kill switch for ALL new-account entry
+	// points (local password register + OIDC first-login registration). When
+	// false, both are disabled regardless of their individual toggles, and the
+	// OIDC toggle becomes read-only. Default false (secure by default).
+	AllowAnyRegistration bool   `json:"allowAnyRegistration"`
+	AuditMaxRows         int    `json:"auditMaxRows"`
+	AuditMaxDays         int    `json:"auditMaxDays"`
+	RateLimitMaxReq      int    `json:"rateLimitMaxReq"`
+	RateLimitWindowSec   int    `json:"rateLimitWindowSec"`
+	RiskRegionThreshold  int    `json:"riskRegionThreshold"`
+	RiskDeviceThreshold  int    `json:"riskDeviceThreshold"`
+	SessionSecret        string `json:"sessionSecret"`
+	CodeHMACKey          string `json:"codeHmacKey"`
 	// CodeSchemes is append-only and MAY BE EMPTY. An empty registry is a valid
 	// state right after installation: no code has been issued yet, so there is
 	// no format to preserve. The administrator creates the first entry from the
@@ -162,6 +167,7 @@ func (m *Manager) defaultConfig() Config {
 		DBBackupRetentionDays: 14,
 		CacheMode:             "sql_cache",
 		AllowRegistration:     false,
+		AllowAnyRegistration:  true,
 		AuditMaxRows:          50000,
 		AuditMaxDays:          90,
 		RateLimitMaxReq:       30,
@@ -229,11 +235,18 @@ func (m *Manager) load() error {
 	// Detect whether the new toggle was present in the on-disk config;
 	// legacy configs must keep the "default ON" behaviour.
 	var probe struct {
-		OAuth struct {
+		AllowAnyRegistration *bool `json:"allowAnyRegistration"`
+		OAuth                struct {
 			AllowNewUserRegistration *bool `json:"allowNewUserRegistration"`
 		} `json:"oauth"`
 	}
 	_ = json.Unmarshal(raw, &probe)
+	// Legacy config.json has no global toggle; preserve the historical
+	// "registration entry points are open" behaviour instead of locking down
+	// an existing deployment on upgrade.
+	if probe.AllowAnyRegistration == nil {
+		loaded.AllowAnyRegistration = true
+	}
 	if probe.OAuth.AllowNewUserRegistration == nil {
 		loaded.OAuth.AllowNewUserRegistration = true
 	}

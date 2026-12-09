@@ -31,6 +31,24 @@ type UserAccount struct {
 	Provider    string   `json:"provider"`
 	CreatedAt   string   `json:"createdAt"`
 	LastLoginAt *string  `json:"lastLoginAt"`
+	// Quota tier membership + lifetime code usage.
+	GroupID       string `json:"groupId"`
+	GroupName     string `json:"groupName,omitempty"`
+	QuotaOverride int    `json:"quotaOverride"` // -1 = inherit group
+	CodesCreated  int    `json:"codesCreated"`
+	Quota         int    `json:"quota"`     // effective lifetime cap (-1 = unlimited)
+	QuotaLeft     int    `json:"quotaLeft"` // -1 = unlimited
+}
+
+// UserGroup is a flat quota tier. quota = -1 means unlimited.
+type UserGroup struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Quota       int    `json:"quota"`
+	Description string `json:"description"`
+	IsDefault   bool   `json:"isDefault"`
+	CreatedAt   string `json:"createdAt"`
+	MemberCount int    `json:"memberCount"`
 }
 
 type ProductBatch struct {
@@ -222,13 +240,17 @@ type WebhookConfig struct {
 }
 
 type OAuthSettings struct {
-	WimotekEnabled    bool   `json:"wimotekEnabled"`
-	IssuerURL         string `json:"issuerUrl"`
-	ClientID          string `json:"clientId"`
-	HasClientSecret   bool   `json:"hasClientSecret"`
-	RedirectURI       string `json:"redirectUri"`
-	Scopes            string `json:"scopes"`
-	AutoProvisionRole string `json:"autoProvisionRole"`
+	WimotekEnabled           bool   `json:"wimotekEnabled"`
+	IssuerURL                string `json:"issuerUrl"`
+	ClientID                 string `json:"clientId"`
+	HasClientSecret          bool   `json:"hasClientSecret"`
+	RedirectURI              string `json:"redirectUri"`
+	AllowNewUserRegistration bool   `json:"allowNewUserRegistration"`
+	// RegistrationLocked is true when the global kill switch is off. The UI
+	// greys out the SSO toggle in this state; the backend also refuses writes.
+	RegistrationLocked bool   `json:"registrationLocked"`
+	Scopes             string `json:"scopes"`
+	AutoProvisionRole  string `json:"autoProvisionRole"`
 }
 
 // SMTPSettings is the admin-facing view of the mail relay. The password is
@@ -268,6 +290,7 @@ type SystemSettings struct {
 	RedisURL              string              `json:"redisUrl,omitempty"`
 	RedisFallbackActive   bool                `json:"redisFallbackActive"`
 	AllowRegistration     bool                `json:"allowRegistration"`
+	AllowAnyRegistration  bool                `json:"allowAnyRegistration"`
 	AuditMaxRows          int                 `json:"auditMaxRows"`
 	AuditMaxDays          int                 `json:"auditMaxDays"`
 	RateLimitMaxReq       int                 `json:"rateLimitMaxReq"`

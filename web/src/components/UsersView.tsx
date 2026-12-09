@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Lock, Plus, Shield, Trash2, Unlink, Unlock, UserCheck, X } from 'lucide-react';
-import { ROLE_PERMISSIONS, type Language, type Permission, type RoleName, type UserAccount } from '../core/types';
+import { Layers, Lock, Plus, Shield, Trash2, Unlink, Unlock, UserCheck, X } from 'lucide-react';
+import { ROLE_PERMISSIONS, type Language, type Permission, type RoleName, type UserAccount, type UserGroup } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import { useToast } from './ToastProvider';
@@ -35,9 +35,11 @@ export function UsersView({
   const toast = useToast();
 
   const [users, setUsers] = useState<UserAccount[]>([]);
+  const [groups, setGroups] = useState<UserGroup[]>([]);
   const [allowRegistration, setAllowRegistration] = useState(false);
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
+  const isSuperAdmin = currentUser.role === 'super_admin';
 
   // Create form
   const [username, setUsername] = useState('');
@@ -45,12 +47,19 @@ export function UsersView({
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<RoleName>('operator');
+  const [createGroupId, setCreateGroupId] = useState('default');
   const [createError, setCreateError] = useState<string | null>(null);
 
   // Permission modal
   const [editingUser, setEditingUser] = useState<UserAccount | null>(null);
   const [editRole, setEditRole] = useState<RoleName>('operator');
   const [editPerms, setEditPerms] = useState<Set<Permission>>(new Set());
+  const [editGroupId, setEditGroupId] = useState('default');
+  const [editQuotaOverride, setEditQuotaOverride] = useState('-1');
+
+  // Group management form
+  const [groupName, setGroupName] = useState('');
+  const [groupQuota, setGroupQuota] = useState('-1');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -58,6 +67,13 @@ export function UsersView({
       const res = await apiFetch<{ users: UserAccount[]; allowRegistration: boolean }>('/api/users');
       setUsers(res.users);
       setAllowRegistration(res.allowRegistration);
+      try {
+        const g = await apiFetch<{ groups: UserGroup[] }>('/api/user-groups');
+        setGroups(g.groups);
+      } catch {
+        // Older backends without user-groups are still usable.
+        setGroups([]);
+      }
     } catch (err: any) {
       toast.error(err.message || 'Failed to load users');
     } finally {
@@ -95,7 +111,7 @@ export function UsersView({
     try {
       await apiFetch('/api/users', {
         method: 'POST',
-        body: { username, email, displayName, password, role },
+        body: { username, email, displayName, password, role, groupId: createGroupId },
       });
       toast.success(lang === 'zh-CN' ? `已创建用户 ${username}` : `Created user ${username}`);
       setUsername('');
@@ -152,23 +168,102 @@ export function UsersView({
     }
   };
 
+  const handleCreateGroup = async () => {
+    const name = groupName.trim();
+    if (!name) {
+      toast.error(lang === 'zh-CN' ? '请输入分组名称' : 'Enter a group name');
+      return;
+    }
+    const quota = Number(groupQuota);
+    if (!Number.isFinite(quota) || quota < -1) {
+      toast.error(lang === 'zh-CN' ? '额度必须是 -1（不限）或 ≥ 0' : 'Quota must be -1 (unlimited) or >= 0');
+      return;
+    }
+    try {
+      await apiFetch('/api/user-groups', {
+        method: 'POST',
+        body: { name, quota, description: '' },
+      });
+      setGroupName('');
+      setGroupQuota('-1');
+      toast.success(lang === 'zh-CN' ? `已创建分组 ${name}` : `Created group ${name}`);
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    }
+  };
+
+  const handleUpdateGroupQuota = async (g: UserGroup) => {
+    const input = window.prompt(
+      lang === 'zh-CN'
+        ? `分组「${g.name}」的累计码额度（-1 = 不限）：`
+        : `Lifetime code quota for "${g.name}" (-1 = unlimited):`,
+      String(g.quota)
+    );
+    if (input === null) return;
+    const quota = Number(input);
+    if (!Number.isFinite(quota) || quota < -1) {
+      toast.error(lang === 'zh-CN' ? '额度必须是 -1（不限）或 ≥ 0' : 'Quota must be -1 (unlimited) or >= 0');
+      return;
+    }
+    try {
+      await apiFetch(`/api/user-groups/${encodeURIComponent(g.id)}`, {
+        method: 'PATCH',
+        body: { quota },
+      });
+      toast.success(lang === 'zh-CN' ? '分组额度已更新' : 'Group quota updated');
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    }
+  };
+
+  const handleDeleteGroup = async (g: UserGroup) => {
+    if (!window.confirm(
+      lang === 'zh-CN'
+        ? `删除分组「${g.name}」？该组成员将移回默认组。`
+        : `Delete group "${g.name}"? Members will move to the default group.`
+    )) return;
+    try {
+      await apiFetch(`/api/user-groups/${encodeURIComponent(g.id)}`, { method: 'DELETE' });
+      toast.success(lang === 'zh-CN' ? '分组已删除' : 'Group deleted');
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    }
+  };
+
   const openPermEditor = (u: UserAccount) => {
     setEditingUser(u);
     setEditRole(u.role);
     setEditPerms(new Set(u.permissions));
+    setEditGroupId(u.groupId || 'default');
+    setEditQuotaOverride(String(u.quotaOverride ?? -1));
   };
 
   const savePermissions = async () => {
     if (!editingUser) return;
+    const parsedOverride = Number(editQuotaOverride);
+    if (!Number.isFinite(parsedOverride) || parsedOverride < -1) {
+      toast.error(lang === 'zh-CN' ? '额度必须是 -1（继承分组）或 ≥ 0 的整数' : 'Quota must be -1 (inherit) or >= 0');
+      return;
+    }
     try {
+      const patch: Record<string, unknown> = {
+        role: editRole,
+        permissions: Array.from(editPerms),
+        groupId: editGroupId,
+      };
+      // Only send the override when the admin is a super_admin (backend enforces).
+      if (isSuperAdmin) patch.quotaOverride = parsedOverride;
       await apiFetch(`/api/users/${editingUser.id}`, {
         method: 'PATCH',
-        body: { role: editRole, permissions: Array.from(editPerms) },
+        body: patch,
       });
       toast.success(
         lang === 'zh-CN'
-          ? `已更新 ${editingUser.username} 的角色与细粒度权限`
-          : `Updated permissions for ${editingUser.username}`
+          ? `已更新 ${editingUser.username} 的角色、分组与额度`
+          : `Updated role, group and quota for ${editingUser.username}`
       );
       setEditingUser(null);
       await load();
@@ -317,6 +412,24 @@ export function UsersView({
                 <option value="viewer">viewer</option>
               </select>
             </div>
+
+            <div className="space-y-1">
+              <label htmlFor="u-group" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                {lang === 'zh-CN' ? '用户分组（配额档位）' : 'User Group (quota tier)'}
+              </label>
+              <select
+                id="u-group"
+                value={createGroupId}
+                onChange={(e) => setCreateGroupId(e.target.value)}
+                className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                {(groups.length > 0 ? groups : [{ id: 'default', name: 'Default' } as UserGroup]).map((g) => (
+                  <option key={g.id} value={g.id}>
+                    {g.name}（{g.quota < 0 ? (lang === 'zh-CN' ? '不限' : '∞') : g.quota.toLocaleString()}）
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div className="flex items-center gap-2 pt-2">
@@ -337,6 +450,105 @@ export function UsersView({
         </form>
       )}
 
+      {/* Quota Tier / User Group Management */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-4">
+        <div className="flex items-center gap-2">
+          <Layers className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {lang === 'zh-CN' ? '用户分组（配额档位）' : 'User Groups (Quota Tiers)'}
+          </h2>
+        </div>
+        <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+          {lang === 'zh-CN'
+            ? '每个分组设定一个累计可生成码总量，-1 表示不限；super_admin 永不限额。管理员可在权限配置里对单个用户覆盖额度。'
+            : 'Each tier sets a lifetime code cap; -1 = unlimited. super_admin is always unlimited. Admins can override a single user\'s quota in Permissions.'}
+        </p>
+
+        <div className="flex flex-wrap items-end gap-2">
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+              {lang === 'zh-CN' ? '分组名称' : 'Group name'}
+            </label>
+            <input
+              type="text"
+              value={groupName}
+              onChange={(e) => setGroupName(e.target.value)}
+              placeholder={lang === 'zh-CN' ? '如：企业客户' : 'e.g. Enterprise'}
+              className="ergo-input rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+          <div className="space-y-1">
+            <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+              {lang === 'zh-CN' ? '累计额度（-1 不限）' : 'Lifetime quota (-1 unlimited)'}
+            </label>
+            <input
+              type="number"
+              min={-1}
+              value={groupQuota}
+              onChange={(e) => setGroupQuota(e.target.value)}
+              className="ergo-input w-32 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleCreateGroup()}
+            className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            {lang === 'zh-CN' ? '新增分组' : 'Add Group'}
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-100 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '分组' : 'Group'}</th>
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '累计额度' : 'Lifetime quota'}</th>
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '成员数' : 'Members'}</th>
+                <th className="py-2 text-right font-medium">{lang === 'zh-CN' ? '操作' : 'Actions'}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {groups.map((g) => (
+                <tr key={g.id}>
+                  <td className="py-2 font-medium text-slate-800 dark:text-slate-200">
+                    {g.name}
+                    {g.isDefault && (
+                      <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                        {lang === 'zh-CN' ? '默认' : 'default'}
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-2 font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                    {g.quota < 0 ? (lang === 'zh-CN' ? '不限' : 'Unlimited') : g.quota.toLocaleString()}
+                  </td>
+                  <td className="py-2 tabular-nums text-slate-600 dark:text-slate-400">{g.memberCount}</td>
+                  <td className="py-2 text-right">
+                    <button
+                      type="button"
+                      onClick={() => void handleUpdateGroupQuota(g)}
+                      className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-600 hover:border-blue-400 hover:text-blue-700 dark:border-slate-700 dark:text-slate-300"
+                    >
+                      {lang === 'zh-CN' ? '改额度' : 'Edit quota'}
+                    </button>
+                    {!g.isDefault && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteGroup(g)}
+                        className="ml-1.5 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:border-rose-400 dark:border-slate-700 dark:text-rose-400"
+                      >
+                        {lang === 'zh-CN' ? '删除' : 'Delete'}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       {/* Users Table */}
       <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden">
         <div className="overflow-x-auto">
@@ -346,6 +558,7 @@ export function UsersView({
                 <th className="px-5 py-2.5 font-medium">{lang === 'zh-CN' ? '用户' : 'User'}</th>
                 <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '认证来源' : 'Provider'}</th>
                 <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '角色 / 权限数' : 'Role / Perms'}</th>
+                <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '分组 / 码额度' : 'Group / Quota'}</th>
                 <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '状态' : 'Status'}</th>
                 <th className="px-5 py-2.5 font-medium text-right">{lang === 'zh-CN' ? '操作' : 'Actions'}</th>
               </tr>
@@ -353,7 +566,7 @@ export function UsersView({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {loading ? (
                 <tr>
-                  <td colSpan={5} className="px-5 py-8 text-center text-slate-500">
+                  <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
                     {t('loading')}
                   </td>
                 </tr>
@@ -411,6 +624,21 @@ export function UsersView({
                     </td>
                     <td className="px-3 py-3 font-mono text-slate-700 dark:text-slate-300 tabular-nums">
                       {u.role} · {u.permissions.length} perms
+                    </td>
+                    <td className="px-3 py-3 tabular-nums">
+                      <div className="text-slate-700 dark:text-slate-300">{u.groupName || u.groupId || 'default'}</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {u.role === 'super_admin'
+                          ? lang === 'zh-CN' ? '不限（超管）' : 'Unlimited (admin)'
+                          : (u.quota ?? -1) < 0
+                            ? lang === 'zh-CN' ? '不限' : 'Unlimited'
+                            : `${(u.codesCreated ?? 0).toLocaleString()} / ${(u.quota ?? 0).toLocaleString()}`}
+                        {u.quotaOverride != null && u.quotaOverride >= 0 && (
+                          <span className="ml-1 text-amber-600 dark:text-amber-400" title={lang === 'zh-CN' ? '已单独设定额度' : 'Per-user override'}>
+                            ★
+                          </span>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-3">
                       <span
@@ -506,6 +734,39 @@ export function UsersView({
                   <option value="auditor">auditor</option>
                   <option value="viewer">viewer</option>
                 </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="modal-group" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    {lang === 'zh-CN' ? '用户分组' : 'User Group'}
+                  </label>
+                  <select
+                    id="modal-group"
+                    value={editGroupId}
+                    onChange={(e) => setEditGroupId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    {(groups.length > 0 ? groups : [{ id: 'default', name: 'Default' } as UserGroup]).map((g) => (
+                      <option key={g.id} value={g.id}>{g.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="modal-quota" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    {lang === 'zh-CN' ? '个人额度覆盖（-1 继承分组）' : 'Quota override (-1 inherit)'}
+                    {!isSuperAdmin && <span className="ml-1 text-amber-600">🔒</span>}
+                  </label>
+                  <input
+                    id="modal-quota"
+                    type="number"
+                    min={-1}
+                    disabled={!isSuperAdmin}
+                    value={editQuotaOverride}
+                    onChange={(e) => setEditQuotaOverride(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-2 gap-2">

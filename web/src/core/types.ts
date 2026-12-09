@@ -273,6 +273,27 @@ export interface UserAccount {
   hasLocalPassword?: boolean;
   /** Whether the account email has been verified (SMTP / IdP). Read-only in console. */
   emailVerified?: boolean;
+  /** Quota tier (flat user group) membership. */
+  groupId?: string;
+  groupName?: string;
+  /** -1 = inherit the group's quota; >= 0 = per-user lifetime cap. */
+  quotaOverride?: number;
+  /** Lifetime number of codes this account has generated. */
+  codesCreated?: number;
+  /** Effective lifetime cap and remaining allowance (-1 = unlimited). */
+  quota?: number;
+  quotaLeft?: number;
+}
+
+/** A flat quota tier. quota = -1 means unlimited. */
+export interface UserGroup {
+  id: string;
+  name: string;
+  quota: number;
+  description: string;
+  isDefault: boolean;
+  createdAt: string;
+  memberCount: number;
 }
 
 /** user_oauth_identities row: uniquely binds an IdP subject to a local account. */
@@ -352,6 +373,8 @@ export interface OAuthSettings {
   redirectUri: string;
   /** Admin toggle: allow first-time OIDC users to register a new local account. Default ON. */
   allowNewUserRegistration: boolean;
+  /** True when the global registration kill switch is off: this toggle is read-only. */
+  registrationLocked?: boolean;
   /** Legacy fields kept for state compatibility; no longer admin-editable. */
   scopes: string;
   autoProvisionRole: RoleName;
@@ -388,6 +411,8 @@ export interface SystemSettings {
   redisUrl?: string;
   redisFallbackActive: boolean;
   allowRegistration: boolean;
+  /** Global kill switch for ALL new-account entry points (local + OIDC). */
+  allowAnyRegistration?: boolean;
   auditMaxRows: number;
   auditMaxDays: number;
   rateLimitMaxReq: number;

@@ -127,12 +127,14 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request, u *Auth
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	var req struct {
-		Username    string   `json:"username"`
-		Email       string   `json:"email"`
-		DisplayName string   `json:"displayName"`
-		Password    string   `json:"password"`
-		Role        string   `json:"role"`
-		Permissions []string `json:"permissions"`
+		Username      string   `json:"username"`
+		Email         string   `json:"email"`
+		DisplayName   string   `json:"displayName"`
+		Password      string   `json:"password"`
+		Role          string   `json:"role"`
+		Permissions   []string `json:"permissions"`
+		GroupID       string   `json:"groupId"`
+		QuotaOverride *int     `json:"quotaOverride"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -182,6 +184,29 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Cannot grant permissions you do not hold"})
 		return
 	}
+	// Validate quota tier + optional per-user override. Only a super admin may
+	// assign an override (it is a privileged quota decision); -1 = inherit.
+	groupID := strings.TrimSpace(req.GroupID)
+	if groupID == "" {
+		groupID = defaultGroupID
+	}
+	override := quotaInheritSentinel
+	if req.QuotaOverride != nil {
+		if !u.hasPermission("*") {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin may set a per-user quota override"})
+			return
+		}
+		if *req.QuotaOverride < -1 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "quotaOverride must be -1 (inherit) or >= 0"})
+			return
+		}
+		override = *req.QuotaOverride
+	}
+	// Ensure the group exists before creating the user.
+	if !s.groupExists(groupID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown groupId"})
+		return
+	}
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to hash password"})
@@ -194,28 +219,32 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 	acc := UserAccount{
 		ID: newID("usr"), Username: cleanUser, Email: email, DisplayName: display,
 		Role: role, Permissions: perms, Status: "active", Provider: "local", CreatedAt: nowISO(), LastLoginAt: nil,
+		GroupID: groupID, QuotaOverride: override, CodesCreated: 0,
 	}
 	err = s.withStore(func(db *sql.DB) error {
 		_, err := db.ExecContext(r.Context(),
-			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)`,
-			acc.ID, acc.Username, acc.Email, acc.DisplayName, hash, role, marshalJSON(perms), acc.Status, acc.Provider, acc.CreatedAt)
+			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at, group_id, quota_override, codes_created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)`,
+			acc.ID, acc.Username, acc.Email, acc.DisplayName, hash, role, marshalJSON(perms), acc.Status, acc.Provider, acc.CreatedAt, groupID, override)
 		return err
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create user"})
 		return
 	}
-	s.writeAudit(r, u, "users.create", acc.Username, "success", fmt.Sprintf("Created user %s (%s)", acc.Username, role))
+	s.enrichUser(&acc)
+	s.writeAudit(r, u, "users.create", acc.Username, "success", fmt.Sprintf("Created user %s (%s) group=%s", acc.Username, role, groupID))
 	writeJSON(w, http.StatusCreated, map[string]any{"user": acc})
 }
 
 func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	id := r.PathValue("id")
 	var req struct {
-		Role        string   `json:"role"`
-		Status      string   `json:"status"`
-		Permissions []string `json:"permissions"`
-		DisplayName string   `json:"displayName"`
+		Role          string   `json:"role"`
+		Status        string   `json:"status"`
+		Permissions   []string `json:"permissions"`
+		DisplayName   string   `json:"displayName"`
+		GroupID       *string  `json:"groupId"`
+		QuotaOverride *int     `json:"quotaOverride"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -245,15 +274,31 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Cannot grant permissions you do not hold"})
 		return
 	}
+	// Per-user quota override is a privileged decision: only a super admin may
+	// change it. groupId changes are allowed for any users:manage holder.
+	if req.QuotaOverride != nil && !u.hasPermission("*") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin may set a per-user quota override"})
+		return
+	}
+	if req.QuotaOverride != nil && *req.QuotaOverride < -1 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "quotaOverride must be -1 (inherit) or >= 0"})
+		return
+	}
+	if req.GroupID != nil && !s.groupExists(strings.TrimSpace(*req.GroupID)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown groupId"})
+		return
+	}
 	err := s.withStore(func(db *sql.DB) error {
 		tx, err := db.BeginTx(r.Context(), nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		var role, status, display string
+		var role, status, display, groupID string
 		var permsJSON string
-		if err := tx.QueryRowContext(r.Context(), `SELECT role, status, permissions_json, display_name FROM users WHERE id=?`, id).Scan(&role, &status, &permsJSON, &display); err != nil {
+		var override int
+		if err := tx.QueryRowContext(r.Context(), `SELECT role, status, permissions_json, display_name, group_id, quota_override FROM users WHERE id=?`, id).
+			Scan(&role, &status, &permsJSON, &display, &groupID, &override); err != nil {
 			return err
 		}
 		if validRole(req.Role) {
@@ -271,7 +316,14 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		if strings.TrimSpace(req.DisplayName) != "" {
 			display = strings.TrimSpace(req.DisplayName)
 		}
-		_, _ = tx.ExecContext(r.Context(), `UPDATE users SET role=?, status=?, permissions_json=?, display_name=? WHERE id=?`, role, status, permsJSON, display, id)
+		if req.GroupID != nil {
+			groupID = strings.TrimSpace(*req.GroupID)
+		}
+		if req.QuotaOverride != nil {
+			override = *req.QuotaOverride
+		}
+		_, _ = tx.ExecContext(r.Context(), `UPDATE users SET role=?, status=?, permissions_json=?, display_name=?, group_id=?, quota_override=? WHERE id=?`,
+			role, status, permsJSON, display, groupID, override, id)
 		return tx.Commit()
 	})
 	if err != nil {
@@ -282,14 +334,15 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 	var acc UserAccount
 	_ = s.withStore(func(db *sql.DB) error {
 		var permsJSON, lastLogin string
-		err := db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,'') FROM users WHERE id=?`, id).
-			Scan(&acc.ID, &acc.Username, &acc.Email, &acc.DisplayName, &permsJSON, &acc.Role, &acc.Status, &acc.Provider, &acc.CreatedAt, &lastLogin)
+		err := db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,''), group_id, quota_override, codes_created FROM users WHERE id=?`, id).
+			Scan(&acc.ID, &acc.Username, &acc.Email, &acc.DisplayName, &permsJSON, &acc.Role, &acc.Status, &acc.Provider, &acc.CreatedAt, &lastLogin, &acc.GroupID, &acc.QuotaOverride, &acc.CodesCreated)
 		if err == nil {
 			acc.Permissions = parseJSONArray(permsJSON)
 			acc.LastLoginAt = nullIfEmpty(lastLogin)
 		}
 		return err
 	})
+	s.enrichUser(&acc)
 	writeJSON(w, http.StatusOK, map[string]any{"user": acc})
 }
 

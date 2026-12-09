@@ -104,7 +104,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Get()
-	if !cfg.AllowRegistration {
+	if !cfg.AllowAnyRegistration || !cfg.AllowRegistration {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Public user registration is disabled by administrator"})
 		return
 	}

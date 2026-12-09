@@ -213,15 +213,19 @@ type rpUser struct {
 	CreatedAt       string
 	LastLoginAt     string
 	PasswordHash    string
+	GroupID         string
+	QuotaOverride   int
+	CodesCreated    int
 }
 
 const rpUserColumns = `id, username, email, display_name, role, permissions_json, status, provider,
-	created_at, COALESCE(last_login_at, ''), password_hash`
+	created_at, COALESCE(last_login_at, ''), password_hash, group_id, quota_override, codes_created`
 
 func scanRPUser(scanner interface{ Scan(...any) error }) (*rpUser, error) {
 	var u rpUser
 	err := scanner.Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.Role, &u.PermissionsJSON,
-		&u.Status, &u.Provider, &u.CreatedAt, &u.LastLoginAt, &u.PasswordHash)
+		&u.Status, &u.Provider, &u.CreatedAt, &u.LastLoginAt, &u.PasswordHash,
+		&u.GroupID, &u.QuotaOverride, &u.CodesCreated)
 	if err != nil {
 		return nil, err
 	}
@@ -283,6 +287,7 @@ func (s *Server) publicRPUser(ctx context.Context, u *rpUser) map[string]any {
 	if u.LastLoginAt != "" {
 		lastLogin = u.LastLoginAt
 	}
+	q := s.resolveQuota(u.ID, u.Role, u.GroupID, u.QuotaOverride)
 	return map[string]any{
 		"id":               u.ID,
 		"username":         u.Username,
@@ -296,6 +301,12 @@ func (s *Server) publicRPUser(ctx context.Context, u *rpUser) map[string]any {
 		"lastLoginAt":      lastLogin,
 		"oauthIdentities":  s.rpIdentities(ctx, u.ID),
 		"hasLocalPassword": u.PasswordHash != "",
+		"groupId":          q.GroupID,
+		"groupName":        q.GroupName,
+		"quotaOverride":    u.QuotaOverride,
+		"codesCreated":     q.CodesCreated,
+		"quota":            q.Quota,
+		"quotaLeft":        q.QuotaLeft,
 	}
 }
 
@@ -587,7 +598,7 @@ func (s *Server) handleRPPending(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ticket":                   ticket,
-		"allowNewUserRegistration": s.ssoConfig().AllowNewUserRegistration,
+		"allowNewUserRegistration": s.cfgMgr.Get().AllowAnyRegistration && s.ssoConfig().AllowNewUserRegistration,
 		"profile": map[string]any{
 			"provider":          profile.Provider,
 			"email":             profile.Email,
@@ -671,7 +682,7 @@ func (s *Server) handleRPBind(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRPRegister(w http.ResponseWriter, r *http.Request) {
 	auth.NoStore(w)
 	// Enforced server-side so hiding the UI tab can never be bypassed.
-	if !s.ssoConfig().AllowNewUserRegistration {
+	if !s.cfgMgr.Get().AllowAnyRegistration || !s.ssoConfig().AllowNewUserRegistration {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": "New user registration is disabled. Please bind an existing local account or contact an administrator.",
 			"code":  "registration_disabled",

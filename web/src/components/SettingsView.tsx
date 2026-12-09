@@ -330,6 +330,31 @@ export function SettingsView({
         </button>
       </div>
 
+      {/* Global Registration Kill Switch */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-3">
+        <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          {lang === 'zh-CN' ? '新用户注册总开关' : 'New User Registration (Global)'}
+        </h2>
+        <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
+          <input
+            type="checkbox"
+            checked={settings.allowAnyRegistration !== false}
+            onChange={(e) =>
+              setSettings({ ...settings, allowAnyRegistration: e.target.checked })
+            }
+            className="h-4 w-4 rounded border-slate-300 text-blue-600"
+          />
+          <span>
+            {lang === 'zh-CN' ? '允许新用户注册（总开关）' : 'Allow new user registration (master switch)'}
+          </span>
+        </label>
+        <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+          {lang === 'zh-CN'
+            ? '关闭后，本地密码注册与 Wimotek/OIDC 首次登录建号将全部被禁止；下方 OIDC「允许新用户注册」开关会置灰且不可修改。后端强制拦截，无法绕过界面。'
+            : 'When OFF, both local password signup and Wimotek/OIDC first-login account creation are blocked; the OIDC toggle below is greyed out and read-only. Enforced server-side.'}
+        </p>
+      </section>
+
       {/* Core Site & Cache */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-4">
         <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
@@ -506,9 +531,24 @@ export function SettingsView({
           <span>{lang === 'zh-CN' ? '启用 Wimotek OAuth 单点登录' : 'Enable Wimotek OAuth Login'}</span>
         </label>
 
-        <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
+        <label
+          className={
+            'inline-flex items-center gap-2 text-sm ' +
+            (settings.oauth.registrationLocked || settings.allowAnyRegistration === false
+              ? 'text-slate-400 dark:text-slate-600 cursor-not-allowed'
+              : 'text-slate-700 dark:text-slate-300')
+          }
+          title={
+            settings.oauth.registrationLocked || settings.allowAnyRegistration === false
+              ? lang === 'zh-CN'
+                ? '注册总开关已关闭，请先开启总开关'
+                : 'Registration is globally disabled; enable the master switch first'
+              : undefined
+          }
+        >
           <input
             type="checkbox"
+            disabled={settings.oauth.registrationLocked || settings.allowAnyRegistration === false}
             checked={settings.oauth.allowNewUserRegistration !== false}
             onChange={(e) =>
               setSettings({
@@ -516,10 +556,15 @@ export function SettingsView({
                 oauth: { ...settings.oauth, allowNewUserRegistration: e.target.checked },
               })
             }
-            className="h-4 w-4 rounded border-slate-300 text-blue-600"
+            className="h-4 w-4 rounded border-slate-300 text-blue-600 disabled:opacity-50"
           />
           <span>
             {lang === 'zh-CN' ? '允许首次 SSO 用户注册新账号（默认开启）' : 'Allow new user registration (default ON)'}
+            {(settings.oauth.registrationLocked || settings.allowAnyRegistration === false) && (
+              <span className="ml-2 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-slate-700 dark:text-slate-400">
+                {lang === 'zh-CN' ? '总开关已关闭' : 'Locked by master switch'}
+              </span>
+            )}
           </span>
         </label>
         <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
