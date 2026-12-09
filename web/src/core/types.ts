@@ -127,6 +127,27 @@ export interface WarrantyPolicy {
   batchRefs?: number;
 }
 
+/** SKU-level product master data. A batch references exactly one active
+ *  version by id and snapshots the product fields; key identity fields are
+ *  immutable, so a catalog revision appends the next version instead. */
+export interface SKU {
+  id: string;
+  skuCode: string;
+  gtin: string;
+  productName: string;
+  brand: string;
+  spec: string;
+  category: string;
+  version: number;
+  status: string;
+  note: string;
+  createdAt: string;
+  createdBy: string;
+  /** Derived on read: batches / codes still referencing this version. */
+  batchRefs?: number;
+  codeRefs?: number;
+}
+
 /** An append-only entry in the code-format registry. Retired entries stay
  *  verifiable forever; only the active one is used for newly generated codes. */
 export interface CodeScheme {
@@ -154,12 +175,12 @@ export interface MasterFieldChange {
   to: string;
 }
 
-/** Append-only log of dealer / policy mutations. Lives in its own table so it
- *  outlives the retention-pruned audit log: "who suspended this dealer and
- *  when" must stay readable while codes bound to it are still in the field. */
+/** Append-only log of dealer / policy / SKU mutations. Lives in its own table
+ *  so it outlives the retention-pruned audit log: "who suspended this dealer
+ *  and when" must stay readable while codes bound to it are still in the field. */
 export interface MasterDataChange {
   id: string;
-  entityType: 'dealer' | 'policy';
+  entityType: 'dealer' | 'policy' | 'sku';
   entityId: string;
   entityName: string;
   entityVersion: number;
@@ -176,6 +197,8 @@ export interface ProductBatch {
   id: string;
   gtin: string;
   sku: string;
+  /** id of the SKU master version this batch was generated against. */
+  skuId?: string;
   productName: string;
   brand: string;
   batchNo: string;

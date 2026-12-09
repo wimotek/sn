@@ -1,0 +1,15 @@
+feat(master-data): SKU product master, strong batch references, retire verify workbench
+
+- Add versioned skus table plus idempotent backfill of legacy batches
+  (sku_id column, index created after ALTER for MySQL 8 compatibility).
+- New /api/reference/skus CRUD: immutable key fields, append-only versions,
+  auto-retire of the superseded active version, retirement guard with
+  409 sku_in_use + force, field-level master_data_changes audit.
+- Batches require an active skuId; product fields are snapshotted from the
+  SKU. CSV import accepts sku_id or auto-resolves the legacy sku column.
+- Console: SKU tab in Master Data, batch form selects/creates a SKU and
+  shows the read-only product snapshot; change-log filters accept sku.
+- Retire the simulation verify workbench from the production SPA, drop
+  geoPresets/demoSamples from bootstrap, set simulationMode=false, and make
+  public /api/verify ignore client-supplied IP/region/device overrides.
+- Tests: 4 SKU unit tests; real-instance E2E 38/38 and mock E2E 17/17.

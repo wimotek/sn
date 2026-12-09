@@ -17,11 +17,14 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "system not initialized"})
 		return
 	}
+	// /api/verify is a public, unauthenticated endpoint. Client-supplied IP,
+	// GeoIP region and device-fingerprint overrides are deliberately NOT
+	// accepted: trusting them would let anyone bypass the rate limiter and
+	// forge the evidence that risk rules and scan_logs are built on. Those
+	// knobs exist only in the local mock server for debugging six-state
+	// outcomes. Real requests always use the observed transport identity.
 	var req struct {
-		Code           string `json:"code"`
-		RegionOverride string `json:"regionOverride"`
-		IPOverride     string `json:"ipOverride"`
-		DeviceHash     string `json:"deviceHash"`
+		Code string `json:"code"`
 	}
 	if decodeJSON(r, &req) != nil || strings.TrimSpace(req.Code) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Please enter a serial code or GS1 Digital Link URL"})
@@ -29,19 +32,13 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.cfgMgr.Get()
-	ip := strings.TrimSpace(req.IPOverride)
-	if ip == "" {
-		ip = extractClientIP(r)
-	}
-	geo := resolveGeo(ip, req.RegionOverride)
+	ip := extractClientIP(r)
+	geo := resolveGeo(ip, "")
 	userAgent := r.Header.Get("User-Agent")
 	if userAgent == "" {
 		userAgent = "WebClient"
 	}
-	device := strings.TrimSpace(req.DeviceHash)
-	if device == "" {
-		device = deviceHashOf(ip + ":" + userAgent)
-	}
+	device := deviceHashOf(ip + ":" + userAgent)
 
 	start := time.Now()
 	now := nowISO()

@@ -557,6 +557,7 @@ func (s *Server) handleListCodes(w http.ResponseWriter, r *http.Request, u *Auth
 
 func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	var req struct {
+		SkuID          string `json:"skuId"`
 		ProductName    string `json:"productName"`
 		Brand          string `json:"brand"`
 		GTIN           string `json:"gtin"`
@@ -573,13 +574,11 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
 		return
 	}
-	cleanGTIN := digitsOnly(req.GTIN)
-	if strings.TrimSpace(req.ProductName) == "" {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Product name is required"})
-		return
-	}
-	if len(cleanGTIN) < 8 || len(cleanGTIN) > 14 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "GTIN must be 8 to 14 digits"})
+	// Product identity comes exclusively from the SKU master row. The legacy
+	// productName / brand / gtin / sku fields are accepted but ignored so no
+	// batch can be created without a registered, active SKU version.
+	if strings.TrimSpace(req.SkuID) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "skuId is required; create a SKU in Master Data first", "code": "sku_id_required"})
 		return
 	}
 	if strings.TrimSpace(req.BatchNo) == "" {
@@ -595,21 +594,34 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 
-	paddedGTIN := padLeft(cleanGTIN, 14, '0')
+	var sku SKU
+	skuErr := s.withStore(func(db *sql.DB) error {
+		return db.QueryRow(`SELECT id, sku_code, gtin, product_name, brand, version, status FROM skus WHERE id = ?`, req.SkuID).
+			Scan(&sku.ID, &sku.SkuCode, &sku.GTIN, &sku.ProductName, &sku.Brand, &sku.Version, &sku.Status)
+	})
+	if skuErr == sql.ErrNoRows {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "SKU not found", "code": "sku_not_found"})
+		return
+	}
+	if skuErr != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load SKU"})
+		return
+	}
+	if sku.Status != "active" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "SKU is not active; select an active SKU version", "code": "sku_not_active"})
+		return
+	}
+
+	paddedGTIN := sku.GTIN
+	productName := sku.ProductName
+	brand := sku.Brand
+	skuCode := sku.SkuCode
 	batchID := newID("batch")
 	batchNo := strings.TrimSpace(req.BatchNo)
 	now := nowISO()
-	brand := strings.TrimSpace(req.Brand)
-	if brand == "" {
-		brand = "SN Verified"
-	}
 	origin := strings.TrimSpace(req.Origin)
 	if origin == "" {
 		origin = "CN"
-	}
-	sku := strings.TrimSpace(req.SKU)
-	if sku == "" {
-		sku = "SKU-" + batchNo
 	}
 	mfg := req.MfgDate
 	if mfg == "" {
@@ -663,14 +675,14 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 			parentBox := fmt.Sprintf("BOX-%s-%02d", batchNo, i/10+1)
 			rec := SerialCodeRecord{
 				Code: code, Serial: serial, GTIN: paddedGTIN, BatchID: batchID, BatchNo: batchNo,
-				ProductName: strings.TrimSpace(req.ProductName), Brand: brand, Status: status,
+				ProductName: productName, Brand: brand, Status: status,
 				ScanCount: 0, DistinctRegions: []string{}, DistinctDevices: []string{}, RiskFlagged: false,
 				CreatedAt: now, ActivatedAt: activatedAt, ParentBoxCode: &parentBox,
 				WarrantyMonths: req.WarrantyMonths, WarrantyStatus: "pending",
 			}
 			_, err = tx.ExecContext(r.Context(),
 				`INSERT INTO serial_codes (code, serial, gtin, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, parent_box_code, warranty_status, warranty_months, created_by) VALUES (?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,?,'pending',?,?)`,
-				code, serial, paddedGTIN, batchID, batchNo, strings.TrimSpace(req.ProductName), brand, status, now, activatedAt, parentBox, req.WarrantyMonths, u.Username)
+				code, serial, paddedGTIN, batchID, batchNo, productName, brand, status, now, activatedAt, parentBox, req.WarrantyMonths, u.Username)
 			if err != nil {
 				return err
 			}
@@ -684,8 +696,8 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 			created = append(created, rec)
 		}
 		_, err = tx.ExecContext(r.Context(),
-			`INSERT INTO batches (id, gtin, sku, product_name, brand, batch_no, origin, mfg_date, exp_date, warranty_months, created_at, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			batchID, paddedGTIN, sku, strings.TrimSpace(req.ProductName), brand, batchNo, origin, mfg, exp, req.WarrantyMonths, now, u.Username)
+			`INSERT INTO batches (id, gtin, sku, sku_id, product_name, brand, batch_no, origin, mfg_date, exp_date, warranty_months, created_at, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			batchID, paddedGTIN, skuCode, sku.ID, productName, brand, batchNo, origin, mfg, exp, req.WarrantyMonths, now, u.Username)
 		if err != nil {
 			return err
 		}
@@ -1132,9 +1144,9 @@ func (s *Server) handleExportCodes(w http.ResponseWriter, r *http.Request, u *Au
 var importTemplates = map[string]struct{ Filename, Content string }{
 	"batches": {
 		"sn_batch_import_template.csv",
-		"gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,warranty_months,quantity,auto_activate\n" +
-			"06971234567892,SN-PRO-01,Alpine Reserve Single Malt 750ml,Kestrel Spirits,B202612-01,Hangzhou CN,2026-11-20,2031-11-20,36,50,true\n" +
-			"06971234567908,SN-MED-02,Precision Glucose Sensor Pack,NovaMed Bio,B202612-02,Suzhou CN,2026-11-28,2028-11-28,12,30,false",
+		"sku_id,gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,warranty_months,quantity,auto_activate\n" +
+			"<SKU_ID>,,,,B202612-01,Hangzhou CN,2026-11-20,2031-11-20,36,50,true\n" +
+			",06971234567908,SN-MED-02,Precision Glucose Sensor Pack,NovaMed Bio,B202612-02,Suzhou CN,2026-11-28,2028-11-28,12,30,false",
 	},
 	"codes_activate": {
 		"sn_code_status_template.csv",
@@ -1192,6 +1204,7 @@ func (s *Server) handleImportTemplate(w http.ResponseWriter, r *http.Request, u 
 // ---------- Import batches ----------
 
 type importRow struct {
+	SkuID                                                            string
 	GTIN, SKU, ProductName, Brand, BatchNo, Origin, MfgDate, ExpDate string
 	WarrantyMonths                                                   int
 	Quantity                                                         int
@@ -1233,6 +1246,12 @@ func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request, u *
 		}
 		defer tx.Rollback()
 		for _, row := range rows {
+			resolved, errMsg := resolveImportSku(tx, row, u.Username, now)
+			if errMsg != "" {
+				parseErrors = append(parseErrors, errMsg)
+				continue
+			}
+			row = resolved
 			batchID := newID("batch-imp")
 			for i := 0; i < row.Quantity; i++ {
 				code, serial, err := sncrypto.GenerateSingleCode(cfg.CodeHMACKey, row.BatchNo, scheme)
@@ -1254,8 +1273,8 @@ func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request, u *
 				totalGenerated++
 			}
 			_, err = tx.ExecContext(r.Context(),
-				`INSERT INTO batches (id, gtin, sku, product_name, brand, batch_no, origin, mfg_date, exp_date, warranty_months, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-				batchID, row.GTIN, row.SKU, row.ProductName, row.Brand, row.BatchNo, row.Origin, row.MfgDate, row.ExpDate, row.WarrantyMonths, now)
+				`INSERT INTO batches (id, gtin, sku, sku_id, product_name, brand, batch_no, origin, mfg_date, exp_date, warranty_months, created_at, created_by) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				batchID, row.GTIN, row.SKU, row.SkuID, row.ProductName, row.Brand, row.BatchNo, row.Origin, row.MfgDate, row.ExpDate, row.WarrantyMonths, now, u.Username)
 			if err != nil {
 				return err
 			}
@@ -1268,6 +1287,60 @@ func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request, u *
 	}
 	s.writeAudit(r, u, "codes.import", fmt.Sprintf("%d batches", len(rows)), "success", fmt.Sprintf("Imported %d batches (%d codes generated)", len(rows), totalGenerated))
 	writeJSON(w, http.StatusCreated, map[string]any{"importedBatches": len(rows), "generatedCodes": totalGenerated, "errors": parseErrors})
+}
+
+// resolveImportSku binds an import row to one active SKU version. A supplied
+// sku_id must exist; otherwise the legacy sku code is matched, and a fresh
+// version-1 SKU is created from the row's product snapshot. The row's product
+// fields are then overwritten with the SKU's authoritative values so every
+// imported batch and its codes share one master identity.
+func resolveImportSku(tx *sql.Tx, row importRow, actor, now string) (importRow, string) {
+	var sku SKU
+	byID := strings.TrimSpace(row.SkuID)
+	byCode := normalizeSkuCode(row.SKU)
+	var err error
+	if byID != "" {
+		err = tx.QueryRow(`SELECT id, sku_code, gtin, product_name, brand, status FROM skus WHERE id = ?`, byID).
+			Scan(&sku.ID, &sku.SkuCode, &sku.GTIN, &sku.ProductName, &sku.Brand, &sku.Status)
+		if err == sql.ErrNoRows {
+			return row, fmt.Sprintf("Batch %s: sku_id %s not found", row.BatchNo, byID)
+		}
+	} else if byCode != "" {
+		err = tx.QueryRow(`SELECT id, sku_code, gtin, product_name, brand, status FROM skus WHERE sku_code = ? ORDER BY version DESC LIMIT 1`, byCode).
+			Scan(&sku.ID, &sku.SkuCode, &sku.GTIN, &sku.ProductName, &sku.Brand, &sku.Status)
+		if err == sql.ErrNoRows {
+			gtin := row.GTIN
+			if len(digitsOnly(gtin)) < 8 {
+				gtin = "00000000000000"
+			}
+			name := row.ProductName
+			if name == "" {
+				name = byCode
+			}
+			brand := row.Brand
+			if brand == "" {
+				brand = "SN Verified"
+			}
+			sku = SKU{
+				ID: newID("sku"), SkuCode: byCode, GTIN: gtin, ProductName: name, Brand: brand,
+				Version: 1, Status: "active", CreatedAt: now, CreatedBy: actor,
+			}
+			_, err = tx.Exec(`INSERT INTO skus (id, sku_code, gtin, product_name, brand, spec, category, version, status, note, created_at, created_by, updated_at)
+				VALUES (?,?,?,?,?,'','',1,'active','Auto-created from CSV batch import',?,?,?)`,
+				sku.ID, sku.SkuCode, sku.GTIN, sku.ProductName, sku.Brand, now, actor, now)
+		}
+	} else {
+		return row, fmt.Sprintf("Batch %s: sku_id or sku column is required", row.BatchNo)
+	}
+	if err != nil {
+		return row, fmt.Sprintf("Batch %s: failed to resolve SKU: %v", row.BatchNo, err)
+	}
+	if sku.Status != "active" {
+		return row, fmt.Sprintf("Batch %s: SKU %s is %s (an active version is required)", row.BatchNo, sku.SkuCode, sku.Status)
+	}
+	row.SkuID, row.SKU = sku.ID, sku.SkuCode
+	row.GTIN, row.ProductName, row.Brand = sku.GTIN, sku.ProductName, sku.Brand
+	return row, ""
 }
 
 func parseBatchCSV(text string) ([]importRow, []string) {
@@ -1291,9 +1364,16 @@ func parseBatchCSV(text string) ([]importRow, []string) {
 	for i, h := range headerRow {
 		headers[strings.ToLower(strings.TrimSpace(h))] = i
 	}
-	for _, req := range []string{"gtin", "product_name", "batch_no", "quantity"} {
+	for _, req := range []string{"batch_no", "quantity"} {
 		if _, ok := headers[req]; !ok {
 			return nil, []string{"Missing required CSV column: " + req}
+		}
+	}
+	// Every row must resolve to one SKU master row: either by id (preferred)
+	// or by the legacy sku code, which is matched or auto-created on import.
+	if _, hasID := headers["sku_id"]; !hasID {
+		if _, hasCode := headers["sku"]; !hasCode {
+			return nil, []string{"Missing required CSV column: sku_id (or legacy sku)"}
 		}
 	}
 	get := func(cols []string, key string) string {
@@ -1310,16 +1390,22 @@ func parseBatchCSV(text string) ([]importRow, []string) {
 	}
 	for i, cols := range all {
 		gtin := digitsOnly(get(cols, "gtin"))
+		skuID := get(cols, "sku_id")
+		skuCode := get(cols, "sku")
 		qty, _ := strconv.Atoi(get(cols, "quantity"))
 		lineNo := i + 2
 		if len(gtin) < 8 || len(gtin) > 14 {
-			errors = append(errors, fmt.Sprintf("Row %d: Invalid GTIN", lineNo))
-			continue
+			// GTIN is optional when a SKU supplies it during resolution.
+			if skuID == "" && skuCode == "" {
+				errors = append(errors, fmt.Sprintf("Row %d: Invalid GTIN and no sku_id / sku", lineNo))
+				continue
+			}
+			gtin = ""
 		}
 		productName := get(cols, "product_name")
 		batchNo := get(cols, "batch_no")
-		if productName == "" || batchNo == "" {
-			errors = append(errors, fmt.Sprintf("Row %d: Missing product_name or batch_no", lineNo))
+		if batchNo == "" {
+			errors = append(errors, fmt.Sprintf("Row %d: Missing batch_no", lineNo))
 			continue
 		}
 		if qty < 1 || qty > 1000 {
@@ -1343,7 +1429,7 @@ func parseBatchCSV(text string) ([]importRow, []string) {
 			warrantyMonths = 0
 		}
 		rows = append(rows, importRow{
-			GTIN: padLeft(gtin, 14, '0'), SKU: get(cols, "sku"), ProductName: productName,
+			SkuID: skuID, GTIN: padLeft(gtin, 14, '0'), SKU: skuCode, ProductName: productName,
 			Brand: get(cols, "brand"), BatchNo: batchNo, Origin: get(cols, "origin"),
 			MfgDate: mfg, ExpDate: exp, WarrantyMonths: warrantyMonths, Quantity: qty, AutoActivate: auto,
 		})

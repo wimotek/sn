@@ -7,7 +7,6 @@ import {
   Menu,
   Moon,
   QrCode,
-  ScanLine,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -32,7 +31,6 @@ import { SetupWizard } from './components/SetupWizard';
 import { SimulationBar } from './components/SimulationBar';
 import { ToastProvider, useToast } from './components/ToastProvider';
 import { UsersView } from './components/UsersView';
-import { VerifyWorkbenchView } from './components/VerifyWorkbenchView';
 
 interface BootstrapData {
   initialized: boolean;
@@ -47,19 +45,10 @@ interface BootstrapData {
     clientId: string;
     allowNewUserRegistration: boolean;
   };
-  geoPresets: Array<{ ip: string; label: string }>;
-  demoSamples: {
-    freshGenuine: string | null;
-    repeatRisk: string | null;
-    unactivated: string | null;
-    revoked: string | null;
-    forgedExample: string;
-  };
 }
 
 type NavKey =
   | 'dashboard'
-  | 'verify'
   | 'codes'
   | 'masterdata'
   | 'risk'
@@ -182,7 +171,6 @@ function AppInner() {
 
   const navItems: Array<{ key: NavKey; label: string; icon: React.ReactNode }> = [
     { key: 'dashboard', label: t('navDashboard'), icon: <BarChart3 className="h-4 w-4 shrink-0" /> },
-    { key: 'verify', label: t('navVerify'), icon: <ScanLine className="h-4 w-4 shrink-0" /> },
     { key: 'codes', label: t('navCodes'), icon: <QrCode className="h-4 w-4 shrink-0" /> },
     { key: 'masterdata', label: t('navMasterData'), icon: <Boxes className="h-4 w-4 shrink-0" /> },
     { key: 'risk', label: t('navRisk'), icon: <ShieldAlert className="h-4 w-4 shrink-0" /> },
@@ -241,7 +229,6 @@ function AppInner() {
           }}
           onSsoCancel={() => setSsoPending(null)}
           initialVerifyCode={initialVerifyCode}
-          demoSamples={bootstrap.demoSamples}
           onAuthenticated={(u) => setUser(u)}
         />
       </div>
@@ -406,13 +393,6 @@ function AppInner() {
             <div className="mx-auto max-w-[1280px]">
               {activeNav === 'dashboard' && (
                 <DashboardView lang={lang} onNavigate={(k) => setActiveNav(k as NavKey)} />
-              )}
-              {activeNav === 'verify' && (
-                <VerifyWorkbenchView
-                  lang={lang}
-                  geoPresets={bootstrap.geoPresets}
-                  demoSamples={bootstrap.demoSamples}
-                />
               )}
               {activeNav === 'codes' && <CodesView lang={lang} />}
               {activeNav === 'masterdata' && <MasterDataView lang={lang} />}

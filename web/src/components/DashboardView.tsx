@@ -286,13 +286,6 @@ export function DashboardView({
             <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
               {t('recentScansTitle')}
             </h2>
-            <button
-              type="button"
-              onClick={() => onNavigate('verify')}
-              className="text-xs font-medium text-blue-700 hover:underline dark:text-blue-400"
-            >
-              {t('navVerify')}
-            </button>
           </div>
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">

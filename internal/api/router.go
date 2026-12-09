@@ -159,6 +159,9 @@ func (s *Server) Router() http.Handler {
 	// Codes, generation, EPCIS, import & export
 	mux.HandleFunc("GET /api/codes", s.chainPerm("codes:read", s.handleListCodes))
 	mux.HandleFunc("GET /api/reference/dealers", s.chainPerm("codes:read", s.handleListDealers))
+	mux.HandleFunc("GET /api/reference/skus", s.chainPerm("codes:read", s.handleListSkus))
+	mux.HandleFunc("POST /api/reference/skus", s.chainPerm("codes:manage", s.handleCreateSku))
+	mux.HandleFunc("PATCH /api/reference/skus/{id}", s.chainPerm("codes:manage", s.handleUpdateSku))
 	mux.HandleFunc("GET /api/code-schemes", s.chainPerm("codes:read", s.handleGetCodeSchemes))
 	mux.HandleFunc("POST /api/code-schemes", s.chainPerm("settings:write", s.handleCreateCodeScheme))
 	mux.HandleFunc("GET /api/code-aliases", s.chainPerm("codes:read", s.handleListAliases))
@@ -239,28 +242,18 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handleBootstrap exposes only production runtime facts. Simulation presets
+// (GeoIP overrides, demo serial codes) live exclusively in the local mock
+// server at the workspace root and must never be shipped to a deployment.
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Get()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"initialized":       s.cfgMgr.IsInitialized(),
-		"simulationMode":    true,
+		"simulationMode":    false,
 		"siteName":          cfg.SiteName,
 		"issuerUrl":         cfg.IssuerURL,
 		"allowRegistration": cfg.AllowAnyRegistration && cfg.AllowRegistration,
 		"wimotekEnabled":    cfg.OAuth.WimotekEnabled,
-		"geoPresets": []map[string]string{
-			{"ip": "116.228.89.14", "label": "CN / Shanghai"},
-			{"ip": "1.2.4.8", "label": "US / San Jose"},
-			{"ip": "8.8.8.8", "label": "US / Ashburn"},
-			{"ip": "1.1.1.1", "label": "SG / Singapore"},
-		},
-		"demoSamples": map[string]any{
-			"freshGenuine":  nil,
-			"repeatRisk":    nil,
-			"unactivated":   nil,
-			"revoked":       nil,
-			"forgedExample": "SN-FAKE-0000-0000-00",
-		},
 	})
 }
 
@@ -419,98 +412,6 @@ func (s *Server) handleCompleteSetup(w http.ResponseWriter, r *http.Request) {
 			"createdAt":   now,
 			"lastLoginAt": nil,
 		},
-	})
-}
-
-func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
-	if !s.cfgMgr.IsInitialized() {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "system not initialized"})
-		return
-	}
-	var req struct {
-		Code       string `json:"code"`
-		DeviceHash string `json:"deviceHash"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
-		return
-	}
-
-	cfg := s.cfgMgr.Get()
-	ip := extractClientIP(r)
-	allowed, remaining := s.cache.AllowRate(r.Context(), ip, cfg.RateLimitMaxReq, cfg.RateLimitWindowSec)
-	schemes := cryptoSchemes(cfg)
-	candidate, codeSource := s.resolveOfficialCode(r.Context(), req.Code, schemes)
-	validChecksum, formatted, _ := sncrypto.VerifyCodeChecksum(candidate, cfg.CodeHMACKey, schemes)
-
-	if !allowed {
-		writeJSON(w, http.StatusTooManyRequests, map[string]any{
-			"outcome":            "RATE_LIMITED",
-			"code":               formatted,
-			"validChecksum":      validChecksum,
-			"codeSource":         codeSource,
-			"rateLimitRemaining": 0,
-		})
-		return
-	}
-	if !validChecksum {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"outcome":            "FORGED",
-			"code":               formatted,
-			"validChecksum":      false,
-			"codeSource":         codeSource,
-			"rateLimitRemaining": remaining,
-		})
-		return
-	}
-
-	var status string
-	var scanCount int
-	var firstScanAt, firstScanRegion string
-	err := s.store.DB.QueryRowContext(r.Context(),
-		`SELECT status, scan_count, COALESCE(first_scan_at,''), COALESCE(first_scan_region,'') FROM serial_codes WHERE code = ?`,
-		formatted).Scan(&status, &scanCount, &firstScanAt, &firstScanRegion)
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{
-			"outcome":            "FORGED",
-			"code":               formatted,
-			"validChecksum":      true,
-			"codeSource":         codeSource,
-			"rateLimitRemaining": remaining,
-		})
-		return
-	}
-
-	outcome := "FIRST_GENUINE"
-	switch status {
-	case "revoked":
-		outcome = "REVOKED"
-	case "unactivated":
-		outcome = "UNACTIVATED"
-	default:
-		if scanCount > 0 {
-			outcome = "REPEAT_SCAN"
-		}
-		now := time.Now().UTC().Format(time.RFC3339)
-		if scanCount == 0 {
-			firstScanAt = now
-			firstScanRegion = "GeoIP Resolved"
-		}
-		scanCount++
-		_, _ = s.store.DB.ExecContext(r.Context(),
-			`UPDATE serial_codes SET scan_count = ?, first_scan_at = ?, first_scan_region = ?, last_scan_at = ? WHERE code = ?`,
-			scanCount, firstScanAt, firstScanRegion, now, formatted)
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"outcome":            outcome,
-		"code":               formatted,
-		"validChecksum":      true,
-		"codeSource":         codeSource,
-		"scanCount":          scanCount,
-		"firstScanAt":        firstScanAt,
-		"firstScanRegion":    firstScanRegion,
-		"rateLimitRemaining": remaining,
 	})
 }
 

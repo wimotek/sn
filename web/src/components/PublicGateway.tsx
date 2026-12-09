@@ -25,13 +25,6 @@ interface PublicGatewayProps {
   onSsoResolved?: (token: string, user: UserAccount) => void;
   onSsoCancel?: () => void;
   initialVerifyCode?: string;
-  demoSamples: {
-    freshGenuine: string | null;
-    repeatRisk: string | null;
-    unactivated: string | null;
-    revoked: string | null;
-    forgedExample: string;
-  };
   onAuthenticated: (user: UserAccount) => void;
 }
 
@@ -47,7 +40,6 @@ export function PublicGateway({
   onSsoResolved,
   onSsoCancel,
   initialVerifyCode,
-  demoSamples,
   onAuthenticated,
 }: PublicGatewayProps) {
   const t = useT(lang);
@@ -142,14 +134,6 @@ export function PublicGateway({
     window.location.assign(`/login?${params.toString()}`);
   };
 
-  const sampleButtons = [
-    { label: t('sampleFresh'), code: demoSamples.freshGenuine },
-    { label: t('sampleRisk'), code: demoSamples.repeatRisk },
-    { label: t('sampleUnactivated'), code: demoSamples.unactivated },
-    { label: t('sampleRevoked'), code: demoSamples.revoked },
-    { label: t('sampleForged'), code: demoSamples.forgedExample },
-  ].filter((item): item is { label: string; code: string } => Boolean(item.code));
-
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950">
       {/* Clean Top Bar */}
@@ -231,25 +215,6 @@ export function PublicGateway({
                 )}
               </div>
 
-              {/* Interactive test sample buttons */}
-              <div className="pt-1">
-                <div className="mb-2 text-xs text-slate-500 dark:text-slate-400">{t('quickSamples')}:</div>
-                <div className="flex flex-wrap gap-2">
-                  {sampleButtons.map((btn) => (
-                    <button
-                      key={btn.label}
-                      type="button"
-                      onClick={() => {
-                        setCodeInput(btn.code);
-                        void runVerify(btn.code);
-                      }}
-                      className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:border-blue-300 hover:bg-blue-50 hover:text-blue-700 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:border-blue-700 dark:hover:bg-blue-950/40 dark:hover:text-blue-300"
-                    >
-                      {btn.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
             </form>
           </div>
 

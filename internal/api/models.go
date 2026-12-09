@@ -102,6 +102,28 @@ type WarrantyPolicy struct {
 	BatchRefs int `json:"batchRefs"`
 }
 
+// SKU is a versioned product master record. Batches reference one SKU version
+// by id and snapshot its product fields; key fields (skuCode, gtin,
+// productName, brand) are immutable so a catalog revision can never rewrite
+// the identity of codes already in the field.
+type SKU struct {
+	ID          string `json:"id"`
+	SkuCode     string `json:"skuCode"`
+	GTIN        string `json:"gtin"`
+	ProductName string `json:"productName"`
+	Brand       string `json:"brand"`
+	Spec        string `json:"spec"`
+	Category    string `json:"category"`
+	Version     int    `json:"version"`
+	Status      string `json:"status"`
+	Note        string `json:"note"`
+	CreatedAt   string `json:"createdAt"`
+	CreatedBy   string `json:"createdBy"`
+	// BatchRefs / CodeRefs are derived on read and shown before retirement.
+	BatchRefs int `json:"batchRefs"`
+	CodeRefs  int `json:"codeRefs"`
+}
+
 type SerialCodeRecord struct {
 	Code             string   `json:"code"`
 	Serial           string   `json:"serial"`

@@ -135,9 +135,9 @@ export const IMPORT_TEMPLATES: Record<
   batches: {
     filename: 'sn_batch_import_template.csv',
     content: [
-      'gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,warranty_months,quantity,auto_activate',
-      '06971234567892,SN-PRO-01,Alpine Reserve Single Malt 750ml,Kestrel Spirits,B202612-01,Hangzhou CN,2026-11-20,2031-11-20,36,50,true',
-      '06971234567908,SN-MED-02,Precision Glucose Sensor Pack,NovaMed Bio,B202612-02,Suzhou CN,2026-11-28,2028-11-28,12,30,false',
+      'sku_id,gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,warranty_months,quantity,auto_activate',
+      ',06971234567892,SN-PRO-01,Alpine Reserve Single Malt 750ml,Kestrel Spirits,B202612-01,Hangzhou CN,2026-11-20,2031-11-20,36,50,true',
+      ',06971234567908,SN-MED-02,Precision Glucose Sensor Pack,NovaMed Bio,B202612-02,Suzhou CN,2026-11-28,2028-11-28,12,30,false',
     ].join('\n'),
   },
   codes_activate: {
@@ -167,6 +167,8 @@ export const IMPORT_TEMPLATES: Record<
 };
 
 export interface ParsedBatchRow {
+  /** sku_id is preferred; sku is the legacy code used to resolve/create one. */
+  skuId: string;
   gtin: string;
   sku: string;
   productName: string;
@@ -192,11 +194,16 @@ export function parseBatchImportCsv(csvText: string): { rows: ParsedBatchRow[]; 
   }
 
   const headers = parseCsvLine(lines[0]).map((h) => h.trim().toLowerCase());
-  const required = ['gtin', 'product_name', 'batch_no', 'quantity'];
+  const required = ['batch_no', 'quantity'];
   for (const req of required) {
     if (!headers.includes(req)) {
       return { rows: [], errors: [`Missing required CSV column: ${req}`] };
     }
+  }
+  // Every row must resolve to one SKU: by sku_id (preferred) or by the legacy
+  // sku code. Product columns may then be omitted and are taken from the SKU.
+  if (!headers.includes('sku_id') && !headers.includes('sku')) {
+    return { rows: [], errors: ['Missing required CSV column: sku_id (or legacy sku)'] };
   }
 
   const rows: ParsedBatchRow[] = [];
@@ -210,13 +217,15 @@ export function parseBatchImportCsv(csvText: string): { rows: ParsedBatchRow[]; 
     });
 
     const gtin = map.gtin.replace(/\D/g, '');
+    const skuId = map.sku_id || '';
+    const skuCode = map.sku || '';
     const qty = Number.parseInt(map.quantity, 10);
-    if (gtin.length < 8 || gtin.length > 14) {
-      errors.push(`Row ${i + 1}: Invalid GTIN "${map.gtin}"`);
+    if ((gtin.length < 8 || gtin.length > 14) && !skuId && !skuCode) {
+      errors.push(`Row ${i + 1}: Invalid GTIN "${map.gtin}" and no sku_id / sku`);
       continue;
     }
-    if (!map.product_name || !map.batch_no) {
-      errors.push(`Row ${i + 1}: Missing product_name or batch_no`);
+    if (!map.batch_no) {
+      errors.push(`Row ${i + 1}: Missing batch_no`);
       continue;
     }
     if (!Number.isFinite(qty) || qty < 1 || qty > 1000) {
@@ -225,9 +234,10 @@ export function parseBatchImportCsv(csvText: string): { rows: ParsedBatchRow[]; 
     }
 
     rows.push({
+      skuId,
       gtin: gtin.padStart(14, '0'),
-      sku: map.sku || `SKU-${map.batch_no}`,
-      productName: map.product_name,
+      sku: skuCode || `SKU-${map.batch_no}`,
+      productName: map.product_name || '',
       brand: map.brand || 'SN Verified',
       batchNo: map.batch_no,
       origin: map.origin || 'CN',

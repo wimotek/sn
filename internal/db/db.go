@@ -140,6 +140,25 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at VARCHAR(64) NOT NULL,
 			last_login_at VARCHAR(64)
 		)`,
+		// SKU-level product master data. A batch references exactly one SKU
+		// version and snapshots its product fields, so historical codes never
+		// change when the catalog is revised. Key fields are never edited in
+		// place: a revision creates the next version of the same sku_code.
+		`CREATE TABLE IF NOT EXISTS skus (
+			id VARCHAR(64) PRIMARY KEY,
+			sku_code VARCHAR(64) NOT NULL,
+			gtin VARCHAR(32) NOT NULL,
+			product_name VARCHAR(255) NOT NULL,
+			brand VARCHAR(128) NOT NULL,
+			spec VARCHAR(255) NOT NULL DEFAULT '',
+			category VARCHAR(128) NOT NULL DEFAULT '',
+			version INT NOT NULL DEFAULT 1,
+			status VARCHAR(32) NOT NULL DEFAULT 'active',
+			note VARCHAR(512) NOT NULL DEFAULT '',
+			created_at VARCHAR(64) NOT NULL,
+			created_by VARCHAR(128) NOT NULL DEFAULT '',
+			updated_at VARCHAR(64)
+		)`,
 		`CREATE TABLE IF NOT EXISTS batches (
 			id VARCHAR(64) PRIMARY KEY,
 			gtin VARCHAR(32) NOT NULL,
@@ -150,6 +169,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			origin VARCHAR(128) NOT NULL,
 			mfg_date VARCHAR(32) NOT NULL,
 			exp_date VARCHAR(32) NOT NULL,
+			sku_id VARCHAR(64),
 			created_at VARCHAR(64) NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS dealers (
@@ -351,6 +371,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 	// SQLite and MariaDB accept that syntax, MySQL 8 does not, and a hard
 	// syntax error here would abort startup on MySQL deployments.
 	indexes := []migrationIndex{
+		{table: "skus", name: "idx_skus_code_version", columns: []string{"sku_code", "version"}, unique: true},
+		{table: "skus", name: "idx_skus_status_code", columns: []string{"status", "sku_code"}},
 		{table: "serial_code_aliases", name: "idx_alias_official", columns: []string{"official_code"}},
 		{table: "user_oauth_identities", name: "idx_oauth_identities_provider_sub", columns: []string{"provider", "provider_sub"}, unique: true},
 		{table: "user_oauth_identities", name: "idx_oauth_identities_user_id", columns: []string{"user_id"}},
@@ -378,7 +400,103 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.migrateReferenceData(ctx); err != nil {
 		return fmt.Errorf("migration error: %w", err)
 	}
+	// P2: every batch must reference exactly one SKU master row. Older
+	// databases stored product fields only on the batch, so synthesize the
+	// missing SKU rows and backfill the link idempotently.
+	if err := s.migrateSkuMasterData(ctx); err != nil {
+		return fmt.Errorf("migration error: %w", err)
+	}
 	return nil
+}
+
+// migrateSkuMasterData gives pre-existing batches a real SKU reference. It
+// groups legacy batches by their sku code, reuses an already-created SKU when
+// one exists, and otherwise inserts a version 1 master row using the first
+// batch's product snapshot. Only batches with an empty sku_id are touched, so
+// re-running on every startup is safe and never rewrites a chosen SKU.
+func (s *Store) migrateSkuMasterData(ctx context.Context) error {
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT id, COALESCE(sku,''), COALESCE(gtin,''), COALESCE(product_name,''), COALESCE(brand,''), batch_no
+		 FROM batches WHERE COALESCE(sku_id,'') = ''`)
+	if err != nil {
+		return err
+	}
+	type legacyBatch struct{ id, skuCode, gtin, productName, brand, batchNo string }
+	legacy := []legacyBatch{}
+	for rows.Next() {
+		var b legacyBatch
+		if err := rows.Scan(&b.id, &b.skuCode, &b.gtin, &b.productName, &b.brand, &b.batchNo); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		legacy = append(legacy, b)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	if len(legacy) == 0 {
+		return nil
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	cache := map[string]string{}
+	for _, b := range legacy {
+		code := strings.TrimSpace(b.skuCode)
+		if code == "" {
+			code = "SKU-" + strings.TrimSpace(b.batchNo)
+		}
+		if len(code) > 64 {
+			code = code[:64]
+		}
+		skuID, ok := cache[code]
+		if !ok {
+			err := s.DB.QueryRowContext(ctx,
+				`SELECT id FROM skus WHERE sku_code = ? ORDER BY version DESC LIMIT 1`, code).Scan(&skuID)
+			if err == sql.ErrNoRows {
+				skuID = "sku-" + stableRefID(code)
+				gtin := digitsOnlyForMigration(b.gtin)
+				if len(gtin) < 8 {
+					gtin = "00000000000000"
+				}
+				name := b.productName
+				if name == "" {
+					name = code
+				}
+				brand := b.brand
+				if brand == "" {
+					brand = "SN Verified"
+				}
+				// Existence-checked INSERT (not INSERT OR IGNORE): the latter is
+				// SQLite-only and would abort startup on MySQL 8.
+				_, err = s.DB.ExecContext(ctx,
+					`INSERT INTO skus (id, sku_code, gtin, product_name, brand, spec, category, version, status, note, created_at, created_by, updated_at)
+					 VALUES (?,?,?,?,?,'','',1,'active','Migrated from legacy batch metadata',?,'migration',?)`,
+					skuID, code, gtin, name, brand, now, now)
+				if err != nil {
+					return err
+				}
+			} else if err != nil {
+				return err
+			}
+			cache[code] = skuID
+		}
+		if _, err := s.DB.ExecContext(ctx, `UPDATE batches SET sku_id = ? WHERE id = ? AND COALESCE(sku_id,'') = ''`, skuID, b.id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func digitsOnlyForMigration(s string) string {
+	var b strings.Builder
+	for _, c := range s {
+		if c >= '0' && c <= '9' {
+			b.WriteRune(c)
+		}
+	}
+	return b.String()
 }
 
 type migrationColumn struct {
@@ -513,6 +631,7 @@ func (s *Store) migrateLegacySerialCodeColumns(ctx context.Context) error {
 	batchColumns := []migrationColumn{
 		{name: "warranty_months", definition: "INT NOT NULL DEFAULT 0"},
 		{name: "policy_id", definition: "VARCHAR(64)"},
+		{name: "sku_id", definition: "VARCHAR(64)"},
 	}
 	if err := s.ensureColumns(ctx, "batches", batchColumns); err != nil {
 		return err
@@ -536,7 +655,13 @@ func (s *Store) migrateLegacySerialCodeColumns(ctx context.Context) error {
 		    product_name = COALESCE(NULLIF(product_name, ''), (SELECT b.product_name FROM batches b WHERE b.id = serial_codes.batch_id), ''),
 		    brand = COALESCE(NULLIF(brand, ''), (SELECT b.brand FROM batches b WHERE b.id = serial_codes.batch_id), '')
 		WHERE batch_no = '' OR product_name = '' OR brand = ''`)
-	return err
+	if err != nil {
+		return err
+	}
+	// batches.sku_id is added by ensureColumns above, so its index can only
+	// be created afterwards. Doing it in the startup index list would fail on
+	// legacy databases that predate the column.
+	return s.ensureIndex(ctx, migrationIndex{table: "batches", name: "idx_batches_sku", columns: []string{"sku_id"}})
 }
 
 // migrateUserQuotaSchema adds the quota-tier columns to users/serial_codes and

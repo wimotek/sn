@@ -20,6 +20,7 @@ import type {
   ProductBatch,
   ScanLogRecord,
   SerialCodeRecord,
+  SKU,
   WarrantyPolicy,
 } from '../core/types';
 import { useT } from '../i18n/translations';
@@ -62,10 +63,13 @@ export function CodesView({ lang }: { lang: Language }) {
   // Expandable panels (normal card forms obey .ergo-input!)
   const [activePanel, setActivePanel] = useState<'none' | 'generate' | 'import' | 'outbound'>('none');
 
-  // Generate Batch Form
-  const [productName, setProductName] = useState('Kestrel Reserve Edition 500ml');
-  const [brand, setBrand] = useState('Kestrel Spirits');
-  const [gtin, setGtin] = useState('06971234567892');
+  // Generate Batch Form: product identity comes from one active SKU version,
+  // never from free-text fields on the batch form.
+  const [skus, setSkus] = useState<SKU[]>([]);
+  const [skuId, setSkuId] = useState('');
+  const [showSkuForm, setShowSkuForm] = useState(false);
+  const [skuDraft, setSkuDraft] = useState({ skuCode: '', gtin: '', productName: '', brand: '' });
+  const [skuSaving, setSkuSaving] = useState(false);
   const [batchNo, setBatchNo] = useState(`B202612-${Math.floor(10 + Math.random() * 89)}`);
   const [origin, setOrigin] = useState('Hangzhou, CN');
   const [mfgDate, setMfgDate] = useState(new Date().toISOString().slice(0, 10));
@@ -118,6 +122,51 @@ export function CodesView({ lang }: { lang: Language }) {
     const timer = window.setTimeout(() => setDebouncedQuery(query.trim()), 300);
     return () => window.clearTimeout(timer);
   }, [query]);
+
+  const loadSkus = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ skus: SKU[] }>('/api/reference/skus');
+      setSkus(Array.isArray(res?.skus) ? res.skus : []);
+    } catch {
+      // An empty list renders a clear "create the first SKU" hint instead.
+      setSkus([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSkus();
+  }, [loadSkus]);
+
+  const activeSkus = skus.filter((k) => k.status === 'active');
+  const selectedSku = skus.find((k) => k.id === skuId);
+
+  const handleCreateSku = async () => {
+    setSkuSaving(true);
+    try {
+      const res = await apiFetch<{ sku: SKU }>('/api/reference/skus', {
+        method: 'POST',
+        body: {
+          skuCode: skuDraft.skuCode.trim().toUpperCase(),
+          gtin: skuDraft.gtin,
+          productName: skuDraft.productName,
+          brand: skuDraft.brand,
+        },
+      });
+      toast.success(
+        lang === 'zh-CN'
+          ? `SKU ${res.sku.skuCode} v${res.sku.version} 已创建`
+          : `SKU ${res.sku.skuCode} v${res.sku.version} created`
+      );
+      setShowSkuForm(false);
+      setSkuDraft({ skuCode: '', gtin: '', productName: '', brand: '' });
+      await loadSkus();
+      setSkuId(res.sku.id);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to create SKU');
+    } finally {
+      setSkuSaving(false);
+    }
+  };
 
   const loadCodes = useCallback(async () => {
     const seq = ++requestSeqRef.current;
@@ -203,14 +252,16 @@ export function CodesView({ lang }: { lang: Language }) {
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
     setGenError(null);
+    if (!skuId) {
+      setGenError(lang === 'zh-CN' ? '请先选择 SKU（产品主数据）' : 'Select a SKU first');
+      return;
+    }
     setGenerating(true);
     try {
       const res = await apiFetch<{ count: number; batchNo: string }>('/api/codes/generate', {
         method: 'POST',
         body: {
-          productName,
-          brand,
-          gtin,
+          skuId,
           batchNo,
           origin,
           mfgDate,
@@ -550,46 +601,105 @@ export function CodesView({ lang }: { lang: Language }) {
           )}
 
           <div className="space-y-4">
-            <div className="space-y-1">
-              <label htmlFor="gen-product" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                {lang === 'zh-CN' ? '产品名称' : 'Product Name'}
+            <div className="space-y-2">
+              <label htmlFor="gen-sku" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                {lang === 'zh-CN' ? '产品主数据 (SKU)' : 'Product master (SKU)'}
               </label>
-              <input
-                id="gen-product"
-                type="text"
-                required
-                value={productName}
-                onChange={(e) => setProductName(e.target.value)}
-                className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  id="gen-sku"
+                  required
+                  value={skuId}
+                  onChange={(e) => setSkuId(e.target.value)}
+                  className="ergo-input block min-w-[240px] flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="">{lang === 'zh-CN' ? '请选择 SKU' : 'Select a SKU'}</option>
+                  {activeSkus.map((k) => (
+                    <option key={k.id} value={k.id}>
+                      {k.skuCode} v{k.version} · {k.productName}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => setShowSkuForm((v) => !v)}
+                  className="rounded-lg border border-blue-300 bg-blue-50 px-3 py-2 text-xs font-medium text-blue-800 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-200"
+                >
+                  {showSkuForm ? t('cancel') : lang === 'zh-CN' ? '新建 SKU' : 'New SKU'}
+                </button>
+              </div>
+              {activeSkus.length === 0 && (
+                <p className="text-xs text-amber-700 dark:text-amber-400">
+                  {lang === 'zh-CN'
+                    ? '尚无启用的 SKU：请到「主数据管理」创建，或点「新建 SKU」在此创建首条。'
+                    : 'No active SKU yet: create one in Master Data or use "New SKU".'}
+                </p>
+              )}
+
+              {selectedSku && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300">
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-1">
+                    <span>{lang === 'zh-CN' ? '产品名称' : 'Product'}: <b className="font-medium">{selectedSku.productName}</b></span>
+                    <span>{lang === 'zh-CN' ? '品牌' : 'Brand'}: <b className="font-medium">{selectedSku.brand}</b></span>
+                    <span>GTIN: <b className="font-mono font-medium">{selectedSku.gtin}</b></span>
+                    <span>{lang === 'zh-CN' ? '规格 / 分类' : 'Spec / Category'}: <b className="font-medium">{selectedSku.spec || '—'} / {selectedSku.category || '—'}</b></span>
+                  </div>
+                  <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
+                    {lang === 'zh-CN'
+                      ? '产品信息由 SKU 主数据带出并快照到批次与单码，此处只读；修订请在主数据页新建版本。'
+                      : 'Product identity is snapshotted from the SKU master row (read-only); revise it by creating a new version in Master Data.'}
+                  </p>
+                </div>
+              )}
             </div>
 
-            <div className="space-y-1">
-              <label htmlFor="gen-brand" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                {lang === 'zh-CN' ? '品牌名' : 'Brand'}
-              </label>
-              <input
-                id="gen-brand"
-                type="text"
-                value={brand}
-                onChange={(e) => setBrand(e.target.value)}
-                className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </div>
-
-            <div className="space-y-1">
-              <label htmlFor="gen-gtin" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                GS1 GTIN (8-14 digits)
-              </label>
-              <input
-                id="gen-gtin"
-                type="text"
-                required
-                value={gtin}
-                onChange={(e) => setGtin(e.target.value)}
-                className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </div>
+            {showSkuForm && (
+              <div className="space-y-3 rounded-lg border border-blue-200 bg-blue-50/40 p-4 dark:border-blue-900 dark:bg-blue-950/20">
+                <p className="text-xs font-medium text-blue-900 dark:text-blue-200">
+                  {lang === 'zh-CN'
+                    ? '新建 SKU（同名 skuCode 会自动生成下一版本，旧版本自动停用）'
+                    : 'New SKU (same skuCode appends the next version and retires the old one)'}
+                </p>
+                <div className="grid grid-cols-2 gap-3">
+                  <input
+                    type="text"
+                    value={skuDraft.skuCode}
+                    onChange={(e) => setSkuDraft({ ...skuDraft, skuCode: e.target.value.toUpperCase() })}
+                    placeholder={lang === 'zh-CN' ? 'SKU 编码，如 SN-PRO-01' : 'SKU code, e.g. SN-PRO-01'}
+                    className="ergo-input rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <input
+                    type="text"
+                    value={skuDraft.gtin}
+                    onChange={(e) => setSkuDraft({ ...skuDraft, gtin: e.target.value })}
+                    placeholder="GS1 GTIN (8-14 digits)"
+                    className="ergo-input rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <input
+                    type="text"
+                    value={skuDraft.productName}
+                    onChange={(e) => setSkuDraft({ ...skuDraft, productName: e.target.value })}
+                    placeholder={lang === 'zh-CN' ? '产品名称' : 'Product name'}
+                    className="ergo-input rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <input
+                    type="text"
+                    value={skuDraft.brand}
+                    onChange={(e) => setSkuDraft({ ...skuDraft, brand: e.target.value })}
+                    placeholder={lang === 'zh-CN' ? '品牌' : 'Brand'}
+                    className="ergo-input rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+                <button
+                  type="button"
+                  disabled={skuSaving || !skuDraft.skuCode.trim() || !skuDraft.productName.trim()}
+                  onClick={() => void handleCreateSku()}
+                  className="rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600"
+                >
+                  {skuSaving ? t('loading') : lang === 'zh-CN' ? '创建并选中' : 'Create & select'}
+                </button>
+              </div>
+            )}
 
             <div className="space-y-1">
               <label htmlFor="gen-batch" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
@@ -1026,7 +1136,7 @@ export function CodesView({ lang }: { lang: Language }) {
               placeholder={
                 importMode === 'outbound'
                   ? 'batch_no,code,dealer_id,policy_id,outbound_date'
-                  : 'gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate'
+                  : 'sku_id,gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate'
               }
               className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
@@ -1053,7 +1163,7 @@ export function CodesView({ lang }: { lang: Language }) {
                 setCsvText(
                   importMode === 'outbound'
                     ? 'batch_no,dealer_id,policy_id,outbound_date\nB202612-IMP,dlr-1a2b3c,,2026-12-08'
-                    : 'gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate\n06971234567991,SN-IMP-01,Imported Smart Watch Seal,Chronos Lab,B202612-IMP,Shenzhen CN,2026-12-01,2029-12-01,8,true'
+                    : 'sku_id,gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate\n,06971234567991,SN-IMP-01,Imported Smart Watch Seal,Chronos Lab,B202612-IMP,Shenzhen CN,2026-12-01,2029-12-01,8,true'
                 )
               }
               className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"

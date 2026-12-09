@@ -12,7 +12,8 @@ import (
 	"time"
 )
 
-// MasterDataChange is one field-level mutation of a dealer or warranty policy.
+// MasterDataChange is one field-level mutation of a dealer, warranty policy or
+// SKU master record.
 // It is stored in its own table rather than audit_logs because audit_logs is
 // pruned by retention policy: "who suspended this dealer, and when" has to stay
 // readable for as long as the codes bound to that dealer are still in the field.
@@ -41,6 +42,7 @@ type FieldChange struct {
 const (
 	masterEntityDealer = "dealer"
 	masterEntityPolicy = "policy"
+	masterEntitySku    = "sku"
 	// The console page shows a short recent window; an export is expected to
 	// contain the whole filtered history, capped only to protect memory.
 	masterChangePageLimit   = 200
@@ -166,7 +168,7 @@ func masterChangeFilterFromQuery(r *http.Request) masterChangeFilter {
 func (s *Server) queryMasterDataChanges(f masterChangeFilter) ([]MasterDataChange, error) {
 	where := []string{}
 	args := []any{}
-	if f.EntityType == masterEntityDealer || f.EntityType == masterEntityPolicy {
+	if f.EntityType == masterEntityDealer || f.EntityType == masterEntityPolicy || f.EntityType == masterEntitySku {
 		where = append(where, "entity_type = ?")
 		args = append(args, f.EntityType)
 	}

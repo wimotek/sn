@@ -2,9 +2,10 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { Boxes, CirclePause, CirclePlay, Download, History, Plus, ShieldCheck, X } from 'lucide-react';
 import type { Dealer, Language, MasterDataChange, WarrantyPolicy } from '../core/types';
 import { apiFetch, ApiError, downloadBlob } from '../lib/api';
+import { SkusView } from './SkusView';
 import { useToast } from './ToastProvider';
 
-type Tab = 'dealers' | 'policies' | 'changes';
+type Tab = 'dealers' | 'policies' | 'skus' | 'changes';
 
 const CHANNEL_OPTIONS = [
   { value: 'distributor', zh: '经销商', en: 'Distributor', ja: '販売代理店' },
@@ -24,6 +25,7 @@ interface Copy {
   subtitle: string;
   dealers: string;
   policies: string;
+  skus: string;
   addDealer: string;
   addPolicy: string;
   name: string;
@@ -97,9 +99,10 @@ interface Copy {
 const COPY: Record<Language, Copy> = {
   'zh-CN': {
     title: '主数据管理',
-    subtitle: '经销商与保修政策是码的权威数据源，单码只保存引用和快照。',
+    subtitle: 'SKU 产品主数据、经销商与保修政策是码的权威数据源；批次强引用 SKU 版本，单码只保存引用和快照。',
     dealers: '经销商',
     policies: '保修政策',
+    skus: 'SKU 主数据',
     addDealer: '新增经销商',
     addPolicy: '新增保修政策',
     name: '名称',
@@ -175,13 +178,22 @@ const COPY: Record<Language, Copy> = {
       months: '保修月数',
       startRule: '起算规则',
       effectiveFrom: '生效日期',
+      skuCode: 'SKU 编码',
+      gtin: 'GTIN',
+      productName: '产品名称',
+      brand: '品牌',
+      spec: '规格',
+      category: '分类',
+      note: '备注',
+      version: '版本',
     },
   },
   'en-US': {
     title: 'Master Data',
-    subtitle: 'Dealers and warranty policies are the authoritative source; codes only store a reference and snapshot.',
+    subtitle: 'SKU product master, dealers and warranty policies are the authoritative source; batches reference one SKU version.',
     dealers: 'Dealers',
     policies: 'Warranty policies',
+    skus: 'SKU master',
     addDealer: 'New dealer',
     addPolicy: 'New policy',
     name: 'Name',
@@ -257,13 +269,22 @@ const COPY: Record<Language, Copy> = {
       months: 'Months',
       startRule: 'Start rule',
       effectiveFrom: 'Effective from',
+      skuCode: 'SKU code',
+      gtin: 'GTIN',
+      productName: 'Product name',
+      brand: 'Brand',
+      spec: 'Spec',
+      category: 'Category',
+      note: 'Note',
+      version: 'Version',
     },
   },
   'ja-JP': {
     title: 'マスタデータ管理',
-    subtitle: '販売代理店と保証ポリシーが正となるデータです。コードは参照とスナップショットのみ保持します。',
+    subtitle: 'SKU 製品マスタ・販売代理店・保証ポリシーが正となるデータです。ロットは SKU バージョンを参照します。',
     dealers: '販売代理店',
     policies: '保証ポリシー',
+    skus: 'SKU マスタ',
     addDealer: '代理店を追加',
     addPolicy: 'ポリシーを追加',
     name: '名称',
@@ -339,6 +360,14 @@ const COPY: Record<Language, Copy> = {
       months: '保証月数',
       startRule: '起算ルール',
       effectiveFrom: '適用開始日',
+      skuCode: 'SKU コード',
+      gtin: 'GTIN',
+      productName: '製品名',
+      brand: 'ブランド',
+      spec: '仕様',
+      category: 'カテゴリ',
+      note: '備考',
+      version: 'バージョン',
     },
   },
 };
@@ -368,7 +397,7 @@ export function MasterDataView({ lang }: { lang: Language }) {
   const [changes, setChanges] = useState<MasterDataChange[]>([]);
   const [changesLoading, setChangesLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
-  const [entityFilter, setEntityFilter] = useState<{ type: 'dealer' | 'policy'; id: string; name: string } | null>(null);
+  const [entityFilter, setEntityFilter] = useState<{ type: 'dealer' | 'policy' | 'sku'; id: string; name: string } | null>(null);
   // Inclusive calendar-day range; both the tab list and the CSV export send
   // these to the server, so the download never contains a different window.
   const [dateFrom, setDateFrom] = useState('');
@@ -410,7 +439,7 @@ export function MasterDataView({ lang }: { lang: Language }) {
   }, [load]);
 
   const loadChanges = useCallback(
-    async (entity: { type: 'dealer' | 'policy'; id: string } | null) => {
+    async (entity: { type: 'dealer' | 'policy' | 'sku'; id: string } | null) => {
       setChangesLoading(true);
       try {
         const params = new URLSearchParams({ limit: '200' });
@@ -437,7 +466,7 @@ export function MasterDataView({ lang }: { lang: Language }) {
     if (tab === 'changes') void loadChanges(entityFilter);
   }, [tab, entityFilter, loadChanges]);
 
-  const openHistory = (type: 'dealer' | 'policy', id: string, name: string) => {
+  const openHistory = (type: 'dealer' | 'policy' | 'sku', id: string, name: string) => {
     setEntityFilter({ type, id, name });
     setTab('changes');
   };
@@ -636,6 +665,7 @@ export function MasterDataView({ lang }: { lang: Language }) {
           [
             { key: 'dealers' as Tab, label: `${c.dealers} (${dealers.length})` },
             { key: 'policies' as Tab, label: `${c.policies} (${policies.length})` },
+            { key: 'skus' as Tab, label: c.skus },
             { key: 'changes' as Tab, label: c.changes },
           ]
         ).map((item) => (
@@ -852,6 +882,9 @@ export function MasterDataView({ lang }: { lang: Language }) {
       )}
 
       {/* Tables */}
+      {tab === 'skus' ? (
+        <SkusView lang={lang} onOpenHistory={openHistory} />
+      ) : (
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         {loading ? (
           <div className="px-5 py-10 text-center text-xs text-slate-500 dark:text-slate-400">...</div>
@@ -1034,7 +1067,7 @@ export function MasterDataView({ lang }: { lang: Language }) {
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/60 px-5 py-2.5 dark:border-slate-800 dark:bg-slate-900/60">
               <span className="text-[11px] text-slate-600 dark:text-slate-300">
                 {entityFilter
-                  ? `${entityFilter.type === 'dealer' ? c.dealers : c.policies} · ${entityFilter.name} — ${c.filterHint}`
+                  ? `${entityFilter.type === 'dealer' ? c.dealers : entityFilter.type === 'policy' ? c.policies : c.skus} · ${entityFilter.name} — ${c.filterHint}`
                   : c.exportChangesHint}
               </span>
               <div className="flex flex-wrap items-center gap-2">
@@ -1131,7 +1164,7 @@ export function MasterDataView({ lang }: { lang: Language }) {
                             {entry.entityVersion > 0 ? ` v${entry.entityVersion}` : ''}
                           </div>
                           <div className="mt-0.5 text-[10px] text-slate-400">
-                            {entry.entityType === 'dealer' ? c.dealers : c.policies}
+                            {entry.entityType === 'dealer' ? c.dealers : entry.entityType === 'policy' ? c.policies : c.skus}
                           </div>
                         </td>
                         <td className="px-3 py-3">
@@ -1179,6 +1212,7 @@ export function MasterDataView({ lang }: { lang: Language }) {
           </div>
         )}
       </div>
+      )}
     </div>
   );
 }
