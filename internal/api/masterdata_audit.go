@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // MasterDataChange is one field-level mutation of a dealer or warranty policy.
@@ -103,12 +104,31 @@ func (s *Server) recordMasterChange(r *http.Request, u *AuthedRequest, change Ma
 
 // masterChangeFilter is shared by the console list and the CSV export so a
 // filtered view always exports exactly what the operator is looking at.
+// From/To are inclusive calendar days (YYYY-MM-DD); created_at is stored as an
+// ISO timestamp, so the comparison uses a date prefix that works on both
+// SQLite and MySQL without depending on driver-specific date functions.
 type masterChangeFilter struct {
 	EntityType string
 	EntityID   string
 	Action     string
 	Query      string
+	From       string
+	To         string
 	Limit      int
+}
+
+// normalizeDateParam accepts only a strict YYYY-MM-DD calendar day. A malformed
+// value is dropped rather than rejected: a half-typed date in the console must
+// not blow up the whole page load.
+func normalizeDateParam(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if _, err := time.Parse("2006-01-02", v); err != nil {
+		return ""
+	}
+	return v
 }
 
 func masterChangeFilterFromQuery(r *http.Request) masterChangeFilter {
@@ -122,11 +142,20 @@ func masterChangeFilterFromQuery(r *http.Request) masterChangeFilter {
 	if limit > 1000 {
 		limit = 1000
 	}
+	from := normalizeDateParam(query.Get("from"))
+	to := normalizeDateParam(query.Get("to"))
+	// A reversed range is almost always a typo; swap it rather than returning
+	// an empty export that looks like "no changes were ever recorded".
+	if from != "" && to != "" && from > to {
+		from, to = to, from
+	}
 	return masterChangeFilter{
 		EntityType: strings.ToLower(strings.TrimSpace(query.Get("entityType"))),
 		EntityID:   strings.TrimSpace(query.Get("entityId")),
 		Action:     strings.ToLower(strings.TrimSpace(query.Get("action"))),
 		Query:      strings.ToLower(strings.TrimSpace(query.Get("q"))),
+		From:       from,
+		To:         to,
 		Limit:      limit,
 	}
 }
@@ -148,6 +177,18 @@ func (s *Server) queryMasterDataChanges(f masterChangeFilter) ([]MasterDataChang
 	if f.Action != "" {
 		where = append(where, "action = ?")
 		args = append(args, f.Action)
+	}
+	// The date prefix keeps the comparison purely lexical, so an installation
+	// that stored timestamps with a timezone offset is filtered the same way.
+	// This table is small (master-data edits, not scans), so the lost index on
+	// created_at is a fair trade for driver-independent calendar semantics.
+	if f.From != "" {
+		where = append(where, "SUBSTR(created_at,1,10) >= ?")
+		args = append(args, f.From)
+	}
+	if f.To != "" {
+		where = append(where, "SUBSTR(created_at,1,10) <= ?")
+		args = append(args, f.To)
 	}
 	stmt := "SELECT id, entity_type, entity_id, entity_name, entity_version, action, actor, actor_role, changes_json, note, created_at FROM master_data_changes"
 	if len(where) > 0 {
@@ -203,7 +244,9 @@ func (s *Server) handleListMasterDataChanges(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load master data changes"})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"changes": changes, "limit": f.Limit})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"changes": changes, "limit": f.Limit, "from": f.From, "to": f.To,
+	})
 }
 
 // handleExportMasterDataChanges streams the filtered change log as CSV. It
@@ -221,13 +264,15 @@ func (s *Server) handleExportMasterDataChanges(w http.ResponseWriter, r *http.Re
 	}
 	truncated := len(changes) >= masterChangeExportLimit
 	s.writeAudit(r, u, "master_data.export", fmt.Sprintf("%d changes", len(changes)), "success",
-		fmt.Sprintf("Exported %d master data changes (truncated=%t, filters: type=%s id=%s action=%s q=%s)",
-			len(changes), truncated, f.EntityType, f.EntityID, f.Action, f.Query))
+		fmt.Sprintf("Exported %d master data changes (truncated=%t, filters: type=%s id=%s action=%s q=%s from=%s to=%s)",
+			len(changes), truncated, f.EntityType, f.EntityID, f.Action, f.Query, f.From, f.To))
 
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="sn-master-data-changes-`+nowISO()[:10]+`.csv"`)
 	w.Header().Set("X-SN-Exported-Rows", strconv.Itoa(len(changes)))
 	w.Header().Set("X-SN-Truncated", strconv.FormatBool(truncated))
+	w.Header().Set("X-SN-Filter-From", f.From)
+	w.Header().Set("X-SN-Filter-To", f.To)
 	_, _ = w.Write([]byte("\uFEFF"))
 	cw := csv.NewWriter(w)
 	defer cw.Flush()

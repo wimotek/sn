@@ -421,15 +421,21 @@ func parseOutboundCSV(text string) ([]outboundRow, []string) {
 // with its line number so the operator can fix the file instead of guessing.
 func (s *Server) handleImportOutbound(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	var req struct {
-		CSVText string `json:"csvText"`
+		CSVText    string `json:"csvText"`
+		XLSXBase64 string `json:"xlsxBase64"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
 		return
 	}
-	rows, rowErrors := parseOutboundCSV(req.CSVText)
+	sheet, err := decodeInboundSpreadsheet(req.CSVText, req.XLSXBase64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	rows, rowErrors := parseOutboundCSV(sheet)
 	if len(rows) == 0 {
-		message := "No valid rows in CSV"
+		message := "No valid rows in spreadsheet"
 		if len(rowErrors) > 0 {
 			message = rowErrors[0]
 		}

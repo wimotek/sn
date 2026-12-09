@@ -1140,6 +1140,20 @@ var importTemplates = map[string]struct{ Filename, Content string }{
 }
 
 func (s *Server) handleImportTemplate(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	// The outbound sheet also ships as a real Excel workbook: operators fill
+	// it in Excel/WPS and can upload the saved file directly.
+	if r.PathValue("type") == "codes_outbound_xlsx" {
+		data, err := buildOutboundXlsxTemplate()
+		if err != nil {
+			log.Printf("[sn] failed to build xlsx template: %v", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to build xlsx template"})
+			return
+		}
+		w.Header().Set("Content-Type", xlsxMime)
+		w.Header().Set("Content-Disposition", `attachment; filename="sn_outbound_template.xlsx"`)
+		_, _ = w.Write(data)
+		return
+	}
 	tpl, ok := importTemplates[r.PathValue("type")]
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Template not found"})

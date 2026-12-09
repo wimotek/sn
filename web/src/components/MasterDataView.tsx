@@ -82,6 +82,9 @@ interface Copy {
   exportingChanges: string;
   exportChangesDone: string;
   exportChangesHint: string;
+  dateFrom: string;
+  dateTo: string;
+  clearDates: string;
   actionCreate: string;
   actionUpdate: string;
   actionSuspend: string;
@@ -154,6 +157,9 @@ const COPY: Record<Language, Copy> = {
     exportingChanges: '导出中…',
     exportChangesDone: '变更记录已导出',
     exportChangesHint: '页面仅显示最近 200 条，导出包含全部匹配记录',
+    dateFrom: '起始日',
+    dateTo: '结束日',
+    clearDates: '清除日期',
     actionCreate: '新建',
     actionUpdate: '修改',
     actionSuspend: '停用',
@@ -233,6 +239,9 @@ const COPY: Record<Language, Copy> = {
     exportingChanges: 'Exporting…',
     exportChangesDone: 'Change log exported',
     exportChangesHint: 'The page shows the latest 200 entries; the export contains every matching record',
+    dateFrom: 'From',
+    dateTo: 'To',
+    clearDates: 'Clear dates',
     actionCreate: 'Created',
     actionUpdate: 'Updated',
     actionSuspend: 'Suspended',
@@ -312,6 +321,9 @@ const COPY: Record<Language, Copy> = {
     exportingChanges: '出力中…',
     exportChangesDone: '変更履歴を出力しました',
     exportChangesHint: '画面には直近 200 件のみ表示、出力には一致する全件が含まれます',
+    dateFrom: '開始日',
+    dateTo: '終了日',
+    clearDates: '日付をクリア',
     actionCreate: '新規作成',
     actionUpdate: '更新',
     actionSuspend: '停止',
@@ -357,6 +369,10 @@ export function MasterDataView({ lang }: { lang: Language }) {
   const [changesLoading, setChangesLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [entityFilter, setEntityFilter] = useState<{ type: 'dealer' | 'policy'; id: string; name: string } | null>(null);
+  // Inclusive calendar-day range; both the tab list and the CSV export send
+  // these to the server, so the download never contains a different window.
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
 
   const [showDealerForm, setShowDealerForm] = useState(false);
   const [dealerName, setDealerName] = useState('');
@@ -402,6 +418,8 @@ export function MasterDataView({ lang }: { lang: Language }) {
           params.set('entityType', entity.type);
           params.set('entityId', entity.id);
         }
+        if (dateFrom) params.set('from', dateFrom);
+        if (dateTo) params.set('to', dateTo);
         const res = await apiFetch<{ changes: MasterDataChange[] }>(`/api/reference/changes?${params.toString()}`);
         setChanges(res.changes ?? []);
       } catch (err) {
@@ -410,7 +428,7 @@ export function MasterDataView({ lang }: { lang: Language }) {
         setChangesLoading(false);
       }
     },
-    [toast, c.loadFailed]
+    [toast, c.loadFailed, dateFrom, dateTo]
   );
 
   // The log is only fetched when its tab is visible: master data is small but
@@ -434,6 +452,8 @@ export function MasterDataView({ lang }: { lang: Language }) {
         params.set('entityType', entityFilter.type);
         params.set('entityId', entityFilter.id);
       }
+      if (dateFrom) params.set('from', dateFrom);
+      if (dateTo) params.set('to', dateTo);
       const qs = params.toString();
       await downloadBlob(
         `/api/reference/changes/export${qs ? `?${qs}` : ''}`,
@@ -1017,7 +1037,39 @@ export function MasterDataView({ lang }: { lang: Language }) {
                   ? `${entityFilter.type === 'dealer' ? c.dealers : c.policies} · ${entityFilter.name} — ${c.filterHint}`
                   : c.exportChangesHint}
               </span>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  {c.dateFrom}
+                  <input
+                    type="date"
+                    value={dateFrom}
+                    max={dateTo || undefined}
+                    onChange={(e) => setDateFrom(e.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-1.5 py-1 text-[11px] text-slate-700 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  />
+                </label>
+                <label className="flex items-center gap-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  {c.dateTo}
+                  <input
+                    type="date"
+                    value={dateTo}
+                    min={dateFrom || undefined}
+                    onChange={(e) => setDateTo(e.target.value)}
+                    className="rounded-lg border border-slate-300 bg-white px-1.5 py-1 text-[11px] text-slate-700 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                  />
+                </label>
+                {(dateFrom || dateTo) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDateFrom('');
+                      setDateTo('');
+                    }}
+                    className="rounded-lg border border-slate-300 px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                  >
+                    {c.clearDates}
+                  </button>
+                )}
                 {entityFilter && (
                   <button
                     type="button"

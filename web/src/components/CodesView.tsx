@@ -76,12 +76,15 @@ export function CodesView({ lang }: { lang: Language }) {
   const [genError, setGenError] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
 
-  // Import CSV State
+  // Import CSV / Excel State
   const [csvText, setCsvText] = useState('');
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   /** Which importer the panel is wired to: batch generation or outbound sheet. */
   const [importMode, setImportMode] = useState<'batches' | 'outbound'>('batches');
+  /** A filled-in .xlsx is sent as base64 and parsed by the backend. */
+  const [xlsxBase64, setXlsxBase64] = useState('');
+  const [xlsxFileName, setXlsxFileName] = useState('');
 
   // Batch outbound (ship a whole production batch to one dealer)
   const [outboundBatchNo, setOutboundBatchNo] = useState('');
@@ -282,10 +285,14 @@ export function CodesView({ lang }: { lang: Language }) {
   };
 
   const handleDownloadTemplate = async (
-    type: 'batches' | 'codes_activate' | 'epcis_events' | 'codes_outbound'
+    type: 'batches' | 'codes_activate' | 'epcis_events' | 'codes_outbound' | 'codes_outbound_xlsx'
   ) => {
+    const isXlsx = type === 'codes_outbound_xlsx';
     try {
-      await downloadBlob(`/api/import/template/${type}`, `sn_${type}_template.csv`);
+      await downloadBlob(
+        `/api/import/template/${type}`,
+        isXlsx ? 'sn_outbound_template.xlsx' : `sn_${type}_template.csv`
+      );
       toast.success(lang === 'zh-CN' ? '导入模板已下载' : 'Import template downloaded');
     } catch (err: any) {
       toast.error(err.message);
@@ -295,8 +302,16 @@ export function CodesView({ lang }: { lang: Language }) {
   const handleImportSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setImportError(null);
-    if (!csvText.trim()) {
-      setImportError(lang === 'zh-CN' ? '请先上传 CSV 文件或粘贴模板内容' : 'Upload or paste CSV content');
+    if (!csvText.trim() && !xlsxBase64) {
+      setImportError(lang === 'zh-CN' ? '请先上传 CSV / Excel 文件或粘贴模板内容' : 'Upload or paste CSV/Excel content');
+      return;
+    }
+    if (xlsxBase64 && importMode !== 'outbound') {
+      setImportError(
+        lang === 'zh-CN'
+          ? 'Excel 出库模板仅用于「出库登记」，请切换导入类型或改用 CSV'
+          : 'The Excel outbound template only works with the "Outbound" import type'
+      );
       return;
     }
     setImporting(true);
@@ -304,7 +319,7 @@ export function CodesView({ lang }: { lang: Language }) {
       if (importMode === 'outbound') {
         const res = await apiFetch<{ rows: number; updatedCodes: number; failedRows: number; errors?: string[] }>(
           '/api/import/outbound',
-          { method: 'POST', body: { csvText } }
+          { method: 'POST', body: xlsxBase64 ? { xlsxBase64 } : { csvText } }
         );
         const suffix = res.failedRows > 0 ? `，${res.failedRows} 行失败` : '';
         toast.success(
@@ -314,6 +329,11 @@ export function CodesView({ lang }: { lang: Language }) {
         );
         if (res.errors && res.errors.length > 0) {
           setImportError(res.errors.slice(0, 5).join(' / '));
+        }
+        if (xlsxBase64) {
+          setXlsxBase64('');
+          setXlsxFileName('');
+          setCsvText('');
         }
       } else {
         const res = await apiFetch<{ importedBatches: number; generatedCodes: number }>(
@@ -846,7 +866,7 @@ export function CodesView({ lang }: { lang: Language }) {
         >
           <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-              {lang === 'zh-CN' ? '下载导入模板 & CSV 批量导入' : 'Import Templates & CSV Batch Import'}
+              {lang === 'zh-CN' ? '下载导入模板 & CSV / Excel 批量导入' : 'Import Templates & CSV / Excel Import'}
             </h2>
             <button
               type="button"
@@ -872,7 +892,12 @@ export function CodesView({ lang }: { lang: Language }) {
                 <button
                   key={mode.key}
                   type="button"
-                  onClick={() => setImportMode(mode.key)}
+                  onClick={() => {
+                    setImportMode(mode.key);
+                    setXlsxBase64('');
+                    setXlsxFileName('');
+                    setImportError(null);
+                  }}
                   className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
                     importMode === mode.key
                       ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
@@ -904,6 +929,14 @@ export function CodesView({ lang }: { lang: Language }) {
             </button>
             <button
               type="button"
+              onClick={() => void handleDownloadTemplate('codes_outbound_xlsx')}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-600" />
+              {lang === 'zh-CN' ? '出库单模板 (.xlsx)' : 'Outbound Template (.xlsx)'}
+            </button>
+            <button
+              type="button"
               onClick={() => void handleDownloadTemplate('codes_activate')}
               className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
             >
@@ -928,24 +961,67 @@ export function CodesView({ lang }: { lang: Language }) {
 
           <div className="space-y-2">
             <label htmlFor="csv-file-upload" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-              {lang === 'zh-CN' ? '选择本地 CSV 文件或直接粘贴内容：' : 'Choose a CSV file or paste content below:'}
+              {lang === 'zh-CN' ? '选择本地 CSV / Excel 文件或直接粘贴 CSV 内容：' : 'Choose a CSV / Excel file or paste CSV below:'}
             </label>
             <input
               id="csv-file-upload"
               type="file"
-              accept=".csv,text/csv"
+              accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
               onChange={(e) => {
                 const file = e.target.files?.[0];
                 if (!file) return;
+                const isXlsx = /\.xlsx$/i.test(file.name);
+                if (isXlsx && importMode !== 'outbound') {
+                  setImportError(
+                    lang === 'zh-CN'
+                      ? 'Excel 出库模板仅用于「出库登记」，请切换导入类型'
+                      : 'The Excel outbound template only works with the "Outbound" import type'
+                  );
+                  e.target.value = '';
+                  return;
+                }
                 const reader = new FileReader();
-                reader.onload = () => setCsvText(String(reader.result || ''));
-                reader.readAsText(file);
+                reader.onload = () => {
+                  if (isXlsx) {
+                    // The backend strips the data-URL prefix itself.
+                    setXlsxBase64(String(reader.result || ''));
+                    setXlsxFileName(file.name);
+                    setCsvText('');
+                  } else {
+                    setCsvText(String(reader.result || ''));
+                    setXlsxBase64('');
+                    setXlsxFileName('');
+                  }
+                  setImportError(null);
+                };
+                if (isXlsx) reader.readAsDataURL(file);
+                else reader.readAsText(file);
               }}
               className="ergo-input block text-xs text-slate-600 file:mr-3 file:rounded-md file:border-0 file:bg-slate-100 file:px-3 file:py-1.5 file:text-xs file:font-medium file:text-slate-800 dark:text-slate-300 dark:file:bg-slate-800 dark:file:text-slate-200"
             />
+            {xlsxFileName && (
+              <div className="flex flex-wrap items-center gap-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+                <span>
+                  {lang === 'zh-CN'
+                    ? `已选择 Excel：${xlsxFileName}（提交时直接解析，无需粘贴 CSV）`
+                    : `Excel selected: ${xlsxFileName} (parsed on submit)`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setXlsxBase64('');
+                    setXlsxFileName('');
+                  }}
+                  className="rounded border border-emerald-300 px-1.5 py-0.5 hover:bg-emerald-50 dark:border-emerald-800 dark:hover:bg-emerald-950/40"
+                >
+                  {lang === 'zh-CN' ? '移除' : 'Remove'}
+                </button>
+              </div>
+            )}
             <textarea
               rows={4}
               value={csvText}
+              disabled={Boolean(xlsxBase64)}
               onChange={(e) => setCsvText(e.target.value)}
               placeholder={
                 importMode === 'outbound'
