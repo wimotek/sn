@@ -649,7 +649,7 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 	if len(available) == 0 {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error":   "code_scheme_not_configured",
-			"message": "No code format is available to your account. Ask an administrator to create one in Settings.",
+			"message": "No code format is available to your account. Ask an administrator to create one in Code Schemes.",
 		})
 		return
 	}
@@ -714,8 +714,8 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 				WarrantyMonths: req.WarrantyMonths, WarrantyStatus: "pending",
 			}
 			_, err = tx.ExecContext(r.Context(),
-				`INSERT INTO serial_codes (code, serial, gtin, sku_code, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, parent_box_code, warranty_status, warranty_months, created_by) VALUES (?,?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,?,'pending',?,?)`,
-				code, serial, paddedGTIN, skuCode, batchID, batchNo, productName, brand, status, now, activatedAt, parentBox, req.WarrantyMonths, u.Username)
+				`INSERT INTO serial_codes (code, serial, gtin, sku_code, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, parent_box_code, warranty_status, warranty_months, created_by, scheme_id) VALUES (?,?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,?,'pending',?,?,?)`,
+				code, serial, paddedGTIN, skuCode, batchID, batchNo, productName, brand, status, now, activatedAt, parentBox, req.WarrantyMonths, u.Username, scheme.ID)
 			if err != nil {
 				return err
 			}
@@ -1266,7 +1266,7 @@ func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request, u *
 	if len(availableSchemes) == 0 {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error":   "code_scheme_not_configured",
-			"message": "No code format is available to your account. Ask an administrator to create one in Settings.",
+			"message": "No code format is available to your account. Ask an administrator to create one in Code Schemes.",
 		})
 		return
 	}
@@ -1299,8 +1299,8 @@ func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request, u *
 					activatedAt = &now
 				}
 				_, err = tx.ExecContext(r.Context(),
-					`INSERT INTO serial_codes (code, serial, gtin, sku_code, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, warranty_status, warranty_months) VALUES (?,?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,'pending',?)`,
-					code, serial, row.GTIN, row.SKU, batchID, row.BatchNo, row.ProductName, row.Brand, status, now, activatedAt, row.WarrantyMonths)
+					`INSERT INTO serial_codes (code, serial, gtin, sku_code, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, warranty_status, warranty_months, scheme_id) VALUES (?,?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,'pending',?,?)`,
+					code, serial, row.GTIN, row.SKU, batchID, row.BatchNo, row.ProductName, row.Brand, status, now, activatedAt, row.WarrantyMonths, availableSchemes[0].ID)
 				if err != nil {
 					return err
 				}

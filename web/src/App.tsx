@@ -3,6 +3,7 @@ import {
   BarChart3,
   Boxes,
   Clock,
+  Layers,
   LogOut,
   Menu,
   Moon,
@@ -20,6 +21,7 @@ import { useT } from './i18n/translations';
 import { apiFetch, setAuthToken } from './lib/api';
 import { AuditTasksView } from './components/AuditTasksView';
 import { CodesView } from './components/CodesView';
+import { CodeSchemesView } from './components/CodeSchemesView';
 import { DashboardView } from './components/DashboardView';
 import { IntegrationsView } from './components/IntegrationsView';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
@@ -51,6 +53,7 @@ type NavKey =
   | 'dashboard'
   | 'codes'
   | 'masterdata'
+  | 'schemes'
   | 'risk'
   | 'users'
   | 'integrations'
@@ -177,6 +180,7 @@ function AppInner() {
     { key: 'dashboard', label: t('navDashboard'), icon: <BarChart3 className="h-4 w-4 shrink-0" /> },
     { key: 'codes', label: t('navCodes'), icon: <QrCode className="h-4 w-4 shrink-0" /> },
     { key: 'masterdata', label: t('navMasterData'), icon: <Boxes className="h-4 w-4 shrink-0" /> },
+    { key: 'schemes', label: t('navSchemes'), icon: <Layers className="h-4 w-4 shrink-0" /> },
     { key: 'risk', label: t('navRisk'), icon: <ShieldAlert className="h-4 w-4 shrink-0" /> },
     { key: 'users', label: t('navUsers'), icon: <Users className="h-4 w-4 shrink-0" /> },
     { key: 'integrations', label: t('navIntegrations'), icon: <Webhook className="h-4 w-4 shrink-0" /> },
@@ -416,6 +420,7 @@ function AppInner() {
               )}
               {activeNav === 'codes' && <CodesView lang={lang} initialFocus={drillFocus === 'skus' ? null : drillFocus} onFocusConsumed={() => setDrillFocus(null)} />}
               {activeNav === 'masterdata' && <MasterDataView lang={lang} initialTab={drillFocus === 'skus' ? 'skus' : undefined} onInitialTabConsumed={() => { if (drillFocus === 'skus') setDrillFocus(null); }} />}
+              {activeNav === 'schemes' && <CodeSchemesView lang={lang} />}
               {activeNav === 'risk' && <RiskCenterView lang={lang} />}
               {activeNav === 'users' && (
                 <UsersView
@@ -444,6 +449,7 @@ function AppInner() {
                         : prev
                     )
                   }
+                  onNavigateToSchemes={() => setActiveNav('schemes')}
                 />
               )}
             </div>

@@ -146,3 +146,64 @@ func TestAvailableCodeSchemesOwnerScoping(t *testing.T) {
 		t.Fatal("full registry must keep retired and all groups' schemes for verification")
 	}
 }
+
+// Restart regression: the old global "one active row" normalizer silently
+// retired every group scheme on reboot. Each owner must keep its own active
+// row, disabled rows must stay disabled, and a second pass must be a no-op.
+func TestNormalizeSchemesOwnerScopedAndRestartStable(t *testing.T) {
+	in := []CodeScheme{
+		{ID: "fmt-1", Prefix: "GL", TotalLength: 12, Status: "active"},
+		{ID: "fmt-2", Prefix: "G1", TotalLength: 10, Status: "active", OwnerGroupID: "grp-1"},
+		{ID: "fmt-3", Prefix: "G1D", TotalLength: 11, Status: "disabled", OwnerGroupID: "grp-1"},
+		{ID: "fmt-4", Prefix: "G2", TotalLength: 14, Status: "active", OwnerGroupID: "grp-2"},
+		{ID: "fmt-5", Prefix: "OLD", TotalLength: 12, Status: "retired"},
+		{ID: "fmt-6", Prefix: "BAD", TotalLength: 9, Status: "unknown"},
+	}
+	first := normalizeSchemes(in)
+	want := []string{"active", "active", "disabled", "active", "retired", "retired"}
+	if len(first) != len(want) {
+		t.Fatalf("normalizeSchemes returned %d entries, want %d", len(first), len(want))
+	}
+	for i := range want {
+		if first[i].Status != want[i] {
+			t.Fatalf("entry %s status = %q, want %q", first[i].ID, first[i].Status, want[i])
+		}
+	}
+	// Simulate a service restart by normalizing the already-normalized config.
+	second := normalizeSchemes(first)
+	if len(second) != len(first) {
+		t.Fatalf("restart changed registry size: %d -> %d", len(first), len(second))
+	}
+	for i := range first {
+		if second[i].ID != first[i].ID || second[i].Status != first[i].Status {
+			t.Fatalf("restart changed entry %d: %+v -> %+v", i, first[i], second[i])
+		}
+	}
+}
+
+// An admin who deliberately disabled every row must not have that decision
+// silently undone by the legacy revival fallback.
+func TestNormalizeSchemesRespectsExplicitDisable(t *testing.T) {
+	got := normalizeSchemes([]CodeScheme{
+		{ID: "fmt-1", Prefix: "AA", TotalLength: 12, Status: "disabled"},
+		{ID: "fmt-2", Prefix: "BB", TotalLength: 12, Status: "retired"},
+	})
+	if got[0].Status != "disabled" || got[1].Status != "retired" {
+		t.Fatalf("explicit disable was overridden: %+v", got)
+	}
+	if _, ok := (Config{CodeSchemes: got}).ActiveCodeScheme(); ok {
+		t.Fatal("a fully disabled registry must expose no active scheme")
+	}
+}
+
+// A legacy config whose rows are all retired (written by the old single-active
+// build) must still be able to generate codes after upgrade.
+func TestNormalizeSchemesRevivesLegacyRegistry(t *testing.T) {
+	got := normalizeSchemes([]CodeScheme{
+		{ID: "fmt-1", Prefix: "AA", TotalLength: 12, Status: "retired"},
+		{ID: "fmt-2", Prefix: "BB", TotalLength: 14, Status: "retired"},
+	})
+	if got[0].Status != "retired" || got[1].Status != "active" {
+		t.Fatalf("legacy registry was not revived at the newest row: %+v", got)
+	}
+}

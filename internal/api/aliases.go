@@ -16,10 +16,10 @@ import (
 // ---------- Code-format registry helpers ----------
 
 // cryptoSchemes converts the persisted registry into the crypto package's
-// format descriptors. Retired entries are kept on purpose: verification must
-// accept every code ever issued, not just the currently active format. An empty
-// registry yields an empty slice; callers must not invent a fallback format,
-// since that would silently issue codes no later registry could verify.
+// format descriptors. Disabled and retired entries are kept on purpose:
+// verification must accept every code ever issued, not just the active format.
+// An empty registry yields an empty slice; callers must not invent a fallback
+// format, since that would silently issue codes no later registry could verify.
 func cryptoSchemes(cfg config.Config) []sncrypto.Scheme {
 	out := make([]sncrypto.Scheme, 0, len(cfg.CodeSchemes))
 	for _, s := range cfg.CodeSchemes {
@@ -297,10 +297,37 @@ func (s *Server) handleGetCodeSchemes(w http.ResponseWriter, r *http.Request, u 
 		}
 		return nil
 	})
+	// Live issuance counts drive both the management list and the delete guard.
+	// New rows carry scheme_id; legacy rows (empty scheme_id) are attributed by
+	// prefix only when such rows actually exist, keeping the common case O(1).
+	counts := s.schemeIssuedCounts()
+	var legacyRows int
+	_ = s.withStore(func(db *sql.DB) error {
+		return db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE scheme_id = ''`).Scan(&legacyRows)
+	})
+	views := make([]codeSchemeView, 0, len(cfg.CodeSchemes))
+	viewByID := map[string]codeSchemeView{}
+	for _, sc := range cfg.CodeSchemes {
+		n := counts[sc.ID]
+		if legacyRows > 0 {
+			if exact, err := s.schemeIssuedCount(sc.ID, sc.Prefix); err == nil {
+				n = exact
+			}
+		}
+		v := codeSchemeView{CodeScheme: sc, IssuedCount: n}
+		views = append(views, v)
+		viewByID[sc.ID] = v
+	}
+	availableViews := make([]codeSchemeView, 0, len(available))
+	for _, sc := range available {
+		if v, ok := viewByID[sc.ID]; ok {
+			availableViews = append(availableViews, v)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"scheme":        defaultOut,      // legacy field: first scheme available to caller
-		"schemes":       available,       // active schemes the caller may generate under
-		"allSchemes":    cfg.CodeSchemes, // full registry incl. retired / other groups
+		"scheme":        defaultOut,     // legacy field: first scheme available to caller
+		"schemes":       availableViews, // active schemes the caller may generate under
+		"allSchemes":    views,          // full registry incl. disabled/retired/other groups
 		"groupID":       u.GroupID,
 		"groups":        groups,
 		"canManageAll":  u.Role == "super_admin" || u.hasPermission("*"),
@@ -354,11 +381,12 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 	}
 
 	cfg := s.cfgMgr.Get()
-	// Reject duplicate active prefix within the same owner (would make
-	// verification ambiguous for that namespace). Different owners may reuse a
-	// prefix — verification still resolves by prefix+length across all schemes.
+	// Reject a duplicate live prefix within the same owner. Disabled rows count
+	// as live too: re-enabling one later would collide with the new active row.
+	// Different owners may reuse a prefix — verification resolves by
+	// prefix+length across all schemes regardless of ownership.
 	for _, existing := range cfg.CodeSchemes {
-		if existing.Status == "active" && existing.OwnerGroupID == owner &&
+		if existing.Status != "retired" && existing.OwnerGroupID == owner &&
 			existing.Prefix == prefix && existing.TotalLength == req.TotalLength {
 			writeJSON(w, http.StatusOK, map[string]any{"scheme": existing, "unchanged": true})
 			return
@@ -407,6 +435,187 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 		fmt.Sprintf("Active format for %s -> prefix %s / %d chars (previous formats remain verifiable)", ownerLabel, prefix, req.TotalLength))
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"scheme":     newEntry,
+		"schemes":    s.cfgMgr.Get().AvailableCodeSchemes(u.GroupID),
+		"allSchemes": s.cfgMgr.Get().CodeSchemes,
+	})
+}
+
+// codeSchemeView is the console's management projection. IssuedCount is
+// derived from the database on read and NEVER persisted into config.json.
+type codeSchemeView struct {
+	config.CodeScheme
+	IssuedCount int `json:"issuedCount"`
+}
+
+// schemeIssuedCounts returns per-scheme counts for rows written by this build.
+func (s *Server) schemeIssuedCounts() map[string]int {
+	out := map[string]int{}
+	_ = s.withStore(func(db *sql.DB) error {
+		rows, err := db.Query(`SELECT scheme_id, COUNT(*) FROM serial_codes WHERE scheme_id <> '' GROUP BY scheme_id`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id string
+			var n int
+			if err := rows.Scan(&id, &n); err == nil {
+				out[id] = n
+			}
+		}
+		return rows.Err()
+	})
+	return out
+}
+
+// schemeIssuedCount counts codes issued under one scheme, including legacy
+// rows that predate the scheme_id column (matched by leading prefix). A prefix
+// reused across owners may over-count, which is the SAFE direction: it can
+// block a delete, never permit a destructive one.
+func (s *Server) schemeIssuedCount(id, prefix string) (int, error) {
+	var n int
+	err := s.withStore(func(db *sql.DB) error {
+		return db.QueryRow(
+			`SELECT COUNT(*) FROM serial_codes WHERE scheme_id = ? OR (scheme_id = '' AND SUBSTR(code, 1, ?) = ?)`,
+			id, len(prefix), prefix).Scan(&n)
+	})
+	return n, err
+}
+
+// canManageScheme enforces ownership on every write. Global schemes affect
+// every account, so only a super admin may touch them; operators are limited
+// to schemes owned by their own group.
+func (s *Server) canManageScheme(u *AuthedRequest, ownerGroupID string) bool {
+	if u.Role == "super_admin" || u.hasPermission("*") {
+		return true
+	}
+	return ownerGroupID != "" && ownerGroupID == u.GroupID && u.hasPermission("schemes:write")
+}
+
+func (s *Server) findCodeScheme(id string) (config.CodeScheme, bool) {
+	for _, sc := range s.cfgMgr.Get().CodeSchemes {
+		if sc.ID == id {
+			return sc, true
+		}
+	}
+	return config.CodeScheme{}, false
+}
+
+// handlePatchCodeScheme moves a scheme along its lifecycle. Re-enabling a
+// scheme retires the owner's current active row first, preserving the
+// "one active per owner" invariant that normalizeSchemes rechecks on startup.
+// retired is terminal; all three states remain verifiable.
+func (s *Server) handlePatchCodeScheme(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req struct {
+		Status string `json:"status"`
+	}
+	if decodeJSON(r, &req) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	status := strings.TrimSpace(req.Status)
+	if status != "active" && status != "disabled" && status != "retired" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "status must be active, disabled or retired"})
+		return
+	}
+	target, ok := s.findCodeScheme(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "code scheme not found"})
+		return
+	}
+	if !s.canManageScheme(u, target.OwnerGroupID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You cannot manage this code scheme"})
+		return
+	}
+	if target.Status == "retired" && status != "retired" {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":   "code_scheme_terminal",
+			"message": "A retired format is terminal. Create a new scheme instead.",
+		})
+		return
+	}
+	if target.Status == status {
+		writeJSON(w, http.StatusOK, map[string]any{"scheme": target, "unchanged": true})
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	err := s.cfgMgr.Update(func(c *config.Config) {
+		for i := range c.CodeSchemes {
+			if c.CodeSchemes[i].ID == id {
+				c.CodeSchemes[i].Status = status
+				c.CodeSchemes[i].UpdatedAt = now
+				c.CodeSchemes[i].UpdatedBy = u.Username
+			} else if status == "active" && c.CodeSchemes[i].Status == "active" &&
+				c.CodeSchemes[i].OwnerGroupID == target.OwnerGroupID {
+				c.CodeSchemes[i].Status = "retired"
+				c.CodeSchemes[i].UpdatedAt = now
+				c.CodeSchemes[i].UpdatedBy = u.Username
+			}
+		}
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist code scheme"})
+		return
+	}
+	updated, _ := s.findCodeScheme(id)
+	s.writeAudit(r, u, "code_schemes.status", id, "success",
+		fmt.Sprintf("Scheme %s (%s) status %s -> %s", id, target.Prefix, target.Status, status))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scheme":     updated,
+		"schemes":    s.cfgMgr.Get().AvailableCodeSchemes(u.GroupID),
+		"allSchemes": s.cfgMgr.Get().CodeSchemes,
+	})
+}
+
+// handleDeleteCodeScheme physically removes ONLY schemes that never issued a
+// code. Deleting a used scheme would make those codes permanently
+// unverifiable, because verification resolves by prefix+length from this
+// registry. Legacy rows without scheme_id are counted by prefix as a safety
+// net, so an upgraded deployment can never delete a format it used.
+func (s *Server) handleDeleteCodeScheme(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	target, ok := s.findCodeScheme(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "code scheme not found"})
+		return
+	}
+	if !s.canManageScheme(u, target.OwnerGroupID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You cannot manage this code scheme"})
+		return
+	}
+	issued, err := s.schemeIssuedCount(id, target.Prefix)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to check issued codes"})
+		return
+	}
+	if issued > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":       "code_scheme_in_use",
+			"issuedCount": issued,
+			"message":     fmt.Sprintf("This format has issued %d codes. Disabling it keeps every code verifiable; deleting it would not.", issued),
+		})
+		return
+	}
+	err = s.cfgMgr.Update(func(c *config.Config) {
+		// Build a fresh slice: c.CodeSchemes[:0] would mutate the backing
+		// array shared with the Manager's cached config.
+		next := make([]config.CodeScheme, 0, len(c.CodeSchemes))
+		for _, sc := range c.CodeSchemes {
+			if sc.ID != id {
+				next = append(next, sc)
+			}
+		}
+		c.CodeSchemes = next
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist code scheme"})
+		return
+	}
+	s.writeAudit(r, u, "code_schemes.delete", id, "success",
+		fmt.Sprintf("Deleted unused scheme %s (%s / %d chars, owner %q)", id, target.Prefix, target.TotalLength, target.OwnerGroupID))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":    id,
 		"schemes":    s.cfgMgr.Get().AvailableCodeSchemes(u.GroupID),
 		"allSchemes": s.cfgMgr.Get().CodeSchemes,
 	})

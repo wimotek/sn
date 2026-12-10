@@ -220,6 +220,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			serial VARCHAR(32) NOT NULL,
 			gtin VARCHAR(32) NOT NULL,
 			sku_code VARCHAR(64) NOT NULL DEFAULT '',
+			scheme_id VARCHAR(64) NOT NULL DEFAULT '',
 			batch_id VARCHAR(64) NOT NULL,
 			batch_no VARCHAR(64) NOT NULL DEFAULT '',
 			product_name VARCHAR(255) NOT NULL DEFAULT '',
@@ -616,6 +617,9 @@ func (s *Store) migrateLegacySerialCodeColumns(ctx context.Context) error {
 		{name: "product_name", definition: "VARCHAR(255) NOT NULL DEFAULT ''"},
 		{name: "brand", definition: "VARCHAR(128) NOT NULL DEFAULT ''"},
 		{name: "sku_code", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
+		// Records which format issued each code. Empty on rows written by older
+		// builds; deletion guards fall back to prefix matching for those rows.
+		{name: "scheme_id", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
 		{name: "parent_box_code", definition: "VARCHAR(128)"},
 		{name: "outbound_date", definition: "VARCHAR(32)"},
 		{name: "dealer_id", definition: "VARCHAR(64)"},

@@ -156,10 +156,15 @@ export interface CodeScheme {
   id: string;
   prefix: string;
   totalLength: number;
-  status: 'active' | 'retired';
+  /** active: issues codes; disabled: admin-frozen, re-enableable; retired: terminal. */
+  status: 'active' | 'disabled' | 'retired';
   ownerGroupId?: string;
   createdBy?: string;
   createdAt: string;
+  updatedAt?: string;
+  updatedBy?: string;
+  /** Live count of codes issued under this scheme; API-derived, never persisted. */
+  issuedCount?: number;
 }
 
 /** A user group available as a code-scheme owner (quota tier). */

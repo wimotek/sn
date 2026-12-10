@@ -56,26 +56,35 @@ type OAuthConfig struct {
 	AutoProvisionRole string `json:"autoProvisionRole"`
 }
 
-// CodeScheme is an immutable entry in the code-format registry. Changing the
-// prefix or length NEVER mutates an existing scheme: the old one is retired and
-// a new active scheme is appended, so every code ever issued stays verifiable.
-// TotalLength counts normalized characters (prefix + payload + 2 check digits),
-// separators are not counted. Valid range is 8..20.
+// CodeScheme is an entry in the code-format registry. Prefix and length are
+// immutable: changing them NEVER mutates an existing scheme — the old one is
+// retired and a new active scheme is appended, so every code ever issued stays
+// verifiable. TotalLength counts normalized characters (prefix + payload + 2
+// check digits); separators are not counted. Valid range is 8..20.
+//
+// Status is a three-state lifecycle:
+//   - active:   may issue new codes (at most one per owner)
+//   - disabled: admin-frozen, no new codes, can be re-enabled
+//   - retired:  superseded by a newer scheme, no new codes, terminal
+//
+// All three states remain verifiable. Verification walks the WHOLE registry,
+// including disabled, retired and other groups' entries, so any code ever
+// issued stays verifiable regardless of its scheme's current status.
 //
 // OwnerGroupID scopes the scheme: "" means global (usable by everyone), any
 // other value is a user-group id (usable only by that group's members).
 // Several active schemes may coexist — one global plus one per group — and
-// generation picks from the schemes available to the caller. Verification
-// always walks the whole registry, including retired and other groups' entries,
-// so any code ever issued stays verifiable regardless of who issued it.
+// generation picks from the schemes available to the caller.
 type CodeScheme struct {
 	ID           string `json:"id"`
 	Prefix       string `json:"prefix"`
 	TotalLength  int    `json:"totalLength"`
-	Status       string `json:"status"` // active | retired
+	Status       string `json:"status"` // active | disabled | retired
 	OwnerGroupID string `json:"ownerGroupId,omitempty"`
 	CreatedAt    string `json:"createdAt"`
 	CreatedBy    string `json:"createdBy,omitempty"`
+	UpdatedAt    string `json:"updatedAt,omitempty"`
+	UpdatedBy    string `json:"updatedBy,omitempty"`
 }
 
 func (s CodeScheme) PayloadLength() int { return s.TotalLength - len(s.Prefix) - 2 }
@@ -123,12 +132,14 @@ type Config struct {
 	RiskDeviceThreshold  int    `json:"riskDeviceThreshold"`
 	SessionSecret        string `json:"sessionSecret"`
 	CodeHMACKey          string `json:"codeHmacKey"`
-	// CodeSchemes is append-only and MAY BE EMPTY. An empty registry is a valid
-	// state right after installation: no code has been issued yet, so there is
-	// no format to preserve. The administrator creates the first entry from the
-	// console before any generation is allowed. Verification walks ALL entries
-	// including retired ones; generation picks from the caller's available
-	// schemes (global + own group).
+	// CodeSchemes MAY BE EMPTY. An empty registry is a valid state right after
+	// installation: no code has been issued yet, so there is no format to
+	// preserve. The administrator creates the first entry from the console
+	// before any generation is allowed. Entries that have issued codes must not
+	// be physically deleted (their codes would become unverifiable); unused
+	// entries may be removed from the console. Verification walks ALL entries
+	// including disabled/retired ones; generation picks from the caller's
+	// available active schemes (global + own group).
 	CodeSchemes        []CodeScheme `json:"codeSchemes"`
 	AliasLookupEnabled bool         `json:"aliasLookupEnabled"`
 	OAuth              OAuthConfig  `json:"oauth"`
@@ -412,33 +423,53 @@ func normalizeSMTP(s SMTPConfig) SMTPConfig {
 	return s
 }
 
-// normalizeSchemes guarantees at most one active scheme. An EMPTY registry is
-// valid and stays empty: a fresh installation has no issued codes yet, so
-// inventing a default format would create a misleading, never-used entry.
+// normalizeSchemes enforces the registry invariants on every load and setup:
+//   - each OWNER (global "" or one user-group id) has at most one active row;
+//   - disabled and retired rows are preserved for verification;
+//   - unknown statuses are repaired to retired.
+//
+// The owner-scoped rule is what makes multi-scheme coexistence survive a
+// service restart: an older build kept only ONE active row globally, which
+// silently retired every group scheme on reboot. An EMPTY registry stays empty
+// (a fresh install has issued no codes yet).
+//
+// Legacy compatibility: builds before the three-state model always left one
+// active row. If a registry has neither an active nor an explicitly disabled
+// row, revive the newest retired one so an upgraded deployment can still
+// generate codes. An admin who deliberately disabled every row is respected.
 func normalizeSchemes(in []CodeScheme) []CodeScheme {
 	out := make([]CodeScheme, 0, len(in))
-	activeSeen := false
+	activeByOwner := map[string]bool{}
+	anyActive, anyDisabled := false, false
 	for _, s := range in {
 		if s.ID == "" || s.Prefix == "" || s.TotalLength == 0 {
 			continue
 		}
-		if s.Status != "active" && s.Status != "retired" {
+		switch s.Status {
+		case "active", "disabled", "retired":
+		default:
 			s.Status = "retired"
 		}
 		if s.Status == "active" {
-			if activeSeen {
+			if activeByOwner[s.OwnerGroupID] {
 				s.Status = "retired"
 			} else {
-				activeSeen = true
+				activeByOwner[s.OwnerGroupID] = true
+				anyActive = true
 			}
+		}
+		if s.Status == "disabled" {
+			anyDisabled = true
 		}
 		out = append(out, s)
 	}
-	if len(out) == 0 {
-		return out
-	}
-	if !activeSeen {
-		out[len(out)-1].Status = "active"
+	if !anyActive && !anyDisabled {
+		for i := len(out) - 1; i >= 0; i-- {
+			if out[i].Status == "retired" {
+				out[i].Status = "active"
+				break
+			}
+		}
 	}
 	return out
 }

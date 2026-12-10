@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Boxes, Link2, Mail, Save, Send, Trash2, Upload } from 'lucide-react';
-import type { CodeAlias, CodeScheme, CodeSchemeGroup, Language, SMTPSettings, SystemSettings } from '../core/types';
+import type { CodeAlias, CodeScheme, Language, SMTPSettings, SystemSettings } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import { useToast } from './ToastProvider';
@@ -20,9 +20,11 @@ const DEFAULT_SMTP: SMTPSettings = {
 export function SettingsView({
   lang,
   onSettingsUpdated,
+  onNavigateToSchemes,
 }: {
   lang: Language;
   onSettingsUpdated: (s: SystemSettings) => void;
+  onNavigateToSchemes: () => void;
 }) {
   const t = useT(lang);
   const toast = useToast();
@@ -30,16 +32,8 @@ export function SettingsView({
   const [clientSecretDraft, setClientSecretDraft] = useState('');
   const [saving, setSaving] = useState(false);
 
-  // Code-format registry + legacy unsigned code aliases
+  // Registry summary only; full management lives on the Code Schemes page.
   const [schemes, setSchemes] = useState<CodeScheme[]>([]);
-  const [minLength, setMinLength] = useState(8);
-  const [maxLength, setMaxLength] = useState(20);
-  // Empty on a fresh install: no format is registered, so the form must not
-  // imply that SN is already configured.
-  const [schemeDraft, setSchemeDraft] = useState({ prefix: '', totalLength: 16, ownerGroupId: '' });
-  const [schemeGroups, setSchemeGroups] = useState<CodeSchemeGroup[]>([]);
-  const [canManageSchemes, setCanManageSchemes] = useState(false);
-  const [schemeBusy, setSchemeBusy] = useState(false);
   const [aliases, setAliases] = useState<CodeAlias[]>([]);
   const [aliasCsv, setAliasCsv] = useState('');
   const [aliasSource, setAliasSource] = useState('legacy_import');
@@ -69,11 +63,6 @@ export function SettingsView({
       const res = await apiFetch<{ settings: SystemSettings }>('/api/settings');
       setSettings(res.settings);
       setSmtp(res.settings.smtp ?? DEFAULT_SMTP);
-      setSchemeDraft({
-        prefix: res.settings.codePrefix || '',
-        totalLength: res.settings.codeLength || 16,
-        ownerGroupId: '',
-      });
     } catch (err: any) {
       toast.error(err.message);
     }
@@ -81,18 +70,10 @@ export function SettingsView({
     void (async () => {
       try {
         const [sRes, aRes] = await Promise.all([
-          apiFetch<{
-            schemes: CodeScheme[]; allSchemes?: CodeScheme[];
-            groups?: CodeSchemeGroup[]; canManageAll?: boolean;
-            minLength: number; maxLength: number;
-          }>('/api/code-schemes'),
+          apiFetch<{ schemes: CodeScheme[]; allSchemes?: CodeScheme[] }>('/api/code-schemes'),
           apiFetch<{ aliases: CodeAlias[] }>('/api/code-aliases'),
         ]);
         setSchemes(sRes.allSchemes ?? sRes.schemes ?? []);
-        setSchemeGroups(sRes.groups ?? []);
-        setCanManageSchemes(sRes.canManageAll ?? false);
-        setMinLength(sRes.minLength ?? 8);
-        setMaxLength(sRes.maxLength ?? 20);
         setAliases(aRes.aliases ?? []);
       } catch {
         // Older backends without these endpoints still render the page.
@@ -158,43 +139,6 @@ export function SettingsView({
 
   const L = (zh: string, en: string, ja: string) =>
     lang === 'zh-CN' ? zh : lang === 'ja-JP' ? ja : en;
-
-  const noActiveScheme = schemes.length === 0;
-
-  const applyScheme = async () => {
-    if (!schemeDraft.prefix.trim()) return;
-    setSchemeBusy(true);
-    try {
-      const isFirst = noActiveScheme;
-      const res = await apiFetch<{ schemes: CodeScheme[]; allSchemes?: CodeScheme[] }>('/api/code-schemes', {
-        method: 'POST',
-        body: {
-          prefix: schemeDraft.prefix.trim(),
-          totalLength: Number(schemeDraft.totalLength),
-          ownerGroupId: schemeDraft.ownerGroupId,
-        },
-      });
-      setSchemes(res.allSchemes ?? res.schemes ?? []);
-      const sRes = await apiFetch<{ settings: SystemSettings }>('/api/settings');
-      setSettings(sRes.settings);
-      onSettingsUpdated(sRes.settings);
-      toast.success(
-        L(
-          isFirst ? '码制已创建，现在可以生成防伪码' : '码制已切换，旧格式停止生成新码但仍可验',
-          isFirst
-            ? 'Code format created; you can now generate codes'
-            : 'Format switched; previous formats stop issuing new codes but remain verifiable',
-          isFirst
-            ? 'コード形式を作成しました。これでコードを生成できます'
-            : '形式を変更しました。旧形式は新規発行を停止しますが検証可能です'
-        )
-      );
-    } catch (err: any) {
-      toast.error(err.message);
-    } finally {
-      setSchemeBusy(false);
-    }
-  };
 
   const toggleAliasLookup = async (enabled: boolean) => {
     try {
@@ -880,188 +824,50 @@ export function SettingsView({
         </div>
       </section>
 
-      {/* Code-format registry: custom prefix + configurable 8..20 length */}
+      {/* Code schemes have their own page: hundreds of rows, filters, status
+          changes and deletion do not belong on a settings form. */}
       <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center gap-2">
-          <Boxes className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
-          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            {L(
-              '码制档案（自定义前缀 / 8–20 位）',
-              'Code Format Registry (custom prefix / 8–20 chars)',
-              'コード形式レジストリ（プレフィックス / 8〜20 桁）'
-            )}
-          </h2>
-        </div>
-        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-          {L(
-            '前缀 1–4 位（Crockford Base32，排除易混淆的 I / L / O / U），总长度 8–20 位，末 2 位为校验位。安装后不预置任何码制，需先在此创建首条才能生成防伪码。切换格式只影响新生成的码；档案只增不改，停用格式仍可用于核验。',
-            'Prefix is 1–4 Crockford Base32 characters (no ambiguous I/L/O/U); total length 8–20 with 2 trailing check digits. No format is pre-configured after installation — create the first one here before generating codes. Switching only affects newly generated codes. The registry is append-only: inactive formats remain verifiable.',
-            'プレフィックスは Crockford Base32 の 1〜4 文字（曖昧な I/L/O/U を除外）、総桁数 8〜20、末尾 2 桁がチェックディジットです。インストール直後は形式が未設定です。ここで最初の形式を作成してからコードを生成してください。切替は新規生成コードのみに影響し、停止済み形式も検証可能です。'
-          )}
-        </p>
-
-        {noActiveScheme && (
-          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
-            {L(
-              '尚未配置码制：生成防伪码与批量导入会被拒绝（409）。请在下方填写前缀与总长度，创建首条码制。',
-              'No code format is configured: code generation and batch import are rejected (409). Fill in the prefix and total length below to create the first format.',
-              'コード形式が未設定です。コード生成と一括インポートは拒否されます（409）。下記でプレフィックスと総桁数を入力し、最初の形式を作成してください。'
-            )}
-          </div>
-        )}
-
-        <div className="grid gap-3 sm:grid-cols-3">
-          {[
-            {
-              label: L('当前前缀', 'Active prefix', '現在のプレフィックス'),
-              value: settings.codePrefix || '—',
-            },
-            {
-              label: L('总长度', 'Total length', '総桁数'),
-              value: settings.codeLength ? String(settings.codeLength) : '—',
-            },
-            {
-              label: L('已登记格式', 'Registered formats', '登録済み形式'),
-              value: String(schemes.length || settings.codeSchemes?.length || 0),
-            },
-          ].map((x) => (
-            <div
-              key={x.label}
-              className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-800/50"
-            >
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">{x.label}</div>
-              <div className="mt-1 font-mono text-lg font-semibold text-slate-900 dark:text-slate-100">
-                {x.value}
-              </div>
-            </div>
-          ))}
-        </div>
-
-        <div className="flex flex-wrap items-end gap-3">
-          <div className="space-y-1">
-            <label
-              htmlFor="set-scheme-prefix"
-              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-            >
-              {L('新前缀', 'New prefix', '新プレフィックス')}
-            </label>
-            <input
-              id="set-scheme-prefix"
-              type="text"
-              maxLength={4}
-              placeholder={L('如 SN / WX', 'e.g. SN / WX', '例: SN / WX')}
-              value={schemeDraft.prefix}
-              onChange={(e) => setSchemeDraft({ ...schemeDraft, prefix: e.target.value.toUpperCase() })}
-              className="ergo-input block w-32 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm uppercase dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </div>
-          <div className="space-y-1">
-            <label
-              htmlFor="set-scheme-len"
-              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-            >
-              {L('总长度', 'Total length', '総桁数')} ({minLength}–{maxLength})
-            </label>
-            <input
-              id="set-scheme-len"
-              type="number"
-              min={minLength}
-              max={maxLength}
-              value={schemeDraft.totalLength}
-              onChange={(e) => setSchemeDraft({ ...schemeDraft, totalLength: Number(e.target.value) })}
-              className="ergo-input block w-32 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </div>
-          <div className="space-y-1">
-            <label
-              htmlFor="set-scheme-owner"
-              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-            >
-              {L('归属', 'Owner', '所有者')}
-            </label>
-            <select
-              id="set-scheme-owner"
-              value={schemeDraft.ownerGroupId}
-              onChange={(e) => setSchemeDraft({ ...schemeDraft, ownerGroupId: e.target.value })}
-              disabled={!canManageSchemes && schemeGroups.length === 0}
-              className="ergo-input block w-48 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              <option value="">
-                {L('全局（所有人可用）', 'Global (everyone)', 'グローバル（全員）')}
-              </option>
-              {schemeGroups.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {L('用户组', 'Group', 'グループ')}: {g.name}
-                </option>
-              ))}
-            </select>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <Boxes className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
+            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {L('码制档案', 'Code Schemes', 'コード形式')}
+            </h2>
           </div>
           <button
             type="button"
-            onClick={() => void applyScheme()}
-            disabled={schemeBusy}
-            className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+            onClick={onNavigateToSchemes}
+            className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
           >
-            {schemeBusy
-              ? t('loading')
-              : L(
-                  noActiveScheme ? '创建首条码制' : '新建码制',
-                  noActiveScheme ? 'Create first format' : 'Create format',
-                  noActiveScheme ? '最初の形式を作成' : '形式を作成'
-                )}
+            {L('前往码制管理', 'Open code scheme manager', 'コード形式管理へ')}
           </button>
         </div>
-
-        {schemes.length > 0 && (
-          <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-700">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
-                <tr>
-                  <th className="px-3 py-2 font-medium">ID</th>
-                  <th className="px-3 py-2 font-medium">{L('前缀', 'Prefix', 'プレフィックス')}</th>
-                  <th className="px-3 py-2 font-medium">{L('总长度', 'Length', '桁数')}</th>
-                  <th className="px-3 py-2 font-medium">{L('状态', 'Status', 'ステータス')}</th>
-                  <th className="px-3 py-2 font-medium">{L('归属', 'Owner', '所有者')}</th>
-                  <th className="px-3 py-2 font-medium">{L('创建时间', 'Created', '作成日時')}</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {schemes.map((s) => (
-                  <tr key={s.id}>
-                    <td className="px-3 py-2 font-mono text-slate-500 dark:text-slate-400">{s.id}</td>
-                    <td className="px-3 py-2 font-mono font-semibold text-slate-900 dark:text-slate-100">
-                      {s.prefix}
-                    </td>
-                    <td className="px-3 py-2 font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                      {s.totalLength}
-                    </td>
-                    <td className="px-3 py-2">
-                      <span
-                        className={`rounded px-2 py-0.5 text-[10px] font-medium ${
-                          s.status === 'active'
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
-                            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400'
-                        }`}
-                      >
-                        {s.status === 'active'
-                          ? L('生效中', 'Active', '有効')
-                          : L('已停用（仅停止生成，仍可验）', 'Inactive (no new codes, still valid)', '停止（新規発行なし、検証可）')}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2">
-                      <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                        {s.ownerGroupId
-                          ? `${L('组', 'Group', 'グループ')}: ${schemeGroups.find((g) => g.id === s.ownerGroupId)?.name ?? s.ownerGroupId}`
-                          : L('全局', 'Global', 'グローバル')}
-                      </span>
-                    </td>
-                    <td className="px-3 py-2 text-slate-400">
-                      {s.createdAt ? new Date(s.createdAt).toLocaleString() : '-'}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+          {L(
+            '码制的新建、禁用 / 启用、删除、搜索与分页已迁移到独立的「码制管理」页。已发码的码制只能禁用、不能删除，以保证历史防伪码始终可验。',
+            'Creating, disabling, deleting, searching and paginating code schemes now live on the dedicated Code Schemes page. A scheme that issued codes can only be disabled, never deleted, so every issued code stays verifiable.',
+            'コード形式の作成・無効化・削除・検索・ページングは専用の「コード形式管理」ページに移行しました。発行済みの形式は削除できず無効化のみ可能です。'
+          )}
+        </p>
+        <div className="grid gap-3 sm:grid-cols-3">
+          {[
+            { label: L('已登记码制', 'Registered', '登録済み'), value: String(schemes.length) },
+            { label: L('生效中', 'Active', '有効'), value: String(schemes.filter((s) => s.status === 'active').length) },
+            { label: L('已禁用', 'Disabled', '無効'), value: String(schemes.filter((s) => s.status === 'disabled').length) },
+          ].map((x) => (
+            <div key={x.label} className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-800/50">
+              <div className="text-[11px] text-slate-500 dark:text-slate-400">{x.label}</div>
+              <div className="mt-1 font-mono text-lg font-semibold text-slate-900 dark:text-slate-100">{x.value}</div>
+            </div>
+          ))}
+        </div>
+        {schemes.filter((s) => s.status === 'active').length === 0 && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
+            {L(
+              '当前没有生效中的码制：生成防伪码与批量导入会被拒绝（409）。请到「码制管理」创建或启用一条。',
+              'No active code format: generation and batch import are rejected (409). Create or enable one in Code Schemes.',
+              '有効な形式がありません。コード生成と一括インポートは拒否されます。「コード形式管理」で作成または有効化してください。'
+            )}
           </div>
         )}
       </section>
