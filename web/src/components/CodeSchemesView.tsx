@@ -11,6 +11,7 @@ interface RegistryResponse {
   groups?: CodeSchemeGroup[];
   groupID?: string;
   canManageAll?: boolean;
+  canCreate?: boolean;
   minLength?: number;
   maxLength?: number;
 }
@@ -32,6 +33,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
   const [groups, setGroups] = useState<CodeSchemeGroup[]>([]);
   const [groupID, setGroupID] = useState('');
   const [canManageAll, setCanManageAll] = useState(false);
+  const [canCreate, setCanCreate] = useState(false);
   const [minLength, setMinLength] = useState(8);
   const [maxLength, setMaxLength] = useState(20);
   const [loading, setLoading] = useState(true);
@@ -44,7 +46,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
   const [pageSize, setPageSize] = useState(20);
   const [page, setPage] = useState(1);
 
-  const [draft, setDraft] = useState({ prefix: '', totalLength: 16, ownerGroupId: '' });
+  const [draft, setDraft] = useState({ prefix: '', totalLength: 16 });
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -54,11 +56,9 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
       setGroups(res.groups ?? []);
       setGroupID(res.groupID ?? '');
       setCanManageAll(res.canManageAll ?? false);
+      setCanCreate(res.canCreate ?? (res.canManageAll ?? false));
       setMinLength(res.minLength ?? 8);
       setMaxLength(res.maxLength ?? 20);
-      if (!res.canManageAll && res.groupID) {
-        setDraft((d) => ({ ...d, ownerGroupId: res.groupID ?? '' }));
-      }
     } catch (err: any) {
       toast.error(err.message);
     } finally {
@@ -70,13 +70,13 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
     void load();
   }, [load]);
 
-  const ownerOptions = useMemo(() => {
-    if (canManageAll) {
-      return [{ id: '', name: L('全局（所有人可用）', 'Global (everyone)', 'グローバル（全員）') }, ...groups];
-    }
-    const own = groups.filter((g) => g.id === groupID);
-    return own.length > 0 ? own : [{ id: groupID, name: groupID }];
-  }, [canManageAll, groups, groupID, lang]);
+  // The new scheme's destination is decided by the server from the caller's
+  // role: a super admin creates GLOBAL schemes only, an operator creates for
+  // their own group and the row is bound to their account. So the create form
+  // has no owner picker — it just states where the new scheme will land.
+  const ownerLabel = canManageAll
+    ? L('全局（对所有人生效）', 'Global (applies to everyone)', 'グローバル（全員に適用）')
+    : L('本组 · 自动绑定到你的账号', 'Own group · bound to your account', '自グループ・あなたのアカウントに紐付け');
 
   const ownerName = (id?: string) =>
     id ? groups.find((g) => g.id === id)?.name ?? id : L('全局', 'Global', 'グローバル');
@@ -120,10 +120,9 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
         body: {
           prefix: draft.prefix.trim(),
           totalLength: Number(draft.totalLength),
-          ownerGroupId: draft.ownerGroupId,
         },
       });
-      setDraft({ prefix: '', totalLength: 16, ownerGroupId: canManageAll ? '' : groupID });
+      setDraft({ prefix: '', totalLength: 16 });
       toast.success(L('码制已创建', 'Code scheme created', 'コード形式を作成しました'));
       await load();
     } catch (err: any) {
@@ -236,72 +235,82 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
         <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
           {L('新建码制', 'Create a scheme', '新しい形式を作成')}
         </h2>
-        <div className="flex flex-wrap items-end gap-3">
-          <div className="space-y-1">
-            <label htmlFor="scheme-prefix" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-              {L('前缀', 'Prefix', 'プレフィックス')}
-            </label>
-            <input
-              id="scheme-prefix"
-              type="text"
-              maxLength={4}
-              placeholder={L('如 SN / WX', 'e.g. SN / WX', '例: SN / WX')}
-              value={draft.prefix}
-              onChange={(e) => setDraft({ ...draft, prefix: e.target.value.toUpperCase() })}
-              className="ergo-input block w-32 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm uppercase dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </div>
-          <div className="space-y-1">
-            <label htmlFor="scheme-length" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-              {L('总长度', 'Total length', '総桁数')} ({minLength}–{maxLength})
-            </label>
-            <input
-              id="scheme-length"
-              type="number"
-              min={minLength}
-              max={maxLength}
-              value={draft.totalLength}
-              onChange={(e) => setDraft({ ...draft, totalLength: Number(e.target.value) })}
-              className="ergo-input block w-32 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            />
-          </div>
-          <div className="space-y-1">
-            <label htmlFor="scheme-owner" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-              {L('归属', 'Owner', '所有者')}
-            </label>
-            <select
-              id="scheme-owner"
-              value={draft.ownerGroupId}
-              onChange={(e) => setDraft({ ...draft, ownerGroupId: e.target.value })}
-              disabled={!canManageAll}
-              className="ergo-input block w-52 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:opacity-60 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-            >
-              {ownerOptions.map((g) => (
-                <option key={g.id || 'global'} value={g.id}>
-                  {g.id ? `${L('用户组', 'Group', 'グループ')}: ${g.name}` : g.name}
-                </option>
-              ))}
-            </select>
-          </div>
-          <button
-            id="scheme-create"
-            type="button"
-            onClick={() => void createScheme()}
-            disabled={busy || !draft.prefix.trim()}
-            className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            {stats.total === 0
-              ? L('创建首条码制', 'Create first scheme', '最初の形式を作成')
-              : L('新建码制', 'Create scheme', '形式を作成')}
-          </button>
-        </div>
-        {!canManageAll && (
-          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+        {canCreate ? (
+          <>
+            <div className="flex flex-wrap items-end gap-3">
+              <div className="space-y-1">
+                <label htmlFor="scheme-prefix" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {L('前缀', 'Prefix', 'プレフィックス')}
+                </label>
+                <input
+                  id="scheme-prefix"
+                  type="text"
+                  maxLength={4}
+                  placeholder={L('如 SN / WX', 'e.g. SN / WX', '例: SN / WX')}
+                  value={draft.prefix}
+                  onChange={(e) => setDraft({ ...draft, prefix: e.target.value.toUpperCase() })}
+                  className="ergo-input block w-32 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm uppercase dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+              <div className="space-y-1">
+                <label htmlFor="scheme-length" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {L('总长度', 'Total length', '総桁数')} ({minLength}–{maxLength})
+                </label>
+                <input
+                  id="scheme-length"
+                  type="number"
+                  min={minLength}
+                  max={maxLength}
+                  value={draft.totalLength}
+                  onChange={(e) => setDraft({ ...draft, totalLength: Number(e.target.value) })}
+                  className="ergo-input block w-32 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+              </div>
+              <div className="space-y-1">
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {L('归属', 'Owner', '所有者')}
+                </span>
+                <span
+                  id="scheme-owner"
+                  className="block w-56 truncate rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-400"
+                  title={ownerLabel}
+                >
+                  {ownerLabel}
+                </span>
+              </div>
+              <button
+                id="scheme-create"
+                type="button"
+                onClick={() => void createScheme()}
+                disabled={busy || !draft.prefix.trim()}
+                className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                {stats.total === 0
+                  ? L('创建首条码制', 'Create first scheme', '最初の形式を作成')
+                  : L('新建码制', 'Create scheme', '形式を作成')}
+              </button>
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+              {canManageAll
+                ? L(
+                    '你作为超级管理员只创建全局码制（对所有人生效）；各组的私有码制由该组的操作员自行创建，但你可管理全部。',
+                    'As a super admin you create GLOBAL schemes (they apply to everyone); group members create their own group schemes, but you can manage all of them.',
+                    'スーパー管理者として作成できるのはグローバル形式（全員に適用）のみ。各グループの形式は該当オペレーターが作成しますが、すべて管理できます。'
+                  )
+                : L(
+                    '你只能为本用户组创建码制，新码制会自动绑定到你的账号：同组其它成员看不到也用它生码，只有你能管理。全局码制由超级管理员创建。',
+                    'You can only create schemes for your own group, and each new one is bound to your account: other members of the group cannot see it or generate under it — only you can manage it. Global schemes are created by a super admin.',
+                    '作成できるのは自グループの形式のみで、新規形式はあなたのアカウントに自動紐付けられます。同グループの他のメンバーは閲覧・生成できず、管理もあなたのみ可能です。グローバル形式はスーパー管理者が作成します。'
+                  )}
+            </p>
+          </>
+        ) : (
+          <p className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs leading-relaxed text-slate-500 dark:border-slate-700 dark:bg-slate-800/40 dark:text-slate-400">
             {L(
-              '你只能创建 / 管理所属用户组的码制；全局码制仅超级管理员可管理。',
-              'You can only create and manage schemes for your own group; global schemes are super-admin only.',
-              '自グループの形式のみ作成・管理できます。グローバル形式はスーパー管理者のみです。'
+              '你的角色没有创建码制的权限（需要 operator 或更高）。可在下方查看你有权使用的码制。',
+              'Your role cannot create schemes (operator or higher required). You can review the schemes you are allowed to use below.',
+              'あなたのロールには形式作成権限がありません（operator 以上が必要）。下方で利用可能な形式を確認できます。'
             )}
           </p>
         )}
@@ -456,9 +465,10 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {visible.map((s) => {
-                  const locked = !canManageAll && !s.ownerGroupId;
+                  const canManage = s.canManage ?? canManageAll;
                   const issued = s.issuedCount ?? 0;
-                  const canDelete = !locked && issued === 0;
+                  const canDelete = canManage && issued === 0;
+                  const isPrivate = !!s.ownerGroupId && !!s.ownerUserId;
                   return (
                     <tr key={s.id} data-scheme-id={s.id}>
                       <td className="px-3 py-2 font-mono text-slate-500 dark:text-slate-400">{s.id}</td>
@@ -470,8 +480,28 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                       </td>
                       <td className="px-3 py-2">{statusBadge(s.status)}</td>
                       <td className="px-3 py-2">
-                        <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                          {ownerName(s.ownerGroupId)}
+                        <span className="inline-flex flex-col gap-0.5">
+                          <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                            {ownerName(s.ownerGroupId)}
+                          </span>
+                          {isPrivate && (
+                            <span
+                              className="rounded bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
+                              title={L('私有：仅创建者可见可用', 'Private: visible to creator only', 'プライベート：作成者のみ')}
+                            >
+                              {L(`私有 · ${s.ownerUserId}`, `Private · ${s.ownerUserId}`, `プライベート · ${s.ownerUserId}`)}
+                            </span>
+                          )}
+                          {!isPrivate && !s.ownerGroupId && (
+                            <span className="rounded bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
+                              {L('全员可用', 'Everyone', '全員利用可')}
+                            </span>
+                          )}
+                          {!isPrivate && s.ownerGroupId && (
+                            <span className="rounded bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
+                              {L('组内公共', 'Group shared', 'グループ共有')}
+                            </span>
+                          )}
                         </span>
                       </td>
                       <td className="px-3 py-2 font-mono tabular-nums" data-issued-count={issued}>
@@ -487,7 +517,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                             <button
                               type="button"
                               data-action="enable"
-                              disabled={busy || locked}
+                              disabled={busy || !canManage}
                               onClick={() => void changeStatus(s, 'active')}
                               className="rounded border border-emerald-300 px-2 py-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-40 dark:border-emerald-800 dark:text-emerald-300"
                             >
@@ -498,7 +528,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                             <button
                               type="button"
                               data-action="disable"
-                              disabled={busy || locked}
+                              disabled={busy || !canManage}
                               onClick={() => void changeStatus(s, 'disabled')}
                               className="rounded border border-amber-300 px-2 py-1 text-[10px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:border-amber-800 dark:text-amber-300"
                             >
@@ -509,7 +539,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                             <button
                               type="button"
                               data-action="retire"
-                              disabled={busy || locked}
+                              disabled={busy || !canManage}
                               onClick={() => void changeStatus(s, 'retired')}
                               className="rounded border border-slate-300 px-2 py-1 text-[10px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"
                             >
@@ -542,8 +572,8 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                               data-action="delete"
                               disabled={!canDelete}
                               title={
-                                locked
-                                  ? L('仅超级管理员可管理全局码制', 'Super admin only for global schemes', 'グローバル形式はスーパー管理者のみ')
+                                !canManage
+                                  ? L('你没有该码制的管理权限', 'You cannot manage this scheme', 'この形式の管理権限がありません')
                                   : issued > 0
                                     ? L('已发码，只能禁用不能删除', 'Issued codes: disable instead of deleting', '発行済みのため無効化のみ')
                                     : L('删除未使用的码制', 'Delete unused scheme', '未使用の形式を削除')

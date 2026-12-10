@@ -121,16 +121,17 @@ func TestAvailableCodeSchemesOwnerScoping(t *testing.T) {
 
 	cases := []struct {
 		group string
+		user  string
 		want  []string
 	}{
-		{"", []string{"GL"}},
-		{"grp-1", []string{"GL", "G1"}},
-		{"grp-2", []string{"GL", "G2"}},
-		{"grp-unknown", []string{"GL"}},
+		{"", "", []string{"GL"}},
+		{"grp-1", "u1", []string{"GL", "G1"}},
+		{"grp-2", "u2", []string{"GL", "G2"}},
+		{"grp-unknown", "u3", []string{"GL"}},
 	}
 	for _, tc := range cases {
 		got := []string{}
-		for _, s := range cfg.AvailableCodeSchemes(tc.group) {
+		for _, s := range cfg.AvailableCodeSchemes(tc.group, tc.user) {
 			got = append(got, s.Prefix)
 		}
 		if len(got) != len(tc.want) {
@@ -144,6 +145,54 @@ func TestAvailableCodeSchemesOwnerScoping(t *testing.T) {
 	}
 	if len(cfg.CodeSchemes) != 4 {
 		t.Fatal("full registry must keep retired and all groups' schemes for verification")
+	}
+}
+
+// Creator isolation is the strictest layer of the visibility model. A scheme
+// bound to a specific user (OwnerUserID set) is visible ONLY to its creator,
+// to the group's public rows, and to global rows — never to other members of
+// the same group. This is what prevents one operator from seeing or re-using
+// another operator's private format inside a shared group.
+func TestAvailableCodeSchemesCreatorIsolation(t *testing.T) {
+	cfg := Config{CodeSchemes: []CodeScheme{
+		{ID: "fmt-g", Prefix: "GL", TotalLength: 12, Status: "active"},                                               // global
+		{ID: "fmt-pub", Prefix: "GP", TotalLength: 13, Status: "active", OwnerGroupID: "grp-1"},                      // group public
+		{ID: "fmt-a", Prefix: "AA", TotalLength: 10, Status: "active", OwnerGroupID: "grp-1", OwnerUserID: "alice"},  // alice's private
+		{ID: "fmt-b", Prefix: "BB", TotalLength: 11, Status: "active", OwnerGroupID: "grp-1", OwnerUserID: "bob"},    // bob's private
+		{ID: "fmt-x", Prefix: "XX", TotalLength: 12, Status: "active", OwnerGroupID: "grp-2", OwnerUserID: "carol"},  // other group
+		{ID: "fmt-d", Prefix: "DD", TotalLength: 9, Status: "disabled", OwnerGroupID: "grp-1", OwnerUserID: "alice"}, // alice disabled
+	}}
+
+	cases := []struct {
+		name  string
+		group string
+		user  string
+		want  []string
+	}{
+		{"global only user has no group", "", "nobody", []string{"GL"}},
+		{"alice sees global + group public + her private", "grp-1", "alice", []string{"GL", "GP", "AA"}},
+		{"bob sees global + group public + his private, NOT alice's", "grp-1", "bob", []string{"GL", "GP", "BB"}},
+		{"carol in grp-2 sees only global", "grp-2", "carol", []string{"GL", "XX"}},
+		{"a stranger in grp-1 sees only global + group public", "grp-1", "eve", []string{"GL", "GP"}},
+	}
+	for _, tc := range cases {
+		got := []string{}
+		for _, s := range cfg.AvailableCodeSchemes(tc.group, tc.user) {
+			got = append(got, s.Prefix)
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("%s: got %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	}
+	// The full registry must stay intact for verification — creator scoping
+	// only filters the generation view, it never mutates the store.
+	if len(cfg.CodeSchemes) != 6 {
+		t.Fatalf("registry mutated: have %d schemes", len(cfg.CodeSchemes))
 	}
 }
 

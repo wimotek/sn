@@ -150,8 +150,10 @@ export interface SKU {
 
 /** An append-only entry in the code-format registry. Retired entries stay
  *  verifiable forever. Several active schemes may coexist: one global plus one
- *  per user group. `ownerGroupId` empty means global; generation lets a caller
- *  pick from the schemes available to their group. */
+ *  per (group, creator). `ownerGroupId` empty means global. `ownerUserId`
+ *  empty means the scheme is shared by its whole group (or global); set means
+ *  it is private to its creator — other members of the group never see it.
+ *  Generation lets a caller pick from the schemes available to them. */
 export interface CodeScheme {
   id: string;
   prefix: string;
@@ -159,12 +161,16 @@ export interface CodeScheme {
   /** active: issues codes; disabled: admin-frozen, re-enableable; retired: terminal. */
   status: 'active' | 'disabled' | 'retired';
   ownerGroupId?: string;
+  /** Creator-bound row: empty = group-public (or global), set = private to creator. */
+  ownerUserId?: string;
   createdBy?: string;
   createdAt: string;
   updatedAt?: string;
   updatedBy?: string;
   /** Live count of codes issued under this scheme; API-derived, never persisted. */
   issuedCount?: number;
+  /** Caller-specific write permission on this row (API-derived per request). */
+  canManage?: boolean;
 }
 
 /** A user group available as a code-scheme owner (quota tier). */

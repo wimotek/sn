@@ -275,11 +275,11 @@ func (s *Server) withStoreResult(ctx context.Context, query string, args ...any)
 // ---------- Code-format registry API ----------
 
 func (s *Server) handleGetCodeSchemes(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
-	cfg := s.cfgMgr.Get()
-	available := cfg.AvailableCodeSchemes(u.GroupID)
+	available, allViews := s.codeSchemeViews(u)
+	isAdmin := u.Role == "super_admin" || u.hasPermission("*")
 	var defaultOut any
 	if len(available) > 0 {
-		defaultOut = available[0]
+		defaultOut = available[0].CodeScheme
 	}
 	// Group list lets an admin create a scheme owned by a specific group.
 	groups := []UserGroup{}
@@ -297,52 +297,28 @@ func (s *Server) handleGetCodeSchemes(w http.ResponseWriter, r *http.Request, u 
 		}
 		return nil
 	})
-	// Live issuance counts drive both the management list and the delete guard.
-	// New rows carry scheme_id; legacy rows (empty scheme_id) are attributed by
-	// prefix only when such rows actually exist, keeping the common case O(1).
-	counts := s.schemeIssuedCounts()
-	var legacyRows int
-	_ = s.withStore(func(db *sql.DB) error {
-		return db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE scheme_id = ''`).Scan(&legacyRows)
-	})
-	views := make([]codeSchemeView, 0, len(cfg.CodeSchemes))
-	viewByID := map[string]codeSchemeView{}
-	for _, sc := range cfg.CodeSchemes {
-		n := counts[sc.ID]
-		if legacyRows > 0 {
-			if exact, err := s.schemeIssuedCount(sc.ID, sc.Prefix); err == nil {
-				n = exact
-			}
-		}
-		v := codeSchemeView{CodeScheme: sc, IssuedCount: n}
-		views = append(views, v)
-		viewByID[sc.ID] = v
-	}
-	availableViews := make([]codeSchemeView, 0, len(available))
-	for _, sc := range available {
-		if v, ok := viewByID[sc.ID]; ok {
-			availableViews = append(availableViews, v)
-		}
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"scheme":        defaultOut,     // legacy field: first scheme available to caller
-		"schemes":       availableViews, // active schemes the caller may generate under
-		"allSchemes":    views,          // full registry incl. disabled/retired/other groups
+		"scheme":        defaultOut, // legacy field: first scheme available to caller
+		"schemes":       available,  // active schemes the caller may generate under
+		"allSchemes":    allViews,   // registry the caller is allowed to see (admin: full)
 		"groupID":       u.GroupID,
 		"groups":        groups,
-		"canManageAll":  u.Role == "super_admin" || u.hasPermission("*"),
+		"canManageAll":  isAdmin,
+		"canCreate":     u.hasPermission("schemes:write"),
 		"minLength":     sncrypto.MinTotalLength,
 		"maxLength":     sncrypto.MaxTotalLength,
 		"serialMaxNote": "GS1 AI(21) serial stays within 1..20 CSET 82 characters.",
 	})
 }
 
-// handleCreateCodeScheme appends a new active format for an owner (global or a
-// user group) instead of editing in place, so codes already issued under any
-// prefix/length stay verifiable. Within one owner only the latest scheme is
-// active: creating a new one retires that owner's previous active entry, while
-// leaving every other owner's active scheme untouched. This is what enables
-// multiple code schemes to coexist across groups.
+// handleCreateCodeScheme appends a new active format instead of editing in
+// place, so codes already issued under any prefix/length stay verifiable.
+// A super admin creates GLOBAL schemes only; a member creates for their own
+// group, and the new scheme is bound to the creator (OwnerUserID) so other
+// members of the group never see it. Within one (group, creator) bucket only
+// the latest scheme is active: creating a new one retires that bucket's
+// previous active entry, leaving every other bucket untouched — this is what
+// lets schemes coexist across groups and members.
 func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	var req struct {
 		Prefix       string `json:"prefix"`
@@ -360,33 +336,34 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	owner := strings.TrimSpace(req.OwnerGroupID)
 	isAdmin := u.Role == "super_admin" || u.hasPermission("*")
-	if owner == "" {
+	var owner, ownerUser string
+	if isAdmin {
 		// A global scheme affects everyone: only a super admin may create one.
-		if !isAdmin {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin can create a global code scheme"})
-			return
-		}
+		// Super admins create GLOBAL schemes only — per-group schemes belong
+		// to the group's own members.
+		owner = ""
+		ownerUser = ""
 	} else {
-		if !s.groupExists(owner) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown user group"})
+		// Members create for their own group only, bound to themselves, so
+		// other members of the group never see the scheme.
+		if u.GroupID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Your account has no user group"})
 			return
 		}
-		// Operators may only create a scheme for their own group.
-		if !isAdmin && owner != u.GroupID {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "You can only create a code scheme for your own group"})
-			return
-		}
+		owner = u.GroupID
+		ownerUser = u.UserID
 	}
 
 	cfg := s.cfgMgr.Get()
-	// Reject a duplicate live prefix within the same owner. Disabled rows count
-	// as live too: re-enabling one later would collide with the new active row.
-	// Different owners may reuse a prefix — verification resolves by
-	// prefix+length across all schemes regardless of ownership.
+	// Reject a duplicate live prefix within the same (group, creator) bucket.
+	// Disabled rows count as live too: re-enabling one later would collide
+	// with the new active row. Different buckets may reuse a prefix —
+	// verification resolves by prefix+length across all schemes regardless of
+	// ownership.
 	for _, existing := range cfg.CodeSchemes {
 		if existing.Status != "retired" && existing.OwnerGroupID == owner &&
+			existing.OwnerUserID == ownerUser &&
 			existing.Prefix == prefix && existing.TotalLength == req.TotalLength {
 			writeJSON(w, http.StatusOK, map[string]any{"scheme": existing, "unchanged": true})
 			return
@@ -412,12 +389,14 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 		TotalLength:  req.TotalLength,
 		Status:       "active",
 		OwnerGroupID: owner,
+		OwnerUserID:  ownerUser,
 		CreatedAt:    now,
 		CreatedBy:    u.Username,
 	}
 	err := s.cfgMgr.Update(func(c *config.Config) {
 		for i := range c.CodeSchemes {
-			if c.CodeSchemes[i].Status == "active" && c.CodeSchemes[i].OwnerGroupID == owner {
+			if c.CodeSchemes[i].Status == "active" && c.CodeSchemes[i].OwnerGroupID == owner &&
+				c.CodeSchemes[i].OwnerUserID == ownerUser {
 				c.CodeSchemes[i].Status = "retired"
 			}
 		}
@@ -433,18 +412,21 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 	}
 	s.writeAudit(r, u, "code_schemes.create", newEntry.ID, "success",
 		fmt.Sprintf("Active format for %s -> prefix %s / %d chars (previous formats remain verifiable)", ownerLabel, prefix, req.TotalLength))
+	availViews, allViews := s.codeSchemeViews(u)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"scheme":     newEntry,
-		"schemes":    s.cfgMgr.Get().AvailableCodeSchemes(u.GroupID),
-		"allSchemes": s.cfgMgr.Get().CodeSchemes,
+		"schemes":    availViews,
+		"allSchemes": allViews,
 	})
 }
 
 // codeSchemeView is the console's management projection. IssuedCount is
 // derived from the database on read and NEVER persisted into config.json.
+// CanManage is the caller-specific write permission on this row.
 type codeSchemeView struct {
 	config.CodeScheme
-	IssuedCount int `json:"issuedCount"`
+	IssuedCount int  `json:"issuedCount"`
+	CanManage   bool `json:"canManage"`
 }
 
 // schemeIssuedCounts returns per-scheme counts for rows written by this build.
@@ -482,14 +464,24 @@ func (s *Server) schemeIssuedCount(id, prefix string) (int, error) {
 	return n, err
 }
 
-// canManageScheme enforces ownership on every write. Global schemes affect
-// every account, so only a super admin may touch them; operators are limited
-// to schemes owned by their own group.
-func (s *Server) canManageScheme(u *AuthedRequest, ownerGroupID string) bool {
+// canManageScheme enforces ownership on every write:
+//   - a super admin manages everything (they govern every organization);
+//   - otherwise the caller must belong to the owning group AND hold
+//     schemes:write AND be either the scheme's creator (creator-bound rows)
+//     or any member (group-public rows, including legacy entries).
+//
+// Global schemes (ownerGroupID == "") are therefore super-admin only.
+func (s *Server) canManageScheme(u *AuthedRequest, ownerGroupID, ownerUserID string) bool {
 	if u.Role == "super_admin" || u.hasPermission("*") {
 		return true
 	}
-	return ownerGroupID != "" && ownerGroupID == u.GroupID && u.hasPermission("schemes:write")
+	if ownerGroupID == "" || ownerGroupID != u.GroupID {
+		return false
+	}
+	if !u.hasPermission("schemes:write") {
+		return false
+	}
+	return ownerUserID == "" || ownerUserID == u.UserID
 }
 
 func (s *Server) findCodeScheme(id string) (config.CodeScheme, bool) {
@@ -501,10 +493,63 @@ func (s *Server) findCodeScheme(id string) (config.CodeScheme, bool) {
 	return config.CodeScheme{}, false
 }
 
+// codeSchemeViews builds the two console projections a caller may see:
+//   - available: the active schemes the caller is allowed to GENERATE under;
+//   - all: the full registry the caller is allowed to SEE (management list).
+//
+// A super admin sees everything; everyone else sees global schemes plus their
+// own group's schemes, but NEVER schemes created by other members of the same
+// group. Counts and per-row canManage are derived here so every mutation
+// endpoint (create/patch/delete) returns exactly the same shape the list
+// endpoint does — no raw-registry leak.
+func (s *Server) codeSchemeViews(u *AuthedRequest) (available, all []codeSchemeView) {
+	cfg := s.cfgMgr.Get()
+	avail := cfg.AvailableCodeSchemes(u.GroupID, u.UserID)
+	isAdmin := u.Role == "super_admin" || u.hasPermission("*")
+	counts := s.schemeIssuedCounts()
+	var legacyRows int
+	_ = s.withStore(func(db *sql.DB) error {
+		return db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE scheme_id = ''`).Scan(&legacyRows)
+	})
+	all = make([]codeSchemeView, 0, len(cfg.CodeSchemes))
+	for _, sc := range cfg.CodeSchemes {
+		if !isAdmin {
+			if sc.OwnerGroupID != "" && sc.OwnerGroupID != u.GroupID {
+				continue
+			}
+			if sc.OwnerUserID != "" && sc.OwnerUserID != u.UserID && sc.OwnerGroupID != "" {
+				continue
+			}
+		}
+		n := counts[sc.ID]
+		if legacyRows > 0 {
+			if exact, err := s.schemeIssuedCount(sc.ID, sc.Prefix); err == nil {
+				n = exact
+			}
+		}
+		all = append(all, codeSchemeView{
+			CodeScheme:  sc,
+			IssuedCount: n,
+			CanManage:   s.canManageScheme(u, sc.OwnerGroupID, sc.OwnerUserID),
+		})
+	}
+	available = make([]codeSchemeView, 0, len(avail))
+	for _, sc := range avail {
+		for _, v := range all {
+			if v.ID == sc.ID {
+				available = append(available, v)
+				break
+			}
+		}
+	}
+	return available, all
+}
+
 // handlePatchCodeScheme moves a scheme along its lifecycle. Re-enabling a
-// scheme retires the owner's current active row first, preserving the
-// "one active per owner" invariant that normalizeSchemes rechecks on startup.
-// retired is terminal; all three states remain verifiable.
+// scheme retires the SAME (group, creator) bucket's current active row first,
+// preserving the "one active per bucket" invariant that normalizeSchemes
+// rechecks on startup. retired is terminal; all three states remain
+// verifiable.
 func (s *Server) handlePatchCodeScheme(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	var req struct {
@@ -524,7 +569,7 @@ func (s *Server) handlePatchCodeScheme(w http.ResponseWriter, r *http.Request, u
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "code scheme not found"})
 		return
 	}
-	if !s.canManageScheme(u, target.OwnerGroupID) {
+	if !s.canManageScheme(u, target.OwnerGroupID, target.OwnerUserID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You cannot manage this code scheme"})
 		return
 	}
@@ -547,7 +592,8 @@ func (s *Server) handlePatchCodeScheme(w http.ResponseWriter, r *http.Request, u
 				c.CodeSchemes[i].UpdatedAt = now
 				c.CodeSchemes[i].UpdatedBy = u.Username
 			} else if status == "active" && c.CodeSchemes[i].Status == "active" &&
-				c.CodeSchemes[i].OwnerGroupID == target.OwnerGroupID {
+				c.CodeSchemes[i].OwnerGroupID == target.OwnerGroupID &&
+				c.CodeSchemes[i].OwnerUserID == target.OwnerUserID {
 				c.CodeSchemes[i].Status = "retired"
 				c.CodeSchemes[i].UpdatedAt = now
 				c.CodeSchemes[i].UpdatedBy = u.Username
@@ -561,10 +607,11 @@ func (s *Server) handlePatchCodeScheme(w http.ResponseWriter, r *http.Request, u
 	updated, _ := s.findCodeScheme(id)
 	s.writeAudit(r, u, "code_schemes.status", id, "success",
 		fmt.Sprintf("Scheme %s (%s) status %s -> %s", id, target.Prefix, target.Status, status))
+	availViews, allViews := s.codeSchemeViews(u)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"scheme":     updated,
-		"schemes":    s.cfgMgr.Get().AvailableCodeSchemes(u.GroupID),
-		"allSchemes": s.cfgMgr.Get().CodeSchemes,
+		"schemes":    availViews,
+		"allSchemes": allViews,
 	})
 }
 
@@ -580,7 +627,7 @@ func (s *Server) handleDeleteCodeScheme(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "code scheme not found"})
 		return
 	}
-	if !s.canManageScheme(u, target.OwnerGroupID) {
+	if !s.canManageScheme(u, target.OwnerGroupID, target.OwnerUserID) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You cannot manage this code scheme"})
 		return
 	}
@@ -614,9 +661,10 @@ func (s *Server) handleDeleteCodeScheme(w http.ResponseWriter, r *http.Request, 
 	}
 	s.writeAudit(r, u, "code_schemes.delete", id, "success",
 		fmt.Sprintf("Deleted unused scheme %s (%s / %d chars, owner %q)", id, target.Prefix, target.TotalLength, target.OwnerGroupID))
+	availViews, allViews := s.codeSchemeViews(u)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"deleted":    id,
-		"schemes":    s.cfgMgr.Get().AvailableCodeSchemes(u.GroupID),
-		"allSchemes": s.cfgMgr.Get().CodeSchemes,
+		"schemes":    availViews,
+		"allSchemes": allViews,
 	})
 }

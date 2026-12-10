@@ -72,15 +72,23 @@ type OAuthConfig struct {
 // issued stays verifiable regardless of its scheme's current status.
 //
 // OwnerGroupID scopes the scheme: "" means global (usable by everyone), any
-// other value is a user-group id (usable only by that group's members).
-// Several active schemes may coexist — one global plus one per group — and
-// generation picks from the schemes available to the caller.
+// other value is a user-group id (an "organization").
+// OwnerUserID binds the scheme to its creator: within a group, a scheme with
+// a non-empty OwnerUserID is visible and usable ONLY by that creator — other
+// members of the same group never see it. Schemes with an empty OwnerUserID
+// (created by a super admin, or legacy pre-creator-binding entries) are
+// GROUP-PUBLIC: visible to every member of the owning group.
+// Active-scheme buckets are (group, creator): a group may hold one active
+// public scheme plus one active scheme per member, all coexisting.
+// Generation picks from the caller's available active schemes; verification
+// walks the WHOLE registry.
 type CodeScheme struct {
 	ID           string `json:"id"`
 	Prefix       string `json:"prefix"`
 	TotalLength  int    `json:"totalLength"`
 	Status       string `json:"status"` // active | disabled | retired
 	OwnerGroupID string `json:"ownerGroupId,omitempty"`
+	OwnerUserID  string `json:"ownerUserId,omitempty"`
 	CreatedAt    string `json:"createdAt"`
 	CreatedBy    string `json:"createdBy,omitempty"`
 	UpdatedAt    string `json:"updatedAt,omitempty"`
@@ -139,7 +147,8 @@ type Config struct {
 	// be physically deleted (their codes would become unverifiable); unused
 	// entries may be removed from the console. Verification walks ALL entries
 	// including disabled/retired ones; generation picks from the caller's
-	// available active schemes (global + own group).
+	// available active schemes (global + group-public + own, see
+	// AvailableCodeSchemes).
 	CodeSchemes        []CodeScheme `json:"codeSchemes"`
 	AliasLookupEnabled bool         `json:"aliasLookupEnabled"`
 	OAuth              OAuthConfig  `json:"oauth"`
@@ -147,17 +156,30 @@ type Config struct {
 }
 
 // AvailableCodeSchemes returns the active schemes a caller may generate under:
-// global entries (OwnerGroupID == "") plus entries owned by groupID. A caller
-// with no group sees only global schemes. Retired entries are deliberately
-// excluded — they remain verifiable via cryptoSchemes but cannot issue new codes.
-// Global entries come first so callers get a stable default across groups.
-func (c Config) AvailableCodeSchemes(groupID string) []CodeScheme {
+//   - global entries (OwnerGroupID == "") — visible to everyone;
+//   - entries owned by groupID with an empty OwnerUserID (group-public,
+//     including all legacy pre-creator-binding schemes);
+//   - entries owned by groupID and created by userID (the caller's own).
+//
+// A non-super-admin caller NEVER sees schemes created by other members of the
+// same group — that is the isolation boundary. A caller with no group sees
+// only global schemes. Retired entries are deliberately excluded — they remain
+// verifiable via cryptoSchemes but cannot issue new codes. Global entries come
+// first so callers get a stable default across groups.
+func (c Config) AvailableCodeSchemes(groupID, userID string) []CodeScheme {
 	out := []CodeScheme{}
 	for _, s := range c.CodeSchemes {
 		if s.Status != "active" {
 			continue
 		}
-		if s.OwnerGroupID == "" || (groupID != "" && s.OwnerGroupID == groupID) {
+		if s.OwnerGroupID == "" {
+			out = append(out, s)
+			continue
+		}
+		if groupID == "" || s.OwnerGroupID != groupID {
+			continue
+		}
+		if s.OwnerUserID == "" || s.OwnerUserID == userID {
 			out = append(out, s)
 		}
 	}
@@ -424,7 +446,8 @@ func normalizeSMTP(s SMTPConfig) SMTPConfig {
 }
 
 // normalizeSchemes enforces the registry invariants on every load and setup:
-//   - each OWNER (global "" or one user-group id) has at most one active row;
+//   - each (group, creator) BUCKET has at most one active row: a group holds
+//     one active public scheme (owner user "") plus one active per member;
 //   - disabled and retired rows are preserved for verification;
 //   - unknown statuses are repaired to retired.
 //
@@ -439,6 +462,8 @@ func normalizeSMTP(s SMTPConfig) SMTPConfig {
 // generate codes. An admin who deliberately disabled every row is respected.
 func normalizeSchemes(in []CodeScheme) []CodeScheme {
 	out := make([]CodeScheme, 0, len(in))
+	// One active scheme per (group, creator) bucket: a group holds one active
+	// public scheme (owner user "") plus one active per member.
 	activeByOwner := map[string]bool{}
 	anyActive, anyDisabled := false, false
 	for _, s := range in {
@@ -451,10 +476,11 @@ func normalizeSchemes(in []CodeScheme) []CodeScheme {
 			s.Status = "retired"
 		}
 		if s.Status == "active" {
-			if activeByOwner[s.OwnerGroupID] {
+			bucket := s.OwnerGroupID + "\x00" + s.OwnerUserID
+			if activeByOwner[bucket] {
 				s.Status = "retired"
 			} else {
-				activeByOwner[s.OwnerGroupID] = true
+				activeByOwner[bucket] = true
 				anyActive = true
 			}
 		}

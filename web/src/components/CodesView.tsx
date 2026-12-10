@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Boxes,
   CheckCircle2,
@@ -7,6 +7,7 @@ import {
   FileSpreadsheet,
   Plus,
   QrCode,
+  Search,
   ShieldAlert,
   Truck,
   Upload,
@@ -90,6 +91,27 @@ export function CodesView({
   const [codeSchemes, setCodeSchemes] = useState<CodeScheme[]>([]);
   const [selectedSchemeId, setSelectedSchemeId] = useState('');
   const selectedScheme = codeSchemes.find((s) => s.id === selectedSchemeId) ?? codeSchemes[0] ?? null;
+  // Live search over the scheme dropdown: with dozens of formats an operator
+  // cannot scroll a bare <select>, so a keyword filter (prefix / length /
+  // owner) narrows the options. The current selection is never hidden.
+  const [schemeQuery, setSchemeQuery] = useState('');
+  const schemeSearch = schemeQuery.trim().toUpperCase();
+  const filteredSchemes = useMemo(() => {
+    if (!schemeSearch) return codeSchemes;
+    const matched = codeSchemes.filter(
+      (sc) =>
+        sc.prefix.toUpperCase().includes(schemeSearch) ||
+        String(sc.totalLength).includes(schemeSearch) ||
+        (sc.ownerGroupId
+          ? 'GROUP'
+          : 'GLOBAL').includes(schemeSearch) ||
+        (sc.createdBy ?? '').toUpperCase().includes(schemeSearch)
+    );
+    if (selectedScheme && !matched.some((sc) => sc.id === selectedScheme.id)) {
+      matched.unshift(selectedScheme);
+    }
+    return matched;
+  }, [codeSchemes, schemeSearch, selectedScheme]);
   const [skuSaving, setSkuSaving] = useState(false);
   const [batchNo, setBatchNo] = useState(`B202612-${Math.floor(10 + Math.random() * 89)}`);
   const [origin, setOrigin] = useState('Hangzhou, CN');
@@ -665,37 +687,61 @@ export function CodesView({
           )}
 
           {/* Code-format picker: lists formats available to this account (global
-              + own group). Only one active format exists per owner; selecting a
-              different one only changes which owner's format issues this batch. */}
+              + own group's public formats + your own). A keyword search narrows
+              the options when there are many formats; the current selection is
+              always kept visible. Selecting another format only changes which
+              format issues this batch. */}
           {codeSchemes.length > 0 && selectedScheme ? (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
-              <Boxes className="h-3.5 w-3.5 shrink-0" />
-              <label htmlFor="gen-scheme" className="font-medium">
-                {lang === 'zh-CN' ? '码制' : 'Format'}:
-              </label>
-              <select
-                id="gen-scheme"
-                value={selectedScheme.id}
-                onChange={(e) => setSelectedSchemeId(e.target.value)}
-                className="rounded border border-emerald-300 bg-white px-2 py-0.5 font-mono text-xs text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200"
-              >
-                {codeSchemes.map((sc) => (
-                  <option key={sc.id} value={sc.id}>
-                    {sc.prefix} · {sc.totalLength} 位{sc.ownerGroupId ? ' · 本组' : ' · 全局'}
-                  </option>
-                ))}
-              </select>
-              <span className="font-mono">
-                {lang === 'zh-CN' ? '前缀' : 'prefix'} {selectedScheme.prefix}
-              </span>
-              <span className="font-mono">
-                {lang === 'zh-CN' ? `总长 ${selectedScheme.totalLength} 位` : `${selectedScheme.totalLength} chars`}
-              </span>
-              <span className="text-emerald-600 dark:text-emerald-400/80">
-                {lang === 'zh-CN'
-                  ? '（末 2 位为校验位；新增码制到「系统设置 → 码制档案」）'
-                  : '(last 2 = check digits; add formats in Settings → Code Format Registry)'}
-              </span>
+            <div className="space-y-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <Boxes className="h-3.5 w-3.5 shrink-0" />
+                <label htmlFor="gen-scheme" className="font-medium">
+                  {lang === 'zh-CN' ? '码制' : 'Format'}:
+                </label>
+                <select
+                  id="gen-scheme"
+                  value={selectedScheme.id}
+                  onChange={(e) => setSelectedSchemeId(e.target.value)}
+                  className="max-w-[280px] rounded border border-emerald-300 bg-white px-2 py-0.5 font-mono text-xs text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200"
+                >
+                  {filteredSchemes.map((sc) => (
+                    <option key={sc.id} value={sc.id}>
+                      {sc.prefix} · {sc.totalLength} 位{sc.ownerGroupId ? ' · 本组' : ' · 全局'}
+                    </option>
+                  ))}
+                </select>
+                {filteredSchemes.length !== codeSchemes.length && (
+                  <span className="font-mono text-emerald-600 dark:text-emerald-400/80">
+                    {lang === 'zh-CN'
+                      ? `${filteredSchemes.length}/${codeSchemes.length} 个`
+                      : `${filteredSchemes.length}/${codeSchemes.length}`}
+                  </span>
+                )}
+                <span className="font-mono">
+                  {lang === 'zh-CN' ? '前缀' : 'prefix'} {selectedScheme.prefix}
+                </span>
+                <span className="font-mono">
+                  {lang === 'zh-CN' ? `总长 ${selectedScheme.totalLength} 位` : `${selectedScheme.totalLength} chars`}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-emerald-500" />
+                  <input
+                    id="gen-scheme-search"
+                    type="text"
+                    value={schemeQuery}
+                    onChange={(e) => setSchemeQuery(e.target.value)}
+                    placeholder={lang === 'zh-CN' ? '搜索码制：前缀 / 长度 / 全局·本组' : 'Search formats: prefix / length / global·group'}
+                    className="w-64 rounded border border-emerald-300 bg-white py-0.5 pl-7 pr-2 text-xs text-emerald-900 placeholder:text-emerald-500/70 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200"
+                  />
+                </div>
+                <span className="text-emerald-600 dark:text-emerald-400/80">
+                  {lang === 'zh-CN'
+                    ? '（末 2 位为校验位；新建码制到「码制管理」）'
+                    : '(last 2 = check digits; add formats in Code Schemes)'}
+                </span>
+              </div>
             </div>
           ) : (
             <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs leading-relaxed text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
@@ -703,8 +749,8 @@ export function CodesView({
                 {lang === 'zh-CN' ? '尚未配置码制，无法生成防伪码。' : 'No code format configured — generation is disabled.'}
               </span>
               {lang === 'zh-CN'
-                ? '请在「系统设置 → 码制档案（自定义前缀 / 8–20 位）」创建首条码制（前缀 1–4 位 + 总长度 8–20 位）后再提交。'
-                : 'Create the first format in Settings → Code Format Registry (prefix 1–4 chars + total length 8–20) before submitting.'}
+                ? '请在「码制管理」创建首条码制（前缀 1–4 位 + 总长度 8–20 位）后再提交。'
+                : 'Create the first format in Code Schemes (prefix 1–4 chars + total length 8–20) before submitting.'}
             </div>
           )}
 
