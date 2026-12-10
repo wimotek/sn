@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -257,23 +258,69 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// setupDBRequest accepts the DSN form sent by the Setup Wizard (the single
+// source of truth) plus the raw structured fields so the local mock server
+// at the workspace root — which stores its own settings — keeps working.
+type setupDBRequest struct {
+	Driver string `json:"driver"`
+	DSN    string `json:"dsn"`
+	// Structured MySQL fields (mirrored by the wizard for compatibility).
+	DBHost     string `json:"dbHost"`
+	DBPort     string `json:"dbPort"`
+	DBName     string `json:"dbName"`
+	DBUser     string `json:"dbUser"`
+	DBPass     string `json:"dbPass"`
+	SQLitePath string `json:"sqlitePath"`
+}
+
+// resolveDSN derives the connection DSN from the request payload.
+func (r setupDBRequest) resolveDSN() string {
+	if dsn := strings.TrimSpace(r.DSN); dsn != "" {
+		return dsn
+	}
+	if strings.EqualFold(r.Driver, "sqlite3") {
+		if p := strings.TrimSpace(r.SQLitePath); p != "" {
+			return p
+		}
+		return ""
+	}
+	if strings.EqualFold(r.Driver, "mysql") && r.DBHost != "" {
+		port := strings.TrimSpace(r.DBPort)
+		if port == "" {
+			port = "3306"
+		}
+		user := strings.TrimSpace(r.DBUser)
+		if user == "" {
+			user = "sn_user"
+		}
+		name := strings.TrimSpace(r.DBName)
+		if name == "" {
+			name = "sn_prod"
+		}
+		return fmt.Sprintf("%s:%s@tcp(%s:%s)/%s", user, r.DBPass, r.DBHost, port, name)
+	}
+	return ""
+}
+
 func (s *Server) handleTestDB(w http.ResponseWriter, r *http.Request) {
 	if s.cfgMgr.IsInitialized() {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "already initialized"})
 		return
 	}
-	var req struct {
-		Driver string `json:"driver"`
-		DSN    string `json:"dsn"`
-	}
+	var req setupDBRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
 		return
 	}
-	if req.Driver == "sqlite3" && req.DSN == "" {
-		req.DSN = filepath.Join(s.cfgMgr.DataDir(), "sn.db")
+	dsn := req.resolveDSN()
+	if req.Driver == "sqlite3" && dsn == "" {
+		dsn = filepath.Join(s.cfgMgr.DataDir(), "sn.db")
 	}
-	testStore, err := db.Open(req.Driver, req.DSN)
+	if dsn == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "no database target provided"})
+		return
+	}
+	testStore, err := db.Open(req.Driver, dsn)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -324,12 +371,20 @@ func (s *Server) handleCompleteSetup(w http.ResponseWriter, r *http.Request) {
 		SiteName      string `json:"siteName"`
 		IssuerURL     string `json:"issuerUrl"`
 		DBDriver      string `json:"dbDriver"`
-		DBDSN         string `json:"dbDsn"`
+		DBDSN         string `json:"dsn"`
+		DBDSNLegacy   string `json:"dbDsn"` // legacy field name, kept for compatibility
 		CacheMode     string `json:"cacheMode"`
 		RedisURL      string `json:"redisUrl"`
 		AdminUsername string `json:"adminUsername"`
 		AdminEmail    string `json:"adminEmail"`
 		AdminPassword string `json:"adminPassword"`
+		// Structured fields (same semantics as setupDBRequest).
+		DBHost     string `json:"dbHost"`
+		DBPort     string `json:"dbPort"`
+		DBName     string `json:"dbName"`
+		DBUser     string `json:"dbUser"`
+		DBPass     string `json:"dbPass"`
+		SQLitePath string `json:"sqlitePath"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -347,10 +402,27 @@ func (s *Server) handleCompleteSetup(w http.ResponseWriter, r *http.Request) {
 		next.IssuerURL = strings.TrimRight(req.IssuerURL, "/")
 	}
 	next.DBDriver = req.DBDriver
-	if req.DBDriver == "sqlite3" && req.DBDSN == "" {
+	// Resolve the DSN: explicit field wins, otherwise fall back to the
+	// structured host/port/db/user/pass fields the wizard also sends.
+	dbDsn := strings.TrimSpace(req.DBDSN)
+	if dbDsn == "" {
+		dbDsn = strings.TrimSpace(req.DBDSNLegacy)
+	}
+	if dbDsn == "" {
+		dbDsn = setupDBRequest{
+			Driver: req.DBDriver, DSN: "",
+			DBHost: req.DBHost, DBPort: req.DBPort, DBName: req.DBName,
+			DBUser: req.DBUser, DBPass: req.DBPass, SQLitePath: req.SQLitePath,
+		}.resolveDSN()
+	}
+	if req.DBDriver == "sqlite3" && dbDsn == "" {
 		next.DBDSN = filepath.Join(s.cfgMgr.DataDir(), "sn.db")
-	} else if req.DBDSN != "" {
-		next.DBDSN = req.DBDSN
+	} else if dbDsn != "" {
+		next.DBDSN = dbDsn
+	}
+	if next.DBDSN == "" && req.DBDriver != "sqlite3" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "database target is required for " + req.DBDriver})
+		return
 	}
 	next.CacheMode = req.CacheMode
 	next.RedisURL = req.RedisURL

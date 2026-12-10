@@ -9,6 +9,7 @@ import (
 
 func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	var totalCodes, activeCodes, unactivatedCodes, revokedCodes, totalBatches, totalScans int
+	var totalSkus, activeSkus, totalEpcisEvents int
 	var riskFlaggedCodes int
 	outcomeCounts := map[string]int{
 		"FIRST_GENUINE": 0, "REPEAT_SCAN": 0, "UNACTIVATED": 0,
@@ -48,6 +49,9 @@ func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request, u 
 		_ = db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE status='revoked'`).Scan(&revokedCodes)
 		_ = db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE risk_flagged=1`).Scan(&riskFlaggedCodes)
 		_ = db.QueryRow(`SELECT COUNT(*) FROM batches`).Scan(&totalBatches)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM skus`).Scan(&totalSkus)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM skus WHERE status='active'`).Scan(&activeSkus)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM epcis_events`).Scan(&totalEpcisEvents)
 
 		rows, err := db.Query(`SELECT outcome, country, city, scanned_at FROM scan_logs ORDER BY scanned_at DESC`)
 		if err != nil {
@@ -173,6 +177,8 @@ func (s *Server) handleDashboardStats(w http.ResponseWriter, r *http.Request, u 
 			"totalBatches": totalBatches, "totalScans": totalScans,
 			"forgedIntercepted":  outcomeCounts["FORGED"] + outcomeCounts["RATE_LIMITED"],
 			"openHighRiskAlerts": openHighRisk, "riskFlaggedCodes": riskFlaggedCodes,
+			"totalSkus": totalSkus, "activeSkus": activeSkus,
+			"totalEpcisEvents": totalEpcisEvents,
 		},
 		"outcomeCounts": outcomeCounts,
 		"trend":         trend,

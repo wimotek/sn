@@ -17,7 +17,7 @@ export function SetupWizard({ lang, onComplete }: SetupWizardProps) {
 
   // Step 1: Database
   const [dbDriver, setDbDriver] = useState<'sqlite3' | 'mysql'>('sqlite3');
-  const [sqlitePath, setSqlitePath] = useState('/data/sn.db');
+  const [sqlitePath, setSqlitePath] = useState('');
   const [dbHost, setDbHost] = useState('127.0.0.1');
   const [dbPort, setDbPort] = useState('3306');
   const [dbName, setDbName] = useState('sn_prod');
@@ -41,6 +41,23 @@ export function SetupWizard({ lang, onComplete }: SetupWizardProps) {
   const [formError, setFormError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  // Build the DSN the backend actually consumes (go-sql-driver "user:pass@tcp(host:port)/dbname"
+  // format for MySQL, raw file path for SQLite). Empty string means "let the backend use its
+  // own default" (SQLite: <data-dir>/sn.db). The wizard sends structured fields too so the
+  // local mock server keeps working; the production Go backend prefers the DSN when present.
+  const buildDsn = (password: string): string => {
+    if (dbDriver === 'sqlite3') {
+      // 留空 → 不传 dsn，后端回退到 SN_DATA_DIR/sn.db（避免把默认值当真实路径）。
+      return sqlitePath.trim();
+    }
+    const host = dbHost.trim() || '127.0.0.1';
+    const port = dbPort.trim() || '3306';
+    const user = encodeURIComponent(dbUser.trim() || 'sn_user');
+    const pass = encodeURIComponent(password);
+    const name = encodeURIComponent(dbName.trim() || 'sn_prod');
+    return `${user}:${pass}@tcp(${host}:${port})/${name}`;
+  };
+
   const handleTestDb = async () => {
     setFormError(null);
     try {
@@ -48,12 +65,12 @@ export function SetupWizard({ lang, onComplete }: SetupWizardProps) {
         method: 'POST',
         body: {
           driver: dbDriver,
+          dsn: buildDsn(''),
           sqlitePath,
           host: dbHost,
           port: Number(dbPort),
           dbName,
           user: dbUser,
-          password: dbPass,
         },
       });
       setDbTested(res.ok !== false);
@@ -125,10 +142,13 @@ export function SetupWizard({ lang, onComplete }: SetupWizardProps) {
             siteName,
             issuerUrl,
             dbDriver,
+            dsn: buildDsn(dbPass),
             sqlitePath,
             dbHost,
-            dbPort: Number(dbPort),
+            dbPort,
             dbName,
+            dbUser,
+            dbPass,
             cacheMode,
             redisUrl,
             adminUsername,
@@ -252,6 +272,7 @@ export function SetupWizard({ lang, onComplete }: SetupWizardProps) {
                   type="text"
                   value={sqlitePath}
                   onChange={(e) => setSqlitePath(e.target.value)}
+                  placeholder={lang === 'zh-CN' ? '留空使用默认数据目录（SN_DATA_DIR/sn.db）' : 'Empty = default data dir (SN_DATA_DIR/sn.db)'}
                   className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>

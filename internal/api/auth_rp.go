@@ -381,6 +381,12 @@ func (s *Server) ssoConfig() config.OAuthConfig {
 }
 
 func (s *Server) ssoLogoutURL(ctx context.Context, r *http.Request, cfg config.OAuthConfig) string {
+	// Mirror the /login sso_disabled guard: when Unified SSO is switched off
+	// there is no IdP session to terminate, so we must not emit an external
+	// logout URL — the SPA would navigate the browser to the IdP domain.
+	if !cfg.WimotekEnabled {
+		return ""
+	}
 	p, err := auth.DiscoverOIDC(ctx, cfg.IssuerURL)
 	if err != nil {
 		return ""

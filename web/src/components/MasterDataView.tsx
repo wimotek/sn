@@ -382,11 +382,19 @@ function optionLabel(
   return lang === 'zh-CN' ? found.zh : lang === 'ja-JP' ? found.ja : found.en;
 }
 
-export function MasterDataView({ lang }: { lang: Language }) {
+export function MasterDataView({
+  lang,
+  initialTab,
+  onInitialTabConsumed,
+}: {
+  lang: Language;
+  initialTab?: Tab;
+  onInitialTabConsumed?: () => void;
+}) {
   const toast = useToast();
   const c = COPY[lang] ?? COPY['zh-CN'];
 
-  const [tab, setTab] = useState<Tab>('dealers');
+  const [tab, setTab] = useState<Tab>(initialTab ?? 'dealers');
   const [dealers, setDealers] = useState<Dealer[]>([]);
   const [policies, setPolicies] = useState<WarrantyPolicy[]>([]);
   const [loading, setLoading] = useState(true);
@@ -408,6 +416,15 @@ export function MasterDataView({ lang }: { lang: Language }) {
   const [dealerRegion, setDealerRegion] = useState('CN / Shanghai');
   const [dealerChannel, setDealerChannel] = useState('distributor');
   const [dealerSubmitting, setDealerSubmitting] = useState(false);
+
+  // Drill-down from the Dashboard four-layer model: the SKU tab is selected
+  // on mount; clear the focus so later re-mounts don't stick to it.
+  useEffect(() => {
+    if (initialTab) {
+      onInitialTabConsumed?.();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const [showPolicyForm, setShowPolicyForm] = useState(false);
   const [policyName, setPolicyName] = useState('');

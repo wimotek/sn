@@ -8,7 +8,7 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import { Database, Globe2, HardDrive, RefreshCw, ShieldAlert } from 'lucide-react';
+import { Activity, Database, Globe2, HardDrive, Layers, Package, QrCode, RefreshCw, ShieldAlert } from 'lucide-react';
 import type { Language, RiskAlert, ScanLogRecord } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
@@ -25,6 +25,9 @@ interface DashboardData {
     forgedIntercepted: number;
     openHighRiskAlerts: number;
     riskFlaggedCodes: number;
+    totalSkus: number;
+    activeSkus: number;
+    totalEpcisEvents: number;
   };
   outcomeCounts: Record<string, number>;
   trend: Array<{ date: string; genuine: number; repeat: number; blocked: number }>;
@@ -172,6 +175,97 @@ export function DashboardView({
               ? `受影响防伪码 ${data.summary.riskFlaggedCodes} 枚`
               : `${data.summary.riskFlaggedCodes} flagged serial codes`}
           </div>
+        </div>
+      </div>
+
+      {/* 四层数据模型 · 实时结构面板 */}
+      <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="mb-4 flex items-center gap-2">
+          <Layers className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {lang === 'zh-CN' ? '数据模型 · 四层结构' : 'Data Model · Four-Layer Structure'}
+          </h2>
+        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          {/* L1 SKU */}
+          <button
+            type="button"
+            onClick={() => onNavigate('masterdata:skus')}
+            className="group rounded-lg border border-slate-200 bg-slate-50/60 p-4 text-left transition-colors hover:border-blue-300 hover:bg-blue-50/40 dark:border-slate-700 dark:bg-slate-800/40 dark:hover:border-blue-700 dark:hover:bg-blue-950/30"
+          >
+            <div className="flex items-center gap-2">
+              <Package className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                {lang === 'zh-CN' ? 'SKU 级 · 产品主数据' : 'SKU · Product Master'}
+              </span>
+            </div>
+            <div className="mt-2 font-mono text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+              {data.summary.totalSkus.toLocaleString()}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              {lang === 'zh-CN' ? `生效 ${data.summary.activeSkus} · 版本化 · 关键字段不可变` : `${data.summary.activeSkus} active · versioned · immutable key fields`}
+            </div>
+          </button>
+
+          {/* L2 Batch */}
+          <button
+            type="button"
+            onClick={() => onNavigate('codes:batch')}
+            className="group rounded-lg border border-slate-200 bg-slate-50/60 p-4 text-left transition-colors hover:border-emerald-300 hover:bg-emerald-50/40 dark:border-slate-700 dark:bg-slate-800/40 dark:hover:border-emerald-700 dark:hover:bg-emerald-950/30"
+          >
+            <div className="flex items-center gap-2">
+              <Database className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                {lang === 'zh-CN' ? '批次 · 生产级' : 'Batch · Production'}
+              </span>
+            </div>
+            <div className="mt-2 font-mono text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+              {data.summary.totalBatches.toLocaleString()}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              {lang === 'zh-CN' ? '强引用 SKU · 产品字段快照' : 'Strong SKU ref · product snapshot'}
+            </div>
+          </button>
+
+          {/* L3 Code */}
+          <button
+            type="button"
+            onClick={() => onNavigate('codes:code')}
+            className="group rounded-lg border border-slate-200 bg-slate-50/60 p-4 text-left transition-colors hover:border-amber-300 hover:bg-amber-50/40 dark:border-slate-700 dark:bg-slate-800/40 dark:hover:border-amber-700 dark:hover:bg-amber-950/30"
+          >
+            <div className="flex items-center gap-2">
+              <QrCode className="h-4 w-4 text-amber-600 dark:text-amber-400" />
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                {lang === 'zh-CN' ? '单码 · 实例级' : 'Serial Code · Instance'}
+              </span>
+            </div>
+            <div className="mt-2 font-mono text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+              {data.summary.totalCodes.toLocaleString()}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              {lang === 'zh-CN' ? `生效 ${data.summary.activeCodes} · 继承 SKU 快照` : `${data.summary.activeCodes} active · inherits SKU snapshot`}
+            </div>
+          </button>
+
+          {/* L4 Event */}
+          <button
+            type="button"
+            onClick={() => onNavigate('codes:epcis')}
+            className="group rounded-lg border border-slate-200 bg-slate-50/60 p-4 text-left transition-colors hover:border-violet-300 hover:bg-violet-50/40 dark:border-slate-700 dark:bg-slate-800/40 dark:hover:border-violet-700 dark:hover:bg-violet-950/30"
+          >
+            <div className="flex items-center gap-2">
+              <Activity className="h-4 w-4 text-violet-600 dark:text-violet-400" />
+              <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                {lang === 'zh-CN' ? '事件流 · 追溯级' : 'Event Stream · Traceability'}
+              </span>
+            </div>
+            <div className="mt-2 font-mono text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
+              {data.summary.totalEpcisEvents.toLocaleString()}
+            </div>
+            <div className="mt-1 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+              {lang === 'zh-CN' ? `扫码 ${data.summary.totalScans} 次 · EPCIS 事件` : `${data.summary.totalScans} scans · EPCIS events`}
+            </div>
+          </button>
         </div>
       </div>
 

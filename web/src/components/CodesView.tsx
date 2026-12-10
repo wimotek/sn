@@ -36,7 +36,16 @@ interface CodeDetailResponse {
   scanLogs: ScanLogRecord[];
 }
 
-export function CodesView({ lang }: { lang: Language }) {
+export function CodesView({
+  lang,
+  initialFocus,
+  onFocusConsumed,
+}: {
+  lang: Language;
+  /** Drill-down focus from the Dashboard four-layer model panel. */
+  initialFocus?: 'batch' | 'code' | 'epcis' | null;
+  onFocusConsumed?: () => void;
+}) {
   const t = useT(lang);
   const toast = useToast();
 
@@ -231,6 +240,23 @@ export function CodesView({ lang }: { lang: Language }) {
     void loadCodes();
     void loadReference();
   }, [loadCodes, loadReference]);
+
+  // Drill-down from the Dashboard four-layer model: open the matching region
+  // once, then clear the focus so later data loads don't re-trigger it.
+  useEffect(() => {
+    if (!initialFocus || codes.length === 0 || batches.length === 0) return;
+    if (initialFocus === 'batch') {
+      setActivePanel('generate');
+    } else if (initialFocus === 'code') {
+      const latest = codes[codes.length - 1];
+      if (latest) void openDetail(latest.code);
+    } else if (initialFocus === 'epcis') {
+      const first = codes[0];
+      if (first) void openDetail(first.code);
+    }
+    onFocusConsumed?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialFocus, codes.length, batches.length]);
 
   const toggleSelect = (code: string) => {
     setSelected((prev) => {

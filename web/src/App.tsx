@@ -66,6 +66,10 @@ function AppInner() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [initialVerifyCode, setInitialVerifyCode] = useState<string | undefined>(undefined);
   const [ssoPending, setSsoPending] = useState<{ ticket: string; returnTo: string } | null>(null);
+  // Drill-down focus from the Dashboard four-layer model panel:
+  // 'skus' opens Master Data on the SKU tab, the rest focus a region of the
+  // Codes view (batch panel / code table / EPCIS event stream).
+  const [drillFocus, setDrillFocus] = useState<'skus' | 'batch' | 'code' | 'epcis' | null>(null);
 
   const t = useT(lang);
   const toast = useToast();
@@ -392,10 +396,26 @@ function AppInner() {
           <main className="flex-1 overflow-y-auto px-4 py-6 sm:px-6 lg:px-8">
             <div className="mx-auto max-w-[1280px]">
               {activeNav === 'dashboard' && (
-                <DashboardView lang={lang} onNavigate={(k) => setActiveNav(k as NavKey)} />
+                <DashboardView
+                  lang={lang}
+                  onNavigate={(k) => {
+                    if (k.startsWith('masterdata:')) {
+                      setDrillFocus(k === 'masterdata:skus' ? 'skus' : null);
+                      setActiveNav('masterdata');
+                    } else if (k.startsWith('codes:')) {
+                      const f = k.slice('codes:'.length) as 'batch' | 'code' | 'epcis';
+                      if (f === 'batch' || f === 'code' || f === 'epcis') setDrillFocus(f);
+                      else setDrillFocus(null);
+                      setActiveNav('codes');
+                    } else {
+                      setDrillFocus(null);
+                      setActiveNav(k as NavKey);
+                    }
+                  }}
+                />
               )}
-              {activeNav === 'codes' && <CodesView lang={lang} />}
-              {activeNav === 'masterdata' && <MasterDataView lang={lang} />}
+              {activeNav === 'codes' && <CodesView lang={lang} initialFocus={drillFocus === 'skus' ? null : drillFocus} onFocusConsumed={() => setDrillFocus(null)} />}
+              {activeNav === 'masterdata' && <MasterDataView lang={lang} initialTab={drillFocus === 'skus' ? 'skus' : undefined} onInitialTabConsumed={() => { if (drillFocus === 'skus') setDrillFocus(null); }} />}
               {activeNav === 'risk' && <RiskCenterView lang={lang} />}
               {activeNav === 'users' && (
                 <UsersView
