@@ -184,7 +184,13 @@ export function VerifyResultCard({ result, lang }: VerifyResultCardProps) {
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                <span>GTIN {result.product.gtin}</span>
+                {result.product.gtin ? (
+                  <span>GTIN {result.product.gtin}</span>
+                ) : (
+                  <span className="rounded bg-amber-50 px-1.5 py-0.5 font-sans font-normal text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
+                    {lang === 'zh-CN' ? '内部标识（无 GTIN）' : 'internal ID (no GTIN)'}
+                  </span>
+                )}
                 <span aria-hidden="true">·</span>
                 <span>Batch {result.product.batchNo}</span>
                 {result.product.origin && (

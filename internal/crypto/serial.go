@@ -30,6 +30,12 @@ var alphaMap = func() map[byte]int {
 
 var gs1Regex = regexp.MustCompile(`/01/(\d{8,14})/21/([A-Za-z0-9\-_]+)`)
 
+// internalLinkRegex matches the platform's own product link for
+// internal-identity products (no GS1 GTIN): /p/{skuCode}/{serial}. The SKU
+// code is the second-to-last segment, so the serial (last segment) is
+// captured unambiguously; the returned code has an empty GTIN.
+var internalLinkRegex = regexp.MustCompile(`/p/([^/]+)/([A-Za-z0-9\-_]+)$`)
+
 // Scheme describes one registered code format. It is deliberately independent
 // of config.CodeScheme so this package stays free of configuration concerns;
 // the API layer converts between the two.
@@ -205,11 +211,24 @@ func GenerateSingleCode(secretKey, batchSalt string, scheme Scheme) (code string
 	return FormatSerialCode(norm, scheme.Prefix), payload + ck, nil
 }
 
-// ExtractFromInput accepts a raw code or a GS1 Digital Link URL. For AI(21)
-// serials the scheme is inferred from the serial length; otherwise the code is
+// ExtractFromInput accepts a raw code, a GS1 Digital Link URL, or an
+// internal product link (/p/{skuCode}/{serial}). For AI(21) serials the
+// scheme is inferred from the serial length; otherwise the code is
 // matched against the registry by prefix and length.
 func ExtractFromInput(input string, schemes []Scheme) (code string, gtin string) {
 	trimmed := strings.TrimSpace(input)
+	if m := internalLinkRegex.FindStringSubmatch(trimmed); len(m) == 3 {
+		serial := NormalizeCode(m[2])
+		for _, s := range schemesLongestFirst(schemes) {
+			if len(s.Prefix)+len(serial) == s.TotalLength {
+				return FormatSerialCode(s.Prefix+serial, s.Prefix), ""
+			}
+		}
+		if len(schemes) > 0 {
+			return FormatSerialCode(schemes[0].Prefix+serial, schemes[0].Prefix), ""
+		}
+		return strings.ToUpper(serial), ""
+	}
 	if m := gs1Regex.FindStringSubmatch(trimmed); len(m) == 3 {
 		serial := NormalizeCode(m[2])
 		for _, s := range schemesLongestFirst(schemes) {

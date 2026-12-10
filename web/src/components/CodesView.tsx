@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Boxes,
   CheckCircle2,
+  Database,
   Download,
   FileSpreadsheet,
   Plus,
@@ -72,7 +73,9 @@ export function CodesView({
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
   // Expandable panels (normal card forms obey .ergo-input!)
-  const [activePanel, setActivePanel] = useState<'none' | 'generate' | 'import' | 'outbound'>('none');
+  const [activePanel, setActivePanel] = useState<'none' | 'generate' | 'batches' | 'import' | 'outbound'>('none');
+  // Batch rows whose code list is expanded (batch-list panel).
+  const [expandedBatchId, setExpandedBatchId] = useState<string | null>(null);
 
   // Generate Batch Form: product identity comes from one active SKU version,
   // never from free-text fields on the batch form.
@@ -267,7 +270,8 @@ export function CodesView({
   useEffect(() => {
     if (!initialFocus || codes.length === 0 || batches.length === 0) return;
     if (initialFocus === 'batch') {
-      setActivePanel('generate');
+      setActivePanel('batches');
+      setExpandedBatchId(batches[0]?.id ?? null);
     } else if (initialFocus === 'code') {
       const latest = codes[codes.length - 1];
       if (latest) void openDetail(latest.code);
@@ -581,6 +585,14 @@ export function CodesView({
           </button>
           <button
             type="button"
+            onClick={() => setActivePanel(activePanel === 'batches' ? 'none' : 'batches')}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <Database className="h-3.5 w-3.5" />
+            {lang === 'zh-CN' ? '批次清单' : 'Batch list'}
+          </button>
+          <button
+            type="button"
             onClick={() => setActivePanel(activePanel === 'import' ? 'none' : 'import')}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
           >
@@ -720,7 +732,16 @@ export function CodesView({
                   <div className="grid grid-cols-2 gap-x-4 gap-y-1">
                     <span>{lang === 'zh-CN' ? '产品名称' : 'Product'}: <b className="font-medium">{selectedSku.productName}</b></span>
                     <span>{lang === 'zh-CN' ? '品牌' : 'Brand'}: <b className="font-medium">{selectedSku.brand}</b></span>
-                    <span>GTIN: <b className="font-mono font-medium">{selectedSku.gtin}</b></span>
+                    <span>
+                      GTIN:{' '}
+                      {selectedSku.gtin ? (
+                        <b className="font-mono font-medium">{selectedSku.gtin}</b>
+                      ) : (
+                        <span className="rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[11px] font-normal text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
+                          {lang === 'zh-CN' ? '内部标识（无 GTIN）' : 'internal ID (no GTIN)'}
+                        </span>
+                      )}
+                    </span>
                     <span>{lang === 'zh-CN' ? '规格 / 分类' : 'Spec / Category'}: <b className="font-medium">{selectedSku.spec || '—'} / {selectedSku.category || '—'}</b></span>
                   </div>
                   <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
@@ -751,7 +772,7 @@ export function CodesView({
                     type="text"
                     value={skuDraft.gtin}
                     onChange={(e) => setSkuDraft({ ...skuDraft, gtin: e.target.value })}
-                    placeholder="GS1 GTIN (8-14 digits)"
+                    placeholder="GS1 GTIN, optional (8-14 digits)"
                     className="ergo-input rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                   <input
@@ -897,6 +918,140 @@ export function CodesView({
             </button>
           </div>
         </form>
+      )}
+
+      {/* Collapsible Panel: Batch list (production layer of the four-layer model) */}
+      {activePanel === 'batches' && (
+        <div className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {lang === 'zh-CN' ? '批次清单 · 生产级' : 'Batch List · Production Layer'}
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {lang === 'zh-CN'
+                  ? '每行一个批次（强引用 SKU · 产品字段快照）；点击行展开该批次的防伪码。'
+                  : 'One row per batch (strong SKU reference · product snapshot); click a row to expand its serial codes.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label={t('close')}
+              onClick={() => setActivePanel('none')}
+              className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="mt-4 overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-100 bg-slate-50/70 text-slate-500 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
+                  <th className="w-8 px-3 py-2.5" />
+                  <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '批次号' : 'Batch No'}</th>
+                  <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '产品（SKU 快照）' : 'Product (SKU snapshot)'}</th>
+                  <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? 'SKU 编码' : 'SKU Code'}</th>
+                  <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? 'GTIN' : 'GTIN'}</th>
+                  <th className="px-3 py-2.5 font-medium text-right">{lang === 'zh-CN' ? '码数（已激活）' : 'Codes (activated)'}</th>
+                  <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '生产 / 失效' : 'Mfg / Exp'}</th>
+                  <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '创建时间' : 'Created'}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                {batches.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
+                      {t('noData')}
+                    </td>
+                  </tr>
+                ) : (
+                  batches.map((b) => {
+                    const batchCodes = codes.filter((c) => c.batchNo === b.batchNo);
+                    const expanded = expandedBatchId === b.id;
+                    return (
+                      <React.Fragment key={b.id}>
+                        <tr
+                          onClick={() => setExpandedBatchId(expanded ? null : b.id)}
+                          className="cursor-pointer hover:bg-slate-50/70 dark:hover:bg-slate-800/40"
+                        >
+                          <td className="px-3 py-2.5 text-slate-400">
+                            {expanded ? '▾' : '▸'}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono font-medium text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                            {b.batchNo}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-700 dark:text-slate-300">
+                            {b.productName}
+                            <span className="ml-1 text-slate-400 dark:text-slate-500">{b.brand}</span>
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-slate-700 dark:text-slate-300">{b.sku}</td>
+                          <td className="px-3 py-2.5 font-mono text-slate-700 dark:text-slate-300">
+                            {b.gtin || (lang === 'zh-CN' ? '—（内部标识）' : '— (internal ID)')}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                            {b.totalCodes}
+                            <span className="text-slate-400 dark:text-slate-500">（{b.activatedCount}）</span>
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap text-slate-600 dark:text-slate-400">
+                            {b.mfgDate || '—'} / {b.expDate || '—'}
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap text-slate-600 dark:text-slate-400">
+                            {b.createdAt ? b.createdAt.slice(0, 10) : '—'}
+                          </td>
+                        </tr>
+                        {expanded && (
+                          <tr className="bg-slate-50/60 dark:bg-slate-900/40">
+                            <td colSpan={8} className="px-6 py-3">
+                              {batchCodes.length === 0 ? (
+                                <p className="text-xs text-slate-500">
+                                  {lang === 'zh-CN'
+                                    ? '该批次的码未包含在当前列表（受筛选影响），请在主列表中按批次号筛选。'
+                                    : 'This batch has no codes in the current list (filtered out); use the batch filter in the main list.'}
+                                </p>
+                              ) : (
+                                <ul className="space-y-1">
+                                  {batchCodes.map((c) => (
+                                    <li
+                                      key={c.code}
+                                      className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-700 dark:text-slate-300"
+                                    >
+                                      <code className="font-mono font-medium">{c.code}</code>
+                                      <span className="text-slate-500 dark:text-slate-400">
+                                        {c.status === 'active'
+                                          ? lang === 'zh-CN' ? '已激活' : 'active'
+                                          : c.status === 'revoked'
+                                            ? lang === 'zh-CN' ? '已作废' : 'revoked'
+                                            : lang === 'zh-CN' ? '未激活' : 'unactivated'}
+                                      </span>
+                                      <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+                                        {lang === 'zh-CN' ? `${c.scanCount} 次扫码` : `${c.scanCount} scans`}
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          void openDetail(c.code);
+                                        }}
+                                        className="font-medium text-blue-600 hover:underline dark:text-blue-400"
+                                      >
+                                        {lang === 'zh-CN' ? '详情' : 'Detail'}
+                                      </button>
+                                    </li>
+                                  ))}
+                                </ul>
+                              )}
+                            </td>
+                          </tr>
+                        )}
+                      </React.Fragment>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
       )}
 
       {/* Collapsible Panel: Batch outbound (whole batch -> one dealer) */}
@@ -1467,7 +1622,14 @@ export function CodesView({
                   {detail.record.code}
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  {detail.record.productName} · {detail.record.batchNo} · GTIN {detail.record.gtin}
+                  {detail.record.productName} · {detail.record.batchNo} ·{' '}
+                  {detail.record.gtin ? (
+                    <>GTIN {detail.record.gtin}</>
+                  ) : (
+                    <span className="rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[11px] text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
+                      {lang === 'zh-CN' ? '内部标识（无 GTIN）' : 'internal ID (no GTIN)'}
+                    </span>
+                  )}
                 </p>
               </div>
               <button
@@ -1502,7 +1664,13 @@ export function CodesView({
                   }}
                   className="mt-2.5 rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
                 >
-                  {lang === 'zh-CN' ? '复制 GS1 Digital Link' : 'Copy GS1 Link'}
+                  {lang === 'zh-CN'
+                    ? detail.record.gtin
+                      ? '复制 GS1 Digital Link'
+                      : '复制商品链接'
+                    : detail.record.gtin
+                      ? 'Copy GS1 Link'
+                      : 'Copy product link'}
                 </button>
               </div>
 

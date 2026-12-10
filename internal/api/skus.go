@@ -98,8 +98,12 @@ func (s *Server) handleCreateSku(w http.ResponseWriter, r *http.Request, u *Auth
 		return
 	}
 	rawGTIN := digitsOnly(req.GTIN)
-	if len(rawGTIN) < 8 || len(rawGTIN) > 14 {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "GTIN must be 8 to 14 digits"})
+	// GTIN is optional: products without a GS1-registered code (house brand,
+	// handmade, not yet in the GS1 system) fall back to the internal-identity
+	// channel — verification and the QR link then use the platform's own
+	// /p/{sku}/{serial} resolver instead of a GS1 Digital Link.
+	if rawGTIN != "" && (len(rawGTIN) < 8 || len(rawGTIN) > 14) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "GTIN must be 8 to 14 digits (or empty for internal-identity products)"})
 		return
 	}
 	name := strings.TrimSpace(req.ProductName)

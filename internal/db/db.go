@@ -219,6 +219,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			code VARCHAR(32) PRIMARY KEY,
 			serial VARCHAR(32) NOT NULL,
 			gtin VARCHAR(32) NOT NULL,
+			sku_code VARCHAR(64) NOT NULL DEFAULT '',
 			batch_id VARCHAR(64) NOT NULL,
 			batch_no VARCHAR(64) NOT NULL DEFAULT '',
 			product_name VARCHAR(255) NOT NULL DEFAULT '',
@@ -614,6 +615,7 @@ func (s *Store) migrateLegacySerialCodeColumns(ctx context.Context) error {
 		{name: "batch_no", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
 		{name: "product_name", definition: "VARCHAR(255) NOT NULL DEFAULT ''"},
 		{name: "brand", definition: "VARCHAR(128) NOT NULL DEFAULT ''"},
+		{name: "sku_code", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
 		{name: "parent_box_code", definition: "VARCHAR(128)"},
 		{name: "outbound_date", definition: "VARCHAR(32)"},
 		{name: "dealer_id", definition: "VARCHAR(64)"},
@@ -653,8 +655,9 @@ func (s *Store) migrateLegacySerialCodeColumns(ctx context.Context) error {
 		UPDATE serial_codes
 		SET batch_no = COALESCE(NULLIF(batch_no, ''), (SELECT b.batch_no FROM batches b WHERE b.id = serial_codes.batch_id), ''),
 		    product_name = COALESCE(NULLIF(product_name, ''), (SELECT b.product_name FROM batches b WHERE b.id = serial_codes.batch_id), ''),
-		    brand = COALESCE(NULLIF(brand, ''), (SELECT b.brand FROM batches b WHERE b.id = serial_codes.batch_id), '')
-		WHERE batch_no = '' OR product_name = '' OR brand = ''`)
+		    brand = COALESCE(NULLIF(brand, ''), (SELECT b.brand FROM batches b WHERE b.id = serial_codes.batch_id), ''),
+		    sku_code = COALESCE(NULLIF(sku_code, ''), (SELECT b.sku FROM batches b WHERE b.id = serial_codes.batch_id), '')
+		WHERE batch_no = '' OR product_name = '' OR brand = '' OR sku_code = ''`)
 	if err != nil {
 		return err
 	}

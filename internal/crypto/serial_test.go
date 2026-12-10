@@ -189,3 +189,19 @@ func TestResolveSerialAndGS1Extraction(t *testing.T) {
 		t.Fatalf("GS1 Digital Link extraction: code=%q want=%q gtin=%q", code, formatted, gtin)
 	}
 }
+
+func TestInternalProductLinkExtraction(t *testing.T) {
+	wx := Scheme{Prefix: "WX", TotalLength: 12}
+	_, serial, err := GenerateSingleCode("internal-key", "BATCH", wx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	formatted, ok := ResolveSerial(serial, "internal-key", []Scheme{wx})
+	if !ok {
+		t.Fatal("internal resolver could not reconstruct the official code")
+	}
+	code, gtin := ExtractFromInput("https://verify.example.com/p/SKU-INTERNAL-01/"+serial, []Scheme{wx})
+	if gtin != "" || code != formatted {
+		t.Fatalf("internal product link extraction: code=%q want=%q gtin=%q (want empty)", code, formatted, gtin)
+	}
+}

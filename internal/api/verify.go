@@ -58,14 +58,14 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 	var outboundDate, dealerID, dealerName, authorizedRegion, warrantyStart, warrantyEnd, policyID string
 	var riskFlag int
 	recErr := s.withStore(func(db *sql.DB) error {
-		return db.QueryRow(`SELECT code, serial, gtin, batch_id, batch_no, product_name, brand, status, scan_count,
+		return db.QueryRow(`SELECT code, serial, gtin, COALESCE(sku_code,''), batch_id, batch_no, product_name, brand, status, scan_count,
 			COALESCE(first_scan_at,''), COALESCE(first_scan_region,''), COALESCE(last_scan_at,''), COALESCE(last_scan_region,''),
 			distinct_regions_json, distinct_devices_json, risk_flagged, created_at,
 			COALESCE(activated_at,''), COALESCE(revoked_at,''), COALESCE(revoke_reason,''), COALESCE(parent_box_code,''),
 			COALESCE(outbound_date,''), COALESCE(dealer_id,''), COALESCE(dealer_name,''), COALESCE(authorized_region,''),
 			COALESCE(warranty_start,''), COALESCE(warranty_end,''), COALESCE(warranty_status,'pending'), COALESCE(warranty_months,0), COALESCE(policy_id,'')
 			FROM serial_codes WHERE code=?`, formatted).
-			Scan(&rec.Code, &rec.Serial, &rec.GTIN, &rec.BatchID, &rec.BatchNo, &rec.ProductName, &rec.Brand, &rec.Status, &rec.ScanCount,
+			Scan(&rec.Code, &rec.Serial, &rec.GTIN, &rec.SkuCode, &rec.BatchID, &rec.BatchNo, &rec.ProductName, &rec.Brand, &rec.Status, &rec.ScanCount,
 				&firstAt, &firstRegion, &lastAt, &lastRegion, &regionsJSON, &devicesJSON, &riskFlag, &rec.CreatedAt,
 				&activatedAt, &revokedAt, &revokeReason, &parentBox,
 				&outboundDate, &dealerID, &dealerName, &authorizedRegion, &warrantyStart, &warrantyEnd, &rec.WarrantyStatus, &rec.WarrantyMonths, &policyID)
@@ -205,7 +205,7 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 			"warrantyEnd": rec.WarrantyEnd, "warrantyStatus": rec.WarrantyStatus,
 			"policyId": rec.PolicyID, "policyName": policyName, "policyVersion": policyVersion,
 		}
-		gs1Link = cfg.IssuerURL + "/01/" + rec.GTIN + "/21/" + rec.Serial
+		gs1Link = buildProductLink(cfg.IssuerURL, rec.GTIN, rec.SkuCode, rec.Serial)
 		_ = s.withStore(func(db *sql.DB) error {
 			rows, err := db.Query(`SELECT id, event_type, code, gtin, batch_no, biz_step, disposition, read_point, biz_location, actor, event_time, COALESCE(note,'') FROM epcis_events WHERE code=? ORDER BY event_time ASC`, formatted)
 			if err != nil {

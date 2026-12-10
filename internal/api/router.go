@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -132,6 +133,7 @@ func (s *Server) Router() http.Handler {
 	// Public verification, GS1 Digital Link Resolver & MCP JSON-RPC 2.0
 	mux.HandleFunc("POST /api/verify", s.handleVerifyV2)
 	mux.HandleFunc("GET /01/{gtin}/21/{serial}", s.handleGS1Resolver)
+	mux.HandleFunc("GET /p/{skuCode}/{serial}", s.handleInternalResolver)
 	mux.HandleFunc("POST /api/mcp", s.handleMCP)
 
 	// Authentication & session. Local credentials stay intact; Unified SSO
@@ -500,6 +502,38 @@ func (s *Server) handleGS1Resolver(w http.ResponseWriter, r *http.Request) {
 		"linkset": []map[string]string{
 			{"rel": "gs1:certificationInfo", "href": s.cfgMgr.Get().IssuerURL + "/api/verify"},
 			{"rel": "gs1:traceability", "href": s.cfgMgr.Get().IssuerURL + "/api/epcis/" + formatted},
+		},
+	})
+}
+
+// handleInternalResolver is the product-link resolver for internal-identity
+// products (no GS1-registered GTIN). The URL carries the SKU code and the
+// serial; the SKU is verified against the code record so a tampered SKU is
+// reported instead of silently served.
+func (s *Server) handleInternalResolver(w http.ResponseWriter, r *http.Request) {
+	skuCode := r.PathValue("skuCode")
+	serial := r.PathValue("serial")
+	cfg := s.cfgMgr.Get()
+	formatted, valid := sncrypto.ResolveSerial(serial, cfg.CodeHMACKey, cryptoSchemes(cfg))
+
+	resolvedSku := ""
+	var found int
+	_ = s.withStore(func(db *sql.DB) error {
+		return db.QueryRow(`SELECT COALESCE(sku_code,''), COUNT(*) FROM serial_codes WHERE code=? AND COALESCE(sku_code,'')=?`, formatted, skuCode).
+			Scan(&resolvedSku, &found)
+	})
+	skuMatch := found > 0
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"sn:skuCode":    skuCode,
+		"sn:serial":     serial,
+		"sn:code":       formatted,
+		"validChecksum": valid,
+		"skuMatch":      skuMatch,
+		"identity":      "internal",
+		"linkset": []map[string]string{
+			{"rel": "sn:certificationInfo", "href": s.cfgMgr.Get().IssuerURL + "/api/verify"},
+			{"rel": "sn:traceability", "href": s.cfgMgr.Get().IssuerURL + "/api/epcis/" + formatted},
 		},
 	})
 }

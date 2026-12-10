@@ -28,6 +28,17 @@ var (
 	mdPolicyStartRules = map[string]bool{"outbound": true, "activation": true, "invoice": true}
 )
 
+// buildProductLink returns the product QR link for a code. With a GTIN the
+// canonical GS1 Digital Link (/01/{gtin}/21/{serial}) is used; products
+// without a GS1-registered GTIN fall back to the platform's own resolver
+// (/p/{skuCode}/{serial}) so verification keeps working end-to-end.
+func buildProductLink(issuer, gtin, skuCode, serial string) string {
+	if gtin != "" {
+		return issuer + "/01/" + gtin + "/21/" + serial
+	}
+	return issuer + "/p/" + skuCode + "/" + serial
+}
+
 func (s *Server) handleListDealers(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	dealers := []Dealer{}
 	err := s.withStore(func(db *sql.DB) error {
@@ -484,7 +495,7 @@ func (s *Server) handleListCodes(w http.ResponseWriter, r *http.Request, u *Auth
 			warrantyByBatch[b.ID] = b.WarrantyMonths
 		}
 
-		crows, err := db.Query(`SELECT code, serial, gtin, batch_id, batch_no, product_name, brand, status, scan_count,
+		crows, err := db.Query(`SELECT code, serial, gtin, COALESCE(sku_code,''), batch_id, batch_no, product_name, brand, status, scan_count,
 			COALESCE(first_scan_at,''), COALESCE(first_scan_region,''), COALESCE(last_scan_at,''), COALESCE(last_scan_region,''),
 			distinct_regions_json, distinct_devices_json, risk_flagged, created_at,
 			COALESCE(activated_at,''), COALESCE(revoked_at,''), COALESCE(revoke_reason,''), COALESCE(parent_box_code,''),
@@ -500,7 +511,7 @@ func (s *Server) handleListCodes(w http.ResponseWriter, r *http.Request, u *Auth
 			var firstAt, firstRegion, lastAt, lastRegion, activatedAt, revokedAt, revokeReason, parentBox, regionsJSON, devicesJSON string
 			var outboundDate, dealerID, dealerName, authorizedRegion, warrantyStart, warrantyEnd, policyID string
 			var riskFlag int
-			if err := crows.Scan(&rec.Code, &rec.Serial, &rec.GTIN, &rec.BatchID, &rec.BatchNo, &rec.ProductName, &rec.Brand, &rec.Status,
+			if err := crows.Scan(&rec.Code, &rec.Serial, &rec.GTIN, &rec.SkuCode, &rec.BatchID, &rec.BatchNo, &rec.ProductName, &rec.Brand, &rec.Status,
 				&rec.ScanCount, &firstAt, &firstRegion, &lastAt, &lastRegion, &regionsJSON, &devicesJSON, &riskFlag, &rec.CreatedAt,
 				&activatedAt, &revokedAt, &revokeReason, &parentBox,
 				&outboundDate, &dealerID, &dealerName, &authorizedRegion, &warrantyStart, &warrantyEnd, &rec.WarrantyStatus, &rec.WarrantyMonths, &policyID); err == nil {
@@ -674,15 +685,15 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 			}
 			parentBox := fmt.Sprintf("BOX-%s-%02d", batchNo, i/10+1)
 			rec := SerialCodeRecord{
-				Code: code, Serial: serial, GTIN: paddedGTIN, BatchID: batchID, BatchNo: batchNo,
+				Code: code, Serial: serial, GTIN: paddedGTIN, SkuCode: skuCode, BatchID: batchID, BatchNo: batchNo,
 				ProductName: productName, Brand: brand, Status: status,
 				ScanCount: 0, DistinctRegions: []string{}, DistinctDevices: []string{}, RiskFlagged: false,
 				CreatedAt: now, ActivatedAt: activatedAt, ParentBoxCode: &parentBox,
 				WarrantyMonths: req.WarrantyMonths, WarrantyStatus: "pending",
 			}
 			_, err = tx.ExecContext(r.Context(),
-				`INSERT INTO serial_codes (code, serial, gtin, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, parent_box_code, warranty_status, warranty_months, created_by) VALUES (?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,?,'pending',?,?)`,
-				code, serial, paddedGTIN, batchID, batchNo, productName, brand, status, now, activatedAt, parentBox, req.WarrantyMonths, u.Username)
+				`INSERT INTO serial_codes (code, serial, gtin, sku_code, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, parent_box_code, warranty_status, warranty_months, created_by) VALUES (?,?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,?,'pending',?,?)`,
+				code, serial, paddedGTIN, skuCode, batchID, batchNo, productName, brand, status, now, activatedAt, parentBox, req.WarrantyMonths, u.Username)
 			if err != nil {
 				return err
 			}
@@ -890,14 +901,14 @@ func (s *Server) handleCodeDetail(w http.ResponseWriter, r *http.Request, u *Aut
 		var firstAt, firstRegion, lastAt, lastRegion, activatedAt, revokedAt, revokeReason, parentBox, regionsJSON, devicesJSON string
 		var outboundDate, dealerID, dealerName, authorizedRegion, warrantyStart, warrantyEnd, policyID string
 		var riskFlag int
-		err := db.QueryRow(`SELECT code, serial, gtin, batch_id, batch_no, product_name, brand, status, scan_count,
+		err := db.QueryRow(`SELECT code, serial, gtin, COALESCE(sku_code,''), batch_id, batch_no, product_name, brand, status, scan_count,
 			COALESCE(first_scan_at,''), COALESCE(first_scan_region,''), COALESCE(last_scan_at,''), COALESCE(last_scan_region,''),
 			distinct_regions_json, distinct_devices_json, risk_flagged, created_at,
 			COALESCE(activated_at,''), COALESCE(revoked_at,''), COALESCE(revoke_reason,''), COALESCE(parent_box_code,''),
 			COALESCE(outbound_date,''), COALESCE(dealer_id,''), COALESCE(dealer_name,''), COALESCE(authorized_region,''),
 			COALESCE(warranty_start,''), COALESCE(warranty_end,''), COALESCE(warranty_status,'pending'), COALESCE(warranty_months,0), COALESCE(policy_id,'')
 			FROM serial_codes WHERE code=?`, code).
-			Scan(&rec.Code, &rec.Serial, &rec.GTIN, &rec.BatchID, &rec.BatchNo, &rec.ProductName, &rec.Brand, &rec.Status, &rec.ScanCount,
+			Scan(&rec.Code, &rec.Serial, &rec.GTIN, &rec.SkuCode, &rec.BatchID, &rec.BatchNo, &rec.ProductName, &rec.Brand, &rec.Status, &rec.ScanCount,
 				&firstAt, &firstRegion, &lastAt, &lastRegion, &regionsJSON, &devicesJSON, &riskFlag, &rec.CreatedAt,
 				&activatedAt, &revokedAt, &revokeReason, &parentBox,
 				&outboundDate, &dealerID, &dealerName, &authorizedRegion, &warrantyStart, &warrantyEnd, &rec.WarrantyStatus, &rec.WarrantyMonths, &policyID)
@@ -925,7 +936,7 @@ func (s *Server) handleCodeDetail(w http.ResponseWriter, r *http.Request, u *Aut
 		return
 	}
 	cfg := s.cfgMgr.Get()
-	gs1Link := cfg.IssuerURL + "/01/" + rec.GTIN + "/21/" + rec.Serial
+	gs1Link := buildProductLink(cfg.IssuerURL, rec.GTIN, rec.SkuCode, rec.Serial)
 
 	events := []EpcisEvent{}
 	scans := []ScanLogRecord{}
@@ -1033,7 +1044,7 @@ func (s *Server) handleExportCodes(w http.ResponseWriter, r *http.Request, u *Au
 
 	rows := []SerialCodeRecord{}
 	_ = s.withStore(func(db *sql.DB) error {
-		rrows, err := db.Query(`SELECT code, serial, gtin, batch_id, batch_no, product_name, brand, status, scan_count,
+		rrows, err := db.Query(`SELECT code, serial, gtin, COALESCE(sku_code,''), batch_id, batch_no, product_name, brand, status, scan_count,
 			COALESCE(first_scan_at,''), COALESCE(first_scan_region,''), distinct_regions_json, distinct_devices_json,
 			risk_flagged, created_at, COALESCE(outbound_date,''), COALESCE(dealer_id,''), COALESCE(dealer_name,''),
 			COALESCE(authorized_region,''), COALESCE(warranty_start,''), COALESCE(warranty_end,''), COALESCE(warranty_status,'pending'), COALESCE(warranty_months,0), COALESCE(policy_id,'')
@@ -1047,7 +1058,7 @@ func (s *Server) handleExportCodes(w http.ResponseWriter, r *http.Request, u *Au
 			var firstAt, firstRegion, regionsJSON, devicesJSON string
 			var outboundDate, dealerID, dealerName, authorizedRegion, warrantyStart, warrantyEnd, policyID string
 			var riskFlag int
-			if err := rrows.Scan(&rec.Code, &rec.Serial, &rec.GTIN, &rec.BatchID, &rec.BatchNo, &rec.ProductName, &rec.Brand, &rec.Status, &rec.ScanCount,
+			if err := rrows.Scan(&rec.Code, &rec.Serial, &rec.GTIN, &rec.SkuCode, &rec.BatchID, &rec.BatchNo, &rec.ProductName, &rec.Brand, &rec.Status, &rec.ScanCount,
 				&firstAt, &firstRegion, &regionsJSON, &devicesJSON, &riskFlag, &rec.CreatedAt,
 				&outboundDate, &dealerID, &dealerName, &authorizedRegion, &warrantyStart, &warrantyEnd, &rec.WarrantyStatus, &rec.WarrantyMonths, &policyID); err == nil {
 				rec.FirstScanAt, rec.FirstScanRegion = nullIfEmpty(firstAt), nullIfEmpty(firstRegion)
@@ -1265,8 +1276,8 @@ func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request, u *
 					activatedAt = &now
 				}
 				_, err = tx.ExecContext(r.Context(),
-					`INSERT INTO serial_codes (code, serial, gtin, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, warranty_status, warranty_months) VALUES (?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,'pending',?)`,
-					code, serial, row.GTIN, batchID, row.BatchNo, row.ProductName, row.Brand, status, now, activatedAt, row.WarrantyMonths)
+					`INSERT INTO serial_codes (code, serial, gtin, sku_code, batch_id, batch_no, product_name, brand, status, scan_count, distinct_regions_json, distinct_devices_json, risk_flagged, created_at, activated_at, warranty_status, warranty_months) VALUES (?,?,?,?,?,?,?,?,?,0,'[]','[]',0,?,?,'pending',?)`,
+					code, serial, row.GTIN, row.SKU, batchID, row.BatchNo, row.ProductName, row.Brand, status, now, activatedAt, row.WarrantyMonths)
 				if err != nil {
 					return err
 				}
@@ -1309,9 +1320,14 @@ func resolveImportSku(tx *sql.Tx, row importRow, actor, now string) (importRow, 
 		err = tx.QueryRow(`SELECT id, sku_code, gtin, product_name, brand, status FROM skus WHERE sku_code = ? ORDER BY version DESC LIMIT 1`, byCode).
 			Scan(&sku.ID, &sku.SkuCode, &sku.GTIN, &sku.ProductName, &sku.Brand, &sku.Status)
 		if err == sql.ErrNoRows {
-			gtin := row.GTIN
-			if len(digitsOnly(gtin)) < 8 {
-				gtin = "00000000000000"
+			rawGTIN := digitsOnly(row.GTIN)
+			switch {
+			case rawGTIN == "":
+				// Internal-identity product: no GS1 code, keep it empty.
+			case len(rawGTIN) >= 8 && len(rawGTIN) <= 14:
+				rawGTIN = padLeft(rawGTIN, 14, '0')
+			default:
+				return row, fmt.Sprintf("Batch %s: GTIN must be 8 to 14 digits (or empty for internal-identity products)", row.BatchNo)
 			}
 			name := row.ProductName
 			if name == "" {
@@ -1322,7 +1338,7 @@ func resolveImportSku(tx *sql.Tx, row importRow, actor, now string) (importRow, 
 				brand = "SN Verified"
 			}
 			sku = SKU{
-				ID: newID("sku"), SkuCode: byCode, GTIN: gtin, ProductName: name, Brand: brand,
+				ID: newID("sku"), SkuCode: byCode, GTIN: rawGTIN, ProductName: name, Brand: brand,
 				Version: 1, Status: "active", CreatedAt: now, CreatedBy: actor,
 			}
 			_, err = tx.Exec(`INSERT INTO skus (id, sku_code, gtin, product_name, brand, spec, category, version, status, note, created_at, created_by, updated_at)

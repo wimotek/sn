@@ -50,7 +50,7 @@ const TEXT: Record<string, Copy> = {
     subtitle: '产品身份的唯一权威来源：批次强引用一个 SKU 版本并快照产品字段，单码继承快照。',
     add: '新增 SKU',
     skuCode: 'SKU 编码',
-    gtin: 'GS1 GTIN',
+    gtin: 'GS1 GTIN（选填）',
     productName: '产品名称',
     brand: '品牌',
     spec: '规格',
@@ -84,7 +84,7 @@ const TEXT: Record<string, Copy> = {
     subtitle: 'Single source of product identity: a batch references one SKU version and snapshots its fields.',
     add: 'New SKU',
     skuCode: 'SKU code',
-    gtin: 'GS1 GTIN',
+    gtin: 'GS1 GTIN (optional)',
     productName: 'Product name',
     brand: 'Brand',
     spec: 'Spec',
@@ -118,7 +118,7 @@ const TEXT: Record<string, Copy> = {
     subtitle: '製品 identity の唯一の正本です。ロットは SKU バージョンを参照し、製品項目をスナップショットします。',
     add: 'SKU を追加',
     skuCode: 'SKU コード',
-    gtin: 'GS1 GTIN',
+    gtin: 'GS1 GTIN（任意）',
     productName: '製品名',
     brand: 'ブランド',
     spec: '仕様',
@@ -289,12 +289,11 @@ export function SkusView({ lang, onOpenHistory }: SkusViewProps) {
               />
             </div>
             <div>
-              <label className={labelClass}>{c.gtin} *</label>
+              <label className={labelClass}>{c.gtin}</label>
               <input
-                required
                 value={draft.gtin}
                 onChange={(e) => setDraft({ ...draft, gtin: e.target.value })}
-                placeholder="06971234567892"
+                placeholder="06971234567892（无 GS1 编码留空 = 内部标识）"
                 className={`${inputClass} font-mono`}
               />
             </div>
@@ -395,7 +394,13 @@ export function SkusView({ lang, onOpenHistory }: SkusViewProps) {
                     </td>
                     <td className="px-3 py-3 text-slate-700 dark:text-slate-300">{k.productName}</td>
                     <td className="px-3 py-3 text-slate-600 dark:text-slate-400">{k.brand}</td>
-                    <td className="px-3 py-3 font-mono text-slate-600 dark:text-slate-400">{k.gtin}</td>
+                    <td className="px-3 py-3 font-mono text-slate-600 dark:text-slate-400">
+                      {k.gtin || (
+                        <span className="rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[11px] text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
+                          {lang === 'zh-CN' ? '内部标识' : 'internal ID'}
+                        </span>
+                      )}
+                    </td>
                     <td className="px-3 py-3">v{k.version}</td>
                     <td className="px-3 py-3 text-right tabular-nums text-slate-600 dark:text-slate-400">
                       {k.batchRefs ?? 0} / {k.codeRefs ?? 0}

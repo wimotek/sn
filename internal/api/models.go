@@ -128,6 +128,7 @@ type SerialCodeRecord struct {
 	Code             string   `json:"code"`
 	Serial           string   `json:"serial"`
 	GTIN             string   `json:"gtin"`
+	SkuCode          string   `json:"skuCode"`
 	BatchID          string   `json:"batchId"`
 	BatchNo          string   `json:"batchNo"`
 	ProductName      string   `json:"productName"`
