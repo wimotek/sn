@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Boxes,
   CheckCircle2,
   Download,
   FileSpreadsheet,
@@ -12,6 +13,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type {
+  CodeScheme,
   Dealer,
   EpcisBizStep,
   EpcisDisposition,
@@ -78,6 +80,11 @@ export function CodesView({
   const [skuId, setSkuId] = useState('');
   const [showSkuForm, setShowSkuForm] = useState(false);
   const [skuDraft, setSkuDraft] = useState({ skuCode: '', gtin: '', productName: '', brand: '' });
+
+  // Active code-format scheme (prefix + total length). Defined in Settings →
+  // 「码制档案」; the generate panel shows it read-only and blocks submission
+  // with a pointer when none is configured, instead of a raw 409.
+  const [codeScheme, setCodeScheme] = useState<CodeScheme | null>(null);
   const [skuSaving, setSkuSaving] = useState(false);
   const [batchNo, setBatchNo] = useState(`B202612-${Math.floor(10 + Math.random() * 89)}`);
   const [origin, setOrigin] = useState('Hangzhou, CN');
@@ -145,6 +152,20 @@ export function CodesView({
   useEffect(() => {
     void loadSkus();
   }, [loadSkus]);
+
+  // Load the active code-format scheme for the generate panel (read-only
+  // display + submit guard). A failed fetch is non-fatal: the panel renders
+  // the "unknown" state and the backend still enforces configuration.
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await apiFetch<{ scheme: CodeScheme | null }>('/api/code-schemes');
+        setCodeScheme(res?.scheme ?? null);
+      } catch {
+        setCodeScheme(null);
+      }
+    })();
+  }, []);
 
   const activeSkus = skus.filter((k) => k.status === 'active');
   const selectedSku = skus.find((k) => k.id === skuId);
@@ -626,6 +647,38 @@ export function CodesView({
             </div>
           )}
 
+          {/* Active code-format scheme: defined in Settings → 码制档案, shown here
+              read-only so operators can see which format new codes will use, and
+              blocked with a pointer when no format is configured yet. */}
+          {codeScheme ? (
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+              <Boxes className="h-3.5 w-3.5 shrink-0" />
+              <span className="font-medium">
+                {lang === 'zh-CN' ? '当前码制' : 'Active format'}:
+              </span>
+              <span className="font-mono">
+                {lang === 'zh-CN' ? '前缀' : 'prefix'} {codeScheme.prefix}
+              </span>
+              <span className="font-mono">
+                {lang === 'zh-CN' ? `总长 ${codeScheme.totalLength} 位` : `${codeScheme.totalLength} chars`}
+              </span>
+              <span className="text-emerald-600 dark:text-emerald-400/80">
+                {lang === 'zh-CN'
+                  ? '（末 2 位为校验位；修改请到「系统设置 → 码制档案」创建新码制）'
+                  : '(last 2 = check digits; change via Settings → Code Format Registry)'}
+              </span>
+            </div>
+          ) : (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2 text-xs leading-relaxed text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
+              <span className="font-medium">
+                {lang === 'zh-CN' ? '尚未配置码制，无法生成防伪码。' : 'No code format configured — generation is disabled.'}
+              </span>
+              {lang === 'zh-CN'
+                ? '请在「系统设置 → 码制档案（自定义前缀 / 8–20 位）」创建首条码制（前缀 1–4 位 + 总长度 8–20 位）后再提交。'
+                : 'Create the first format in Settings → Code Format Registry (prefix 1–4 chars + total length 8–20) before submitting.'}
+            </div>
+          )}
+
           <div className="space-y-4">
             <div className="space-y-2">
               <label htmlFor="gen-sku" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
@@ -830,7 +883,7 @@ export function CodesView({
           <div className="flex items-center gap-3 pt-2">
             <button
               type="submit"
-              disabled={generating}
+              disabled={generating || !codeScheme}
               className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
             >
               {generating ? t('loading') : t('generateBatch')}
