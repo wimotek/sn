@@ -84,10 +84,12 @@ export function CodesView({
   const [showSkuForm, setShowSkuForm] = useState(false);
   const [skuDraft, setSkuDraft] = useState({ skuCode: '', gtin: '', productName: '', brand: '' });
 
-  // Active code-format scheme (prefix + total length). Defined in Settings →
-  // 「码制档案」; the generate panel shows it read-only and blocks submission
-  // with a pointer when none is configured, instead of a raw 409.
-  const [codeScheme, setCodeScheme] = useState<CodeScheme | null>(null);
+  // Code formats available to this account (global + own group). Defined in
+  // Settings → 「码制档案」; the generate panel lets the operator pick one and
+  // blocks submission with a pointer when none is configured, instead of 409.
+  const [codeSchemes, setCodeSchemes] = useState<CodeScheme[]>([]);
+  const [selectedSchemeId, setSelectedSchemeId] = useState('');
+  const selectedScheme = codeSchemes.find((s) => s.id === selectedSchemeId) ?? codeSchemes[0] ?? null;
   const [skuSaving, setSkuSaving] = useState(false);
   const [batchNo, setBatchNo] = useState(`B202612-${Math.floor(10 + Math.random() * 89)}`);
   const [origin, setOrigin] = useState('Hangzhou, CN');
@@ -156,16 +158,18 @@ export function CodesView({
     void loadSkus();
   }, [loadSkus]);
 
-  // Load the active code-format scheme for the generate panel (read-only
-  // display + submit guard). A failed fetch is non-fatal: the panel renders
-  // the "unknown" state and the backend still enforces configuration.
+  // Load code formats available to this account for the generate panel (picker
+  // + submit guard). A failed fetch is non-fatal: the panel renders the
+  // "unknown" state and the backend still enforces configuration.
   useEffect(() => {
     void (async () => {
       try {
-        const res = await apiFetch<{ scheme: CodeScheme | null }>('/api/code-schemes');
-        setCodeScheme(res?.scheme ?? null);
+        const res = await apiFetch<{ schemes?: CodeScheme[]; scheme?: CodeScheme | null }>('/api/code-schemes');
+        const list = res?.schemes ?? (res?.scheme ? [res.scheme] : []);
+        setCodeSchemes(list);
+        setSelectedSchemeId((prev) => (prev && list.some((s) => s.id === prev) ? prev : (list[0]?.id ?? '')));
       } catch {
-        setCodeScheme(null);
+        setCodeSchemes([]);
       }
     })();
   }, []);
@@ -320,6 +324,7 @@ export function CodesView({
           warrantyMonths: Number(warrantyMonths),
           quantity: Number(quantity),
           autoActivate,
+          schemeId: selectedScheme?.id || undefined,
         },
       });
       toast.success(
@@ -659,25 +664,37 @@ export function CodesView({
             </div>
           )}
 
-          {/* Active code-format scheme: defined in Settings → 码制档案, shown here
-              read-only so operators can see which format new codes will use, and
-              blocked with a pointer when no format is configured yet. */}
-          {codeScheme ? (
+          {/* Code-format picker: lists formats available to this account (global
+              + own group). Only one active format exists per owner; selecting a
+              different one only changes which owner's format issues this batch. */}
+          {codeSchemes.length > 0 && selectedScheme ? (
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
               <Boxes className="h-3.5 w-3.5 shrink-0" />
-              <span className="font-medium">
-                {lang === 'zh-CN' ? '当前码制' : 'Active format'}:
+              <label htmlFor="gen-scheme" className="font-medium">
+                {lang === 'zh-CN' ? '码制' : 'Format'}:
+              </label>
+              <select
+                id="gen-scheme"
+                value={selectedScheme.id}
+                onChange={(e) => setSelectedSchemeId(e.target.value)}
+                className="rounded border border-emerald-300 bg-white px-2 py-0.5 font-mono text-xs text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200"
+              >
+                {codeSchemes.map((sc) => (
+                  <option key={sc.id} value={sc.id}>
+                    {sc.prefix} · {sc.totalLength} 位{sc.ownerGroupId ? ' · 本组' : ' · 全局'}
+                  </option>
+                ))}
+              </select>
+              <span className="font-mono">
+                {lang === 'zh-CN' ? '前缀' : 'prefix'} {selectedScheme.prefix}
               </span>
               <span className="font-mono">
-                {lang === 'zh-CN' ? '前缀' : 'prefix'} {codeScheme.prefix}
-              </span>
-              <span className="font-mono">
-                {lang === 'zh-CN' ? `总长 ${codeScheme.totalLength} 位` : `${codeScheme.totalLength} chars`}
+                {lang === 'zh-CN' ? `总长 ${selectedScheme.totalLength} 位` : `${selectedScheme.totalLength} chars`}
               </span>
               <span className="text-emerald-600 dark:text-emerald-400/80">
                 {lang === 'zh-CN'
-                  ? '（末 2 位为校验位；修改请到「系统设置 → 码制档案」创建新码制）'
-                  : '(last 2 = check digits; change via Settings → Code Format Registry)'}
+                  ? '（末 2 位为校验位；新增码制到「系统设置 → 码制档案」）'
+                  : '(last 2 = check digits; add formats in Settings → Code Format Registry)'}
               </span>
             </div>
           ) : (
@@ -904,7 +921,7 @@ export function CodesView({
           <div className="flex items-center gap-3 pt-2">
             <button
               type="submit"
-              disabled={generating || !codeScheme}
+              disabled={generating || !selectedScheme}
               className="rounded-lg bg-blue-700 px-5 py-2 text-sm font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
             >
               {generating ? t('loading') : t('generateBatch')}

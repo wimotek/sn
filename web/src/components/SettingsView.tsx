@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Boxes, Link2, Mail, Save, Send, Trash2, Upload } from 'lucide-react';
-import type { CodeAlias, CodeScheme, Language, SMTPSettings, SystemSettings } from '../core/types';
+import type { CodeAlias, CodeScheme, CodeSchemeGroup, Language, SMTPSettings, SystemSettings } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import { useToast } from './ToastProvider';
@@ -36,7 +36,9 @@ export function SettingsView({
   const [maxLength, setMaxLength] = useState(20);
   // Empty on a fresh install: no format is registered, so the form must not
   // imply that SN is already configured.
-  const [schemeDraft, setSchemeDraft] = useState({ prefix: '', totalLength: 16 });
+  const [schemeDraft, setSchemeDraft] = useState({ prefix: '', totalLength: 16, ownerGroupId: '' });
+  const [schemeGroups, setSchemeGroups] = useState<CodeSchemeGroup[]>([]);
+  const [canManageSchemes, setCanManageSchemes] = useState(false);
   const [schemeBusy, setSchemeBusy] = useState(false);
   const [aliases, setAliases] = useState<CodeAlias[]>([]);
   const [aliasCsv, setAliasCsv] = useState('');
@@ -70,6 +72,7 @@ export function SettingsView({
       setSchemeDraft({
         prefix: res.settings.codePrefix || '',
         totalLength: res.settings.codeLength || 16,
+        ownerGroupId: '',
       });
     } catch (err: any) {
       toast.error(err.message);
@@ -78,12 +81,16 @@ export function SettingsView({
     void (async () => {
       try {
         const [sRes, aRes] = await Promise.all([
-          apiFetch<{ schemes: CodeScheme[]; minLength: number; maxLength: number }>(
-            '/api/code-schemes'
-          ),
+          apiFetch<{
+            schemes: CodeScheme[]; allSchemes?: CodeScheme[];
+            groups?: CodeSchemeGroup[]; canManageAll?: boolean;
+            minLength: number; maxLength: number;
+          }>('/api/code-schemes'),
           apiFetch<{ aliases: CodeAlias[] }>('/api/code-aliases'),
         ]);
-        setSchemes(sRes.schemes ?? []);
+        setSchemes(sRes.allSchemes ?? sRes.schemes ?? []);
+        setSchemeGroups(sRes.groups ?? []);
+        setCanManageSchemes(sRes.canManageAll ?? false);
         setMinLength(sRes.minLength ?? 8);
         setMaxLength(sRes.maxLength ?? 20);
         setAliases(aRes.aliases ?? []);
@@ -159,14 +166,15 @@ export function SettingsView({
     setSchemeBusy(true);
     try {
       const isFirst = noActiveScheme;
-      const res = await apiFetch<{ schemes: CodeScheme[] }>('/api/code-schemes', {
+      const res = await apiFetch<{ schemes: CodeScheme[]; allSchemes?: CodeScheme[] }>('/api/code-schemes', {
         method: 'POST',
         body: {
           prefix: schemeDraft.prefix.trim(),
           totalLength: Number(schemeDraft.totalLength),
+          ownerGroupId: schemeDraft.ownerGroupId,
         },
       });
-      setSchemes(res.schemes ?? []);
+      setSchemes(res.allSchemes ?? res.schemes ?? []);
       const sRes = await apiFetch<{ settings: SystemSettings }>('/api/settings');
       setSettings(sRes.settings);
       onSettingsUpdated(sRes.settings);
@@ -964,6 +972,30 @@ export function SettingsView({
               className="ergo-input block w-32 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
           </div>
+          <div className="space-y-1">
+            <label
+              htmlFor="set-scheme-owner"
+              className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+            >
+              {L('归属', 'Owner', '所有者')}
+            </label>
+            <select
+              id="set-scheme-owner"
+              value={schemeDraft.ownerGroupId}
+              onChange={(e) => setSchemeDraft({ ...schemeDraft, ownerGroupId: e.target.value })}
+              disabled={!canManageSchemes && schemeGroups.length === 0}
+              className="ergo-input block w-48 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+            >
+              <option value="">
+                {L('全局（所有人可用）', 'Global (everyone)', 'グローバル（全員）')}
+              </option>
+              {schemeGroups.map((g) => (
+                <option key={g.id} value={g.id}>
+                  {L('用户组', 'Group', 'グループ')}: {g.name}
+                </option>
+              ))}
+            </select>
+          </div>
           <button
             type="button"
             onClick={() => void applyScheme()}
@@ -973,9 +1005,9 @@ export function SettingsView({
             {schemeBusy
               ? t('loading')
               : L(
-                  noActiveScheme ? '创建首条码制' : '切换码制',
-                  noActiveScheme ? 'Create first format' : 'Switch format',
-                  noActiveScheme ? '最初の形式を作成' : '形式を切替'
+                  noActiveScheme ? '创建首条码制' : '新建码制',
+                  noActiveScheme ? 'Create first format' : 'Create format',
+                  noActiveScheme ? '最初の形式を作成' : '形式を作成'
                 )}
           </button>
         </div>
@@ -989,6 +1021,7 @@ export function SettingsView({
                   <th className="px-3 py-2 font-medium">{L('前缀', 'Prefix', 'プレフィックス')}</th>
                   <th className="px-3 py-2 font-medium">{L('总长度', 'Length', '桁数')}</th>
                   <th className="px-3 py-2 font-medium">{L('状态', 'Status', 'ステータス')}</th>
+                  <th className="px-3 py-2 font-medium">{L('归属', 'Owner', '所有者')}</th>
                   <th className="px-3 py-2 font-medium">{L('创建时间', 'Created', '作成日時')}</th>
                 </tr>
               </thead>
@@ -1013,6 +1046,13 @@ export function SettingsView({
                         {s.status === 'active'
                           ? L('生效中', 'Active', '有効')
                           : L('已停用（仅停止生成，仍可验）', 'Inactive (no new codes, still valid)', '停止（新規発行なし、検証可）')}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2">
+                      <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        {s.ownerGroupId
+                          ? `${L('组', 'Group', 'グループ')}: ${schemeGroups.find((g) => g.id === s.ownerGroupId)?.name ?? s.ownerGroupId}`
+                          : L('全局', 'Global', 'グローバル')}
                       </span>
                     </td>
                     <td className="px-3 py-2 text-slate-400">

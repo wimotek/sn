@@ -149,13 +149,23 @@ export interface SKU {
 }
 
 /** An append-only entry in the code-format registry. Retired entries stay
- *  verifiable forever; only the active one is used for newly generated codes. */
+ *  verifiable forever. Several active schemes may coexist: one global plus one
+ *  per user group. `ownerGroupId` empty means global; generation lets a caller
+ *  pick from the schemes available to their group. */
 export interface CodeScheme {
   id: string;
   prefix: string;
   totalLength: number;
   status: 'active' | 'retired';
+  ownerGroupId?: string;
+  createdBy?: string;
   createdAt: string;
+}
+
+/** A user group available as a code-scheme owner (quota tier). */
+export interface CodeSchemeGroup {
+  id: string;
+  name: string;
 }
 
 /** A legacy, unsigned customer code mapped to one official signed code.

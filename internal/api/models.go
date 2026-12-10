@@ -6,8 +6,8 @@ package api
 type RoleName = string
 
 var rolePermissions = map[string][]string{
-	"super_admin": {"dashboard:read", "codes:read", "codes:generate", "codes:manage", "codes:export", "codes:import", "risk:read", "risk:manage", "users:read", "users:manage", "audit:read", "tasks:manage", "integrations:manage", "settings:write"},
-	"operator":    {"dashboard:read", "codes:read", "codes:generate", "codes:manage", "codes:export", "codes:import", "risk:read", "risk:manage", "audit:read"},
+	"super_admin": {"dashboard:read", "codes:read", "codes:generate", "codes:manage", "codes:export", "codes:import", "risk:read", "risk:manage", "users:read", "users:manage", "audit:read", "tasks:manage", "integrations:manage", "settings:write", "schemes:write"},
+	"operator":    {"dashboard:read", "codes:read", "codes:generate", "codes:manage", "codes:export", "codes:import", "risk:read", "risk:manage", "audit:read", "schemes:write"},
 	"auditor":     {"dashboard:read", "codes:read", "codes:export", "risk:read", "users:read", "audit:read"},
 	"viewer":      {"dashboard:read", "codes:read", "risk:read"},
 }

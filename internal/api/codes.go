@@ -580,6 +580,7 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 		WarrantyMonths int    `json:"warrantyMonths"`
 		Quantity       int    `json:"quantity"`
 		AutoActivate   bool   `json:"autoActivate"`
+		SchemeID       string `json:"schemeId"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -644,13 +645,33 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 	}
 
 	cfg := s.cfgMgr.Get()
-	scheme, hasScheme := activeScheme(cfg)
-	if !hasScheme {
+	available := cfg.AvailableCodeSchemes(u.GroupID)
+	if len(available) == 0 {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error":   "code_scheme_not_configured",
-			"message": "No code format is registered. Create one in Settings before generating codes.",
+			"message": "No code format is available to your account. Ask an administrator to create one in Settings.",
 		})
 		return
+	}
+	// Select the requested scheme, but only from those available to this caller
+	// (global + own group). Never honour an id from another group or a retired one.
+	scheme := available[0]
+	if strings.TrimSpace(req.SchemeID) != "" {
+		found := false
+		for _, candidate := range available {
+			if candidate.ID == req.SchemeID {
+				scheme = candidate
+				found = true
+				break
+			}
+		}
+		if !found {
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error":   "code_scheme_not_available",
+				"message": "The selected code format is not available to your account.",
+			})
+			return
+		}
 	}
 	created := []SerialCodeRecord{}
 	var quotaErr error
@@ -672,8 +693,9 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 			quotaErr = fmt.Errorf("%w: %v", errQuotaExceeded, err)
 			return quotaErr
 		}
+		cryptoScheme := sncrypto.Scheme{Prefix: scheme.Prefix, TotalLength: scheme.TotalLength}
 		for i := 0; i < req.Quantity; i++ {
-			code, serial, err := sncrypto.GenerateSingleCode(cfg.CodeHMACKey, batchNo, scheme)
+			code, serial, err := sncrypto.GenerateSingleCode(cfg.CodeHMACKey, batchNo, cryptoScheme)
 			if err != nil {
 				return err
 			}
@@ -1240,14 +1262,15 @@ func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 	cfg := s.cfgMgr.Get()
-	scheme, hasScheme := activeScheme(cfg)
-	if !hasScheme {
+	availableSchemes := cfg.AvailableCodeSchemes(u.GroupID)
+	if len(availableSchemes) == 0 {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error":   "code_scheme_not_configured",
-			"message": "No code format is registered. Create one in Settings before importing batches.",
+			"message": "No code format is available to your account. Ask an administrator to create one in Settings.",
 		})
 		return
 	}
+	scheme := sncrypto.Scheme{Prefix: availableSchemes[0].Prefix, TotalLength: availableSchemes[0].TotalLength}
 	now := nowISO()
 	totalGenerated := 0
 	err := s.withStore(func(db *sql.DB) error {

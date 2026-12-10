@@ -93,7 +93,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	u.LastLoginAt = &now
-	s.writeAudit(r, &AuthedRequest{u.ID, u.Username, u.Role, u.Permissions}, "auth.login", u.ID, "success", "Authenticated via local credentials")
+	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, Permissions: u.Permissions}, "auth.login", u.ID, "success", "Authenticated via local credentials")
 	token, err := s.issueToken(u)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue session token"})
@@ -165,7 +165,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create user"})
 		return
 	}
-	s.writeAudit(r, &AuthedRequest{u.ID, u.Username, u.Role, u.Permissions}, "auth.register", u.ID, "success", "Registered new user account")
+	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, Permissions: u.Permissions}, "auth.register", u.ID, "success", "Registered new user account")
 	token, _ := s.issueToken(u)
 	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "user": u})
 }
@@ -203,7 +203,7 @@ func (s *Server) handleWimotekLogin(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	u.LastLoginAt = &now
-	s.writeAudit(r, &AuthedRequest{u.ID, u.Username, u.Role, u.Permissions}, "auth.wimotek_oauth", cfg.OAuth.IssuerURL, "success", "Signed in via Wimotek OIDC")
+	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, Permissions: u.Permissions}, "auth.wimotek_oauth", cfg.OAuth.IssuerURL, "success", "Signed in via Wimotek OIDC")
 	token, _ := s.issueToken(u)
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
 }

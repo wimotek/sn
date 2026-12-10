@@ -28,16 +28,6 @@ func cryptoSchemes(cfg config.Config) []sncrypto.Scheme {
 	return out
 }
 
-// activeScheme returns the format for new codes and whether one is registered.
-// Generation endpoints must reject the request when ok is false.
-func activeScheme(cfg config.Config) (sncrypto.Scheme, bool) {
-	a, ok := cfg.ActiveCodeScheme()
-	if !ok {
-		return sncrypto.Scheme{}, false
-	}
-	return sncrypto.Scheme{Prefix: a.Prefix, TotalLength: a.TotalLength}, true
-}
-
 // canonicalOfficialCode renders an imported official code into the exact
 // grouped form stored in serial_codes.code, using the matching registry entry.
 func canonicalOfficialCode(raw string, schemes []sncrypto.Scheme) string {
@@ -286,27 +276,51 @@ func (s *Server) withStoreResult(ctx context.Context, query string, args ...any)
 
 func (s *Server) handleGetCodeSchemes(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	cfg := s.cfgMgr.Get()
-	active, hasActive := cfg.ActiveCodeScheme()
-	var activeOut any
-	if hasActive {
-		activeOut = active
+	available := cfg.AvailableCodeSchemes(u.GroupID)
+	var defaultOut any
+	if len(available) > 0 {
+		defaultOut = available[0]
 	}
+	// Group list lets an admin create a scheme owned by a specific group.
+	groups := []UserGroup{}
+	_ = s.withStore(func(db *sql.DB) error {
+		rows, err := db.Query(`SELECT id, name FROM user_groups ORDER BY is_default DESC, name ASC`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var g UserGroup
+			if err := rows.Scan(&g.ID, &g.Name); err == nil {
+				groups = append(groups, g)
+			}
+		}
+		return nil
+	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"scheme":        activeOut,
-		"schemes":       cfg.CodeSchemes,
+		"scheme":        defaultOut,      // legacy field: first scheme available to caller
+		"schemes":       available,       // active schemes the caller may generate under
+		"allSchemes":    cfg.CodeSchemes, // full registry incl. retired / other groups
+		"groupID":       u.GroupID,
+		"groups":        groups,
+		"canManageAll":  u.Role == "super_admin" || u.hasPermission("*"),
 		"minLength":     sncrypto.MinTotalLength,
 		"maxLength":     sncrypto.MaxTotalLength,
 		"serialMaxNote": "GS1 AI(21) serial stays within 1..20 CSET 82 characters.",
 	})
 }
 
-// handleCreateCodeScheme switches the format used for newly generated codes.
-// It retires the current active entry and appends a new one instead of editing
-// in place, so codes issued under the old prefix/length remain verifiable.
+// handleCreateCodeScheme appends a new active format for an owner (global or a
+// user group) instead of editing in place, so codes already issued under any
+// prefix/length stay verifiable. Within one owner only the latest scheme is
+// active: creating a new one retires that owner's previous active entry, while
+// leaving every other owner's active scheme untouched. This is what enables
+// multiple code schemes to coexist across groups.
 func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	var req struct {
-		Prefix      string `json:"prefix"`
-		TotalLength int    `json:"totalLength"`
+		Prefix       string `json:"prefix"`
+		TotalLength  int    `json:"totalLength"`
+		OwnerGroupID string `json:"ownerGroupId"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -319,20 +333,42 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	owner := strings.TrimSpace(req.OwnerGroupID)
+	isAdmin := u.Role == "super_admin" || u.hasPermission("*")
+	if owner == "" {
+		// A global scheme affects everyone: only a super admin may create one.
+		if !isAdmin {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin can create a global code scheme"})
+			return
+		}
+	} else {
+		if !s.groupExists(owner) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown user group"})
+			return
+		}
+		// Operators may only create a scheme for their own group.
+		if !isAdmin && owner != u.GroupID {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "You can only create a code scheme for your own group"})
+			return
+		}
+	}
+
 	cfg := s.cfgMgr.Get()
+	// Reject duplicate active prefix within the same owner (would make
+	// verification ambiguous for that namespace). Different owners may reuse a
+	// prefix — verification still resolves by prefix+length across all schemes.
 	for _, existing := range cfg.CodeSchemes {
-		if existing.Prefix == prefix && existing.TotalLength == req.TotalLength && existing.Status == "active" {
+		if existing.Status == "active" && existing.OwnerGroupID == owner &&
+			existing.Prefix == prefix && existing.TotalLength == req.TotalLength {
 			writeJSON(w, http.StatusOK, map[string]any{"scheme": existing, "unchanged": true})
 			return
 		}
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339)
-	// IDs are plain sequence numbers (fmt-1, fmt-2, ...). They are NOT a
-	// version of the SN prefix: the registry starts empty on a fresh install.
 	usedIDs := map[string]bool{}
-	for _, s := range cfg.CodeSchemes {
-		usedIDs[s.ID] = true
+	for _, sc := range cfg.CodeSchemes {
+		usedIDs[sc.ID] = true
 	}
 	id := ""
 	for n := 1; ; n++ {
@@ -343,15 +379,17 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 	newEntry := config.CodeScheme{
-		ID:          id,
-		Prefix:      prefix,
-		TotalLength: req.TotalLength,
-		Status:      "active",
-		CreatedAt:   now,
+		ID:           id,
+		Prefix:       prefix,
+		TotalLength:  req.TotalLength,
+		Status:       "active",
+		OwnerGroupID: owner,
+		CreatedAt:    now,
+		CreatedBy:    u.Username,
 	}
 	err := s.cfgMgr.Update(func(c *config.Config) {
 		for i := range c.CodeSchemes {
-			if c.CodeSchemes[i].Status == "active" {
+			if c.CodeSchemes[i].Status == "active" && c.CodeSchemes[i].OwnerGroupID == owner {
 				c.CodeSchemes[i].Status = "retired"
 			}
 		}
@@ -361,7 +399,15 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist code scheme"})
 		return
 	}
+	ownerLabel := "global"
+	if owner != "" {
+		ownerLabel = "group " + owner
+	}
 	s.writeAudit(r, u, "code_schemes.create", newEntry.ID, "success",
-		fmt.Sprintf("Active format -> prefix %s / %d chars (previous formats stop issuing new codes but remain verifiable)", prefix, req.TotalLength))
-	writeJSON(w, http.StatusCreated, map[string]any{"scheme": newEntry, "schemes": s.cfgMgr.Get().CodeSchemes})
+		fmt.Sprintf("Active format for %s -> prefix %s / %d chars (previous formats remain verifiable)", ownerLabel, prefix, req.TotalLength))
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"scheme":     newEntry,
+		"schemes":    s.cfgMgr.Get().AvailableCodeSchemes(u.GroupID),
+		"allSchemes": s.cfgMgr.Get().CodeSchemes,
+	})
 }

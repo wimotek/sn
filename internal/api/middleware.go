@@ -17,6 +17,7 @@ type AuthedRequest struct {
 	UserID      string
 	Username    string
 	Role        string
+	GroupID     string
 	Permissions []string
 }
 
@@ -49,9 +50,11 @@ func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *Auth
 		// Verify the account still exists and is active (revoked users cannot continue).
 		var status string
 		var permsJSON string
+		var groupID string
 		err = s.withStore(func(store *sql.DB) error {
 			return store.QueryRowContext(r.Context(),
-				`SELECT status, permissions_json FROM users WHERE id = ?`, claims.Sub).Scan(&status, &permsJSON)
+				`SELECT status, permissions_json, COALESCE(group_id,'') FROM users WHERE id = ?`, claims.Sub).
+				Scan(&status, &permsJSON, &groupID)
 		})
 		if err != nil || status != "active" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Account is no longer active"})
@@ -64,6 +67,7 @@ func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *Auth
 			UserID:      claims.Sub,
 			Username:    claims.Username,
 			Role:        claims.Role,
+			GroupID:     groupID,
 			Permissions: perms,
 		}
 		next(w, r, u)

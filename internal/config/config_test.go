@@ -106,3 +106,43 @@ func TestCompleteSetupKeepsEmptyRegistry(t *testing.T) {
 		t.Fatalf("configured registry lost after setup: %+v, ok=%v", active, ok)
 	}
 }
+
+// Multiple active schemes may coexist across owners. A caller sees only the
+// global scheme plus the one owned by their group; retired and other groups'
+// entries are excluded from generation but stay in the full registry for
+// verification.
+func TestAvailableCodeSchemesOwnerScoping(t *testing.T) {
+	cfg := Config{CodeSchemes: []CodeScheme{
+		{ID: "fmt-1", Prefix: "GL", TotalLength: 12, Status: "active"},
+		{ID: "fmt-2", Prefix: "G1", TotalLength: 10, Status: "active", OwnerGroupID: "grp-1"},
+		{ID: "fmt-3", Prefix: "G2", TotalLength: 14, Status: "active", OwnerGroupID: "grp-2"},
+		{ID: "fmt-4", Prefix: "OLD", TotalLength: 12, Status: "retired"},
+	}}
+
+	cases := []struct {
+		group string
+		want  []string
+	}{
+		{"", []string{"GL"}},
+		{"grp-1", []string{"GL", "G1"}},
+		{"grp-2", []string{"GL", "G2"}},
+		{"grp-unknown", []string{"GL"}},
+	}
+	for _, tc := range cases {
+		got := []string{}
+		for _, s := range cfg.AvailableCodeSchemes(tc.group) {
+			got = append(got, s.Prefix)
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("group %q: got %v, want %v", tc.group, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("group %q: got %v, want %v", tc.group, got, tc.want)
+			}
+		}
+	}
+	if len(cfg.CodeSchemes) != 4 {
+		t.Fatal("full registry must keep retired and all groups' schemes for verification")
+	}
+}

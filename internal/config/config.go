@@ -61,12 +61,21 @@ type OAuthConfig struct {
 // a new active scheme is appended, so every code ever issued stays verifiable.
 // TotalLength counts normalized characters (prefix + payload + 2 check digits),
 // separators are not counted. Valid range is 8..20.
+//
+// OwnerGroupID scopes the scheme: "" means global (usable by everyone), any
+// other value is a user-group id (usable only by that group's members).
+// Several active schemes may coexist — one global plus one per group — and
+// generation picks from the schemes available to the caller. Verification
+// always walks the whole registry, including retired and other groups' entries,
+// so any code ever issued stays verifiable regardless of who issued it.
 type CodeScheme struct {
-	ID          string `json:"id"`
-	Prefix      string `json:"prefix"`
-	TotalLength int    `json:"totalLength"`
-	Status      string `json:"status"` // active | retired
-	CreatedAt   string `json:"createdAt"`
+	ID           string `json:"id"`
+	Prefix       string `json:"prefix"`
+	TotalLength  int    `json:"totalLength"`
+	Status       string `json:"status"` // active | retired
+	OwnerGroupID string `json:"ownerGroupId,omitempty"`
+	CreatedAt    string `json:"createdAt"`
+	CreatedBy    string `json:"createdBy,omitempty"`
 }
 
 func (s CodeScheme) PayloadLength() int { return s.TotalLength - len(s.Prefix) - 2 }
@@ -118,22 +127,53 @@ type Config struct {
 	// state right after installation: no code has been issued yet, so there is
 	// no format to preserve. The administrator creates the first entry from the
 	// console before any generation is allowed. Verification walks ALL entries
-	// including retired ones; generation uses ActiveCodeScheme() only.
+	// including retired ones; generation picks from the caller's available
+	// schemes (global + own group).
 	CodeSchemes        []CodeScheme `json:"codeSchemes"`
 	AliasLookupEnabled bool         `json:"aliasLookupEnabled"`
 	OAuth              OAuthConfig  `json:"oauth"`
 	SMTP               SMTPConfig   `json:"smtp"`
 }
 
-// ActiveCodeScheme returns the format used for newly generated codes. The
-// second return value is false when the registry is empty or has no active row;
-// callers MUST check it instead of silently generating codes under a made-up
-// format, which would make those codes permanently unverifiable.
-func (c Config) ActiveCodeScheme() (CodeScheme, bool) {
+// AvailableCodeSchemes returns the active schemes a caller may generate under:
+// global entries (OwnerGroupID == "") plus entries owned by groupID. A caller
+// with no group sees only global schemes. Retired entries are deliberately
+// excluded — they remain verifiable via cryptoSchemes but cannot issue new codes.
+// Global entries come first so callers get a stable default across groups.
+func (c Config) AvailableCodeSchemes(groupID string) []CodeScheme {
+	out := []CodeScheme{}
 	for _, s := range c.CodeSchemes {
-		if s.Status == "active" {
+		if s.Status != "active" {
+			continue
+		}
+		if s.OwnerGroupID == "" || (groupID != "" && s.OwnerGroupID == groupID) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// ActiveCodeScheme returns the first active scheme (global preferred). Kept for
+// legacy callers; new generation code should use AvailableCodeSchemes so a
+// group-owned scheme can be selected. The second return value is false when no
+// active scheme exists — callers MUST check it instead of inventing a format
+// that could never be verified.
+func (c Config) ActiveCodeScheme() (CodeScheme, bool) {
+	var firstActive *CodeScheme
+	for i := range c.CodeSchemes {
+		s := c.CodeSchemes[i]
+		if s.Status != "active" {
+			continue
+		}
+		if s.OwnerGroupID == "" {
 			return s, true
 		}
+		if firstActive == nil {
+			firstActive = &c.CodeSchemes[i]
+		}
+	}
+	if firstActive != nil {
+		return *firstActive, true
 	}
 	return CodeScheme{}, false
 }

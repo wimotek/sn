@@ -166,7 +166,7 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/reference/skus", s.chainPerm("codes:manage", s.handleCreateSku))
 	mux.HandleFunc("PATCH /api/reference/skus/{id}", s.chainPerm("codes:manage", s.handleUpdateSku))
 	mux.HandleFunc("GET /api/code-schemes", s.chainPerm("codes:read", s.handleGetCodeSchemes))
-	mux.HandleFunc("POST /api/code-schemes", s.chainPerm("settings:write", s.handleCreateCodeScheme))
+	mux.HandleFunc("POST /api/code-schemes", s.chainPerm("schemes:write", s.handleCreateCodeScheme))
 	mux.HandleFunc("GET /api/code-aliases", s.chainPerm("codes:read", s.handleListAliases))
 	mux.HandleFunc("POST /api/code-aliases/import", s.chainPerm("codes:import", s.handleImportAliases))
 	mux.HandleFunc("DELETE /api/code-aliases/{alias}", s.chainPerm("codes:manage", s.handleDeleteAlias))
