@@ -77,7 +77,8 @@ func (s *Server) resolveQuota(userID, role, groupID string, override int) quotaS
 	return q
 }
 
-// enrichUser fills quota fields on a UserAccount for API responses.
+// enrichUser fills quota + organization fields on a UserAccount for API
+// responses.
 func (s *Server) enrichUser(u *UserAccount) {
 	q := s.resolveQuota(u.ID, u.Role, u.GroupID, u.QuotaOverride)
 	u.GroupID = q.GroupID
@@ -85,6 +86,10 @@ func (s *Server) enrichUser(u *UserAccount) {
 	u.CodesCreated = q.CodesCreated
 	u.Quota = q.Quota
 	u.QuotaLeft = q.QuotaLeft
+	if u.OrgID == "" || u.OrgID == "-" {
+		u.OrgID = defaultOrgID
+	}
+	u.OrgName = s.orgName(u.OrgID)
 }
 
 // quotaInTx resolves the caller's effective quota inside an open transaction

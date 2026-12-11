@@ -68,31 +68,34 @@ type OAuthConfig struct {
 //   - retired:  superseded by a newer scheme, no new codes, terminal
 //
 // All three states remain verifiable. Verification walks the WHOLE registry,
-// including disabled, retired and other groups' entries, so any code ever
-// issued stays verifiable regardless of its scheme's current status.
+// including disabled, retired and other organizations' entries, so any code
+// ever issued stays verifiable regardless of its scheme's current status.
 //
-// OwnerGroupID scopes the scheme: "" means global (usable by everyone), any
-// other value is a user-group id (an "organization").
-// OwnerUserID binds the scheme to its creator: within a group, a scheme with
-// a non-empty OwnerUserID is visible and usable ONLY by that creator — other
-// members of the same group never see it. Schemes with an empty OwnerUserID
-// (created by a super admin, or legacy pre-creator-binding entries) are
-// GROUP-PUBLIC: visible to every member of the owning group.
-// Active-scheme buckets are (group, creator): a group may hold one active
-// public scheme plus one active scheme per member, all coexisting.
-// Generation picks from the caller's available active schemes; verification
-// walks the WHOLE registry.
+// OwnerOrgID scopes the scheme by ORGANIZATION (company/team): "" means
+// global (usable by everyone), any other value is an organization id.
+// Organizations are a separate dimension from quota tiers — a scheme is
+// NEVER scoped by a user group / quota tier.
+// OwnerUserID binds the scheme to its creator: within an organization, a
+// scheme with a non-empty OwnerUserID is visible and usable ONLY by that
+// creator — other members of the same organization never see it. Schemes
+// with an empty OwnerUserID (created by a super admin, or legacy
+// pre-creator-binding entries) are ORG-PUBLIC: visible to every member of
+// the owning organization.
+// Active-scheme buckets are (organization, creator): an organization may
+// hold one active public scheme plus one active scheme per member, all
+// coexisting. Generation picks from the caller's available active schemes;
+// verification walks the WHOLE registry.
 type CodeScheme struct {
-	ID           string `json:"id"`
-	Prefix       string `json:"prefix"`
-	TotalLength  int    `json:"totalLength"`
-	Status       string `json:"status"` // active | disabled | retired
-	OwnerGroupID string `json:"ownerGroupId,omitempty"`
-	OwnerUserID  string `json:"ownerUserId,omitempty"`
-	CreatedAt    string `json:"createdAt"`
-	CreatedBy    string `json:"createdBy,omitempty"`
-	UpdatedAt    string `json:"updatedAt,omitempty"`
-	UpdatedBy    string `json:"updatedBy,omitempty"`
+	ID          string `json:"id"`
+	Prefix      string `json:"prefix"`
+	TotalLength int    `json:"totalLength"`
+	Status      string `json:"status"` // active | disabled | retired
+	OwnerOrgID  string `json:"ownerOrgId,omitempty"`
+	OwnerUserID string `json:"ownerUserId,omitempty"`
+	CreatedAt   string `json:"createdAt"`
+	CreatedBy   string `json:"createdBy,omitempty"`
+	UpdatedAt   string `json:"updatedAt,omitempty"`
+	UpdatedBy   string `json:"updatedBy,omitempty"`
 }
 
 func (s CodeScheme) PayloadLength() int { return s.TotalLength - len(s.Prefix) - 2 }
@@ -156,27 +159,28 @@ type Config struct {
 }
 
 // AvailableCodeSchemes returns the active schemes a caller may generate under:
-//   - global entries (OwnerGroupID == "") — visible to everyone;
-//   - entries owned by groupID with an empty OwnerUserID (group-public,
-//     including all legacy pre-creator-binding schemes);
-//   - entries owned by groupID and created by userID (the caller's own).
+//   - global entries (OwnerOrgID == "") — visible to everyone;
+//   - entries owned by orgID with an empty OwnerUserID (org-public,
+//     including all legacy schemes re-scoped by the upgrade migration);
+//   - entries owned by orgID and created by userID (the caller's own).
 //
-// A non-super-admin caller NEVER sees schemes created by other members of the
-// same group — that is the isolation boundary. A caller with no group sees
-// only global schemes. Retired entries are deliberately excluded — they remain
-// verifiable via cryptoSchemes but cannot issue new codes. Global entries come
-// first so callers get a stable default across groups.
-func (c Config) AvailableCodeSchemes(groupID, userID string) []CodeScheme {
+// A non-super-admin caller NEVER sees schemes created by other members of
+// the same organization — that is the isolation boundary. A caller with no
+// organization sees only global schemes. Retired entries are deliberately
+// excluded — they remain verifiable via cryptoSchemes but cannot issue new
+// codes. Global entries come first so callers get a stable default across
+// organizations.
+func (c Config) AvailableCodeSchemes(orgID, userID string) []CodeScheme {
 	out := []CodeScheme{}
 	for _, s := range c.CodeSchemes {
 		if s.Status != "active" {
 			continue
 		}
-		if s.OwnerGroupID == "" {
+		if s.OwnerOrgID == "" {
 			out = append(out, s)
 			continue
 		}
-		if groupID == "" || s.OwnerGroupID != groupID {
+		if orgID == "" || s.OwnerOrgID != orgID {
 			continue
 		}
 		if s.OwnerUserID == "" || s.OwnerUserID == userID {
@@ -198,7 +202,7 @@ func (c Config) ActiveCodeScheme() (CodeScheme, bool) {
 		if s.Status != "active" {
 			continue
 		}
-		if s.OwnerGroupID == "" {
+		if s.OwnerOrgID == "" {
 			return s, true
 		}
 		if firstActive == nil {
@@ -341,6 +345,12 @@ func (m *Manager) load() error {
 	// empty registry is deliberately left empty. Such a deployment never issued
 	// a code under a built-in format, so there is nothing to preserve. The
 	// administrator creates the first entry from the console.
+	// Legacy owner migration: builds before the organization dimension stored
+	// the scheme scope under "ownerGroupId" — a QUOTA-TIER id. Quota tiers and
+	// organizations are separate dimensions, so a non-empty legacy owner is
+	// re-scoped into the default organization: the scheme stays visible to
+	// every member of that org instead of silently disappearing.
+	legacyOwner := migrateLegacySchemeOwners(raw, loaded.CodeSchemes)
 	loaded.CodeSchemes = normalizeSchemes(loaded.CodeSchemes)
 	// The client secret is ALWAYS sourced from the server environment,
 	// never from config.json (which may be world-readable in a container).
@@ -365,7 +375,45 @@ func (m *Manager) load() error {
 	m.mu.Lock()
 	m.cfg = loaded
 	m.mu.Unlock()
+	if legacyOwner {
+		// Persist the re-scoped registry once so config.json stops carrying
+		// the quota-tier field. Best effort: a read-only data dir must not
+		// break startup, and the in-memory copy is already correct.
+		_ = m.writeLocked()
+	}
 	return nil
+}
+
+// migrateLegacySchemeOwners rewrites the scope of code schemes persisted by
+// pre-organization builds. A non-empty legacy ownerGroupId (a quota-tier id)
+// becomes the default organization; global schemes (empty owner) stay global.
+// Returns true when any entry changed.
+func migrateLegacySchemeOwners(raw []byte, schemes []CodeScheme) bool {
+	type legacyEntry struct {
+		OwnerGroupID string `json:"ownerGroupId"`
+	}
+	var probe struct {
+		CodeSchemes []legacyEntry `json:"codeSchemes"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil || len(probe.CodeSchemes) != len(schemes) {
+		return false
+	}
+	changed := false
+	for i := range schemes {
+		if probe.CodeSchemes[i].OwnerGroupID == "" {
+			continue
+		}
+		if schemes[i].OwnerOrgID == "" {
+			schemes[i].OwnerOrgID = "default"
+			changed = true
+		}
+	}
+	return changed
+}
+
+// writeLocked persists the in-memory config; caller must hold the write lock.
+func (m *Manager) writeLocked() error {
+	return m.writeAtomicLocked(m.cfg)
 }
 
 // CompleteSetup atomically persists initial setup config and writes .initialized.lock
@@ -446,15 +494,16 @@ func normalizeSMTP(s SMTPConfig) SMTPConfig {
 }
 
 // normalizeSchemes enforces the registry invariants on every load and setup:
-//   - each (group, creator) BUCKET has at most one active row: a group holds
-//     one active public scheme (owner user "") plus one active per member;
+//   - each (organization, creator) BUCKET has at most one active row: an
+//     organization holds one active public scheme (owner user "") plus one
+//     active per member;
 //   - disabled and retired rows are preserved for verification;
 //   - unknown statuses are repaired to retired.
 //
 // The owner-scoped rule is what makes multi-scheme coexistence survive a
 // service restart: an older build kept only ONE active row globally, which
-// silently retired every group scheme on reboot. An EMPTY registry stays empty
-// (a fresh install has issued no codes yet).
+// silently retired every organization scheme on reboot. An EMPTY registry
+// stays empty (a fresh install has issued no codes yet).
 //
 // Legacy compatibility: builds before the three-state model always left one
 // active row. If a registry has neither an active nor an explicitly disabled
@@ -462,8 +511,8 @@ func normalizeSMTP(s SMTPConfig) SMTPConfig {
 // generate codes. An admin who deliberately disabled every row is respected.
 func normalizeSchemes(in []CodeScheme) []CodeScheme {
 	out := make([]CodeScheme, 0, len(in))
-	// One active scheme per (group, creator) bucket: a group holds one active
-	// public scheme (owner user "") plus one active per member.
+	// One active scheme per (organization, creator) bucket: an organization
+	// holds one active public scheme (owner user "") plus one active per member.
 	activeByOwner := map[string]bool{}
 	anyActive, anyDisabled := false, false
 	for _, s := range in {
@@ -476,7 +525,7 @@ func normalizeSchemes(in []CodeScheme) []CodeScheme {
 			s.Status = "retired"
 		}
 		if s.Status == "active" {
-			bucket := s.OwnerGroupID + "\x00" + s.OwnerUserID
+			bucket := s.OwnerOrgID + "\x00" + s.OwnerUserID
 			if activeByOwner[bucket] {
 				s.Status = "retired"
 			} else {

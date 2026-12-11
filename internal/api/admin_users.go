@@ -102,7 +102,7 @@ func (s *Server) handleRiskRateLimitReset(w http.ResponseWriter, r *http.Request
 func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	users := []UserAccount{}
 	_ = s.withStore(func(db *sql.DB) error {
-		rows, err := db.Query(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,'') FROM users ORDER BY created_at DESC`)
+		rows, err := db.Query(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,''), COALESCE(group_id,'default'), COALESCE(org_id,'default') FROM users ORDER BY created_at DESC`)
 		if err != nil {
 			return err
 		}
@@ -110,9 +110,10 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request, u *Auth
 		for rows.Next() {
 			var acc UserAccount
 			var permsJSON, lastLogin string
-			if err := rows.Scan(&acc.ID, &acc.Username, &acc.Email, &acc.DisplayName, &permsJSON, &acc.Role, &acc.Status, &acc.Provider, &acc.CreatedAt, &lastLogin); err == nil {
+			if err := rows.Scan(&acc.ID, &acc.Username, &acc.Email, &acc.DisplayName, &permsJSON, &acc.Role, &acc.Status, &acc.Provider, &acc.CreatedAt, &lastLogin, &acc.GroupID, &acc.OrgID); err == nil {
 				acc.Permissions = parseJSONArray(permsJSON)
 				acc.LastLoginAt = nullIfEmpty(lastLogin)
+				s.enrichUser(&acc)
 				users = append(users, acc)
 			}
 		}
@@ -134,6 +135,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		Role          string   `json:"role"`
 		Permissions   []string `json:"permissions"`
 		GroupID       string   `json:"groupId"`
+		OrgID         string   `json:"orgId"`
 		QuotaOverride *int     `json:"quotaOverride"`
 	}
 	if decodeJSON(r, &req) != nil {
@@ -190,6 +192,17 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 	if groupID == "" {
 		groupID = defaultGroupID
 	}
+	// Organization (company/team) — a separate dimension from the quota tier.
+	// Only a super admin may place a new user into a specific organization;
+	// other callers get the default organization.
+	orgID := strings.TrimSpace(req.OrgID)
+	if orgID == "" {
+		orgID = defaultOrgID
+	}
+	if orgID != defaultOrgID && !u.hasPermission("*") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin can assign a user to an organization"})
+		return
+	}
 	override := quotaInheritSentinel
 	if req.QuotaOverride != nil {
 		if !u.hasPermission("*") {
@@ -207,6 +220,10 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown groupId"})
 		return
 	}
+	if !s.orgExists(orgID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown orgId"})
+		return
+	}
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to hash password"})
@@ -219,12 +236,12 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 	acc := UserAccount{
 		ID: newID("usr"), Username: cleanUser, Email: email, DisplayName: display,
 		Role: role, Permissions: perms, Status: "active", Provider: "local", CreatedAt: nowISO(), LastLoginAt: nil,
-		GroupID: groupID, QuotaOverride: override, CodesCreated: 0,
+		GroupID: groupID, OrgID: orgID, QuotaOverride: override, CodesCreated: 0,
 	}
 	err = s.withStore(func(db *sql.DB) error {
 		_, err := db.ExecContext(r.Context(),
-			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at, group_id, quota_override, codes_created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,0)`,
-			acc.ID, acc.Username, acc.Email, acc.DisplayName, hash, role, marshalJSON(perms), acc.Status, acc.Provider, acc.CreatedAt, groupID, override)
+			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at, group_id, org_id, quota_override, codes_created) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0)`,
+			acc.ID, acc.Username, acc.Email, acc.DisplayName, hash, role, marshalJSON(perms), acc.Status, acc.Provider, acc.CreatedAt, groupID, orgID, override)
 		return err
 	})
 	if err != nil {
@@ -232,7 +249,7 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		return
 	}
 	s.enrichUser(&acc)
-	s.writeAudit(r, u, "users.create", acc.Username, "success", fmt.Sprintf("Created user %s (%s) group=%s", acc.Username, role, groupID))
+	s.writeAudit(r, u, "users.create", acc.Username, "success", fmt.Sprintf("Created user %s (%s) org=%s group=%s", acc.Username, role, orgID, groupID))
 	writeJSON(w, http.StatusCreated, map[string]any{"user": acc})
 }
 
@@ -244,6 +261,7 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		Permissions   []string `json:"permissions"`
 		DisplayName   string   `json:"displayName"`
 		GroupID       *string  `json:"groupId"`
+		OrgID         *string  `json:"orgId"`
 		QuotaOverride *int     `json:"quotaOverride"`
 	}
 	if decodeJSON(r, &req) != nil {
@@ -288,18 +306,31 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown groupId"})
 		return
 	}
+	// Moving a user between organizations changes the scope of every scheme
+	// they can see/use: a super-admin-only decision.
+	if req.OrgID != nil && !u.hasPermission("*") {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin can move a user between organizations"})
+		return
+	}
+	if req.OrgID != nil && !s.orgExists(strings.TrimSpace(*req.OrgID)) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown orgId"})
+		return
+	}
 	err := s.withStore(func(db *sql.DB) error {
 		tx, err := db.BeginTx(r.Context(), nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		var role, status, display, groupID string
+		var role, status, display, groupID, orgID string
 		var permsJSON string
 		var override int
-		if err := tx.QueryRowContext(r.Context(), `SELECT role, status, permissions_json, display_name, group_id, quota_override FROM users WHERE id=?`, id).
-			Scan(&role, &status, &permsJSON, &display, &groupID, &override); err != nil {
+		if err := tx.QueryRowContext(r.Context(), `SELECT role, status, permissions_json, display_name, group_id, COALESCE(org_id,''), quota_override FROM users WHERE id=?`, id).
+			Scan(&role, &status, &permsJSON, &display, &groupID, &orgID, &override); err != nil {
 			return err
+		}
+		if orgID == "" {
+			orgID = defaultOrgID
 		}
 		if validRole(req.Role) {
 			role = req.Role
@@ -319,23 +350,26 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		if req.GroupID != nil {
 			groupID = strings.TrimSpace(*req.GroupID)
 		}
+		if req.OrgID != nil {
+			orgID = strings.TrimSpace(*req.OrgID)
+		}
 		if req.QuotaOverride != nil {
 			override = *req.QuotaOverride
 		}
-		_, _ = tx.ExecContext(r.Context(), `UPDATE users SET role=?, status=?, permissions_json=?, display_name=?, group_id=?, quota_override=? WHERE id=?`,
-			role, status, permsJSON, display, groupID, override, id)
+		_, _ = tx.ExecContext(r.Context(), `UPDATE users SET role=?, status=?, permissions_json=?, display_name=?, group_id=?, org_id=?, quota_override=? WHERE id=?`,
+			role, status, permsJSON, display, groupID, orgID, override, id)
 		return tx.Commit()
 	})
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "User not found"})
 		return
 	}
-	s.writeAudit(r, u, "users.update", id, "success", fmt.Sprintf("Updated user: role=%s, status=%s", req.Role, req.Status))
+	s.writeAudit(r, u, "users.update", id, "success", fmt.Sprintf("Updated user: role=%s, status=%s, org=%v", req.Role, req.Status, req.OrgID))
 	var acc UserAccount
 	_ = s.withStore(func(db *sql.DB) error {
 		var permsJSON, lastLogin string
-		err := db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,''), group_id, quota_override, codes_created FROM users WHERE id=?`, id).
-			Scan(&acc.ID, &acc.Username, &acc.Email, &acc.DisplayName, &permsJSON, &acc.Role, &acc.Status, &acc.Provider, &acc.CreatedAt, &lastLogin, &acc.GroupID, &acc.QuotaOverride, &acc.CodesCreated)
+		err := db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,''), COALESCE(group_id,'default'), COALESCE(org_id,'default'), quota_override, codes_created FROM users WHERE id=?`, id).
+			Scan(&acc.ID, &acc.Username, &acc.Email, &acc.DisplayName, &permsJSON, &acc.Role, &acc.Status, &acc.Provider, &acc.CreatedAt, &lastLogin, &acc.GroupID, &acc.OrgID, &acc.QuotaOverride, &acc.CodesCreated)
 		if err == nil {
 			acc.Permissions = parseJSONArray(permsJSON)
 			acc.LastLoginAt = nullIfEmpty(lastLogin)

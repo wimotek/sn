@@ -645,7 +645,7 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 	}
 
 	cfg := s.cfgMgr.Get()
-	available := cfg.AvailableCodeSchemes(u.GroupID, u.UserID)
+	available := cfg.AvailableCodeSchemes(u.OrgID, u.UserID)
 	if len(available) == 0 {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error":   "code_scheme_not_configured",
@@ -1262,7 +1262,7 @@ func (s *Server) handleImportBatches(w http.ResponseWriter, r *http.Request, u *
 		return
 	}
 	cfg := s.cfgMgr.Get()
-	availableSchemes := cfg.AvailableCodeSchemes(u.GroupID, u.UserID)
+	availableSchemes := cfg.AvailableCodeSchemes(u.OrgID, u.UserID)
 	if len(availableSchemes) == 0 {
 		writeJSON(w, http.StatusConflict, map[string]string{
 			"error":   "code_scheme_not_configured",

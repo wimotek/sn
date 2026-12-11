@@ -17,7 +17,8 @@ export type Permission =
   | 'audit:read'
   | 'tasks:manage'
   | 'integrations:manage'
-  | 'settings:write';
+  | 'settings:write'
+  | 'schemes:write';
 
 export const ROLE_PERMISSIONS: Record<RoleName, Permission[]> = {
   super_admin: [
@@ -35,6 +36,7 @@ export const ROLE_PERMISSIONS: Record<RoleName, Permission[]> = {
     'tasks:manage',
     'integrations:manage',
     'settings:write',
+    'schemes:write',
   ],
   operator: [
     'dashboard:read',
@@ -46,6 +48,7 @@ export const ROLE_PERMISSIONS: Record<RoleName, Permission[]> = {
     'risk:read',
     'risk:manage',
     'audit:read',
+    'schemes:write',
   ],
   auditor: [
     'dashboard:read',
@@ -150,18 +153,21 @@ export interface SKU {
 
 /** An append-only entry in the code-format registry. Retired entries stay
  *  verifiable forever. Several active schemes may coexist: one global plus one
- *  per (group, creator). `ownerGroupId` empty means global. `ownerUserId`
- *  empty means the scheme is shared by its whole group (or global); set means
- *  it is private to its creator — other members of the group never see it.
- *  Generation lets a caller pick from the schemes available to them. */
+ *  per (organization, creator). `ownerOrgId` empty means global. `ownerUserId`
+ *  empty means the scheme is shared by its whole organization (or global); set
+ *  means it is private to its creator — other members of the organization never
+ *  see it. Generation lets a caller pick from the schemes available to them.
+ *  NOTE: scoping is by ORGANIZATION (company/team), a separate dimension from
+ *  the quota tier (user group). */
 export interface CodeScheme {
   id: string;
   prefix: string;
   totalLength: number;
   /** active: issues codes; disabled: admin-frozen, re-enableable; retired: terminal. */
   status: 'active' | 'disabled' | 'retired';
-  ownerGroupId?: string;
-  /** Creator-bound row: empty = group-public (or global), set = private to creator. */
+  /** Organization (company/team) scope; empty = global. Never a quota tier. */
+  ownerOrgId?: string;
+  /** Creator-bound row: empty = org-public (or global), set = private to creator. */
   ownerUserId?: string;
   createdBy?: string;
   createdAt: string;
@@ -173,10 +179,14 @@ export interface CodeScheme {
   canManage?: boolean;
 }
 
-/** A user group available as a code-scheme owner (quota tier). */
-export interface CodeSchemeGroup {
+/** An organization (company/team) — the code-scheme isolation boundary.
+ *  Deliberately separate from a quota tier (UserGroup). */
+export interface Organization {
   id: string;
   name: string;
+  description?: string;
+  createdAt?: string;
+  memberCount?: number;
 }
 
 /** A legacy, unsigned customer code mapped to one official signed code.
@@ -317,9 +327,13 @@ export interface UserAccount {
   hasLocalPassword?: boolean;
   /** Whether the account email has been verified (SMTP / IdP). Read-only in console. */
   emailVerified?: boolean;
-  /** Quota tier (flat user group) membership. */
+  /** Quota tier (flat user group) membership — a billing knob only. */
   groupId?: string;
   groupName?: string;
+  /** Organization (company/team) membership — the code-scheme isolation
+   *  boundary. A separate dimension from the quota tier. */
+  orgId?: string;
+  orgName?: string;
   /** -1 = inherit the group's quota; >= 0 = per-user lifetime cap. */
   quotaOverride?: number;
   /** Lifetime number of codes this account has generated. */

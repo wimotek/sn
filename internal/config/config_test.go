@@ -114,8 +114,8 @@ func TestCompleteSetupKeepsEmptyRegistry(t *testing.T) {
 func TestAvailableCodeSchemesOwnerScoping(t *testing.T) {
 	cfg := Config{CodeSchemes: []CodeScheme{
 		{ID: "fmt-1", Prefix: "GL", TotalLength: 12, Status: "active"},
-		{ID: "fmt-2", Prefix: "G1", TotalLength: 10, Status: "active", OwnerGroupID: "grp-1"},
-		{ID: "fmt-3", Prefix: "G2", TotalLength: 14, Status: "active", OwnerGroupID: "grp-2"},
+		{ID: "fmt-2", Prefix: "G1", TotalLength: 10, Status: "active", OwnerOrgID: "grp-1"},
+		{ID: "fmt-3", Prefix: "G2", TotalLength: 14, Status: "active", OwnerOrgID: "grp-2"},
 		{ID: "fmt-4", Prefix: "OLD", TotalLength: 12, Status: "retired"},
 	}}
 
@@ -155,12 +155,12 @@ func TestAvailableCodeSchemesOwnerScoping(t *testing.T) {
 // another operator's private format inside a shared group.
 func TestAvailableCodeSchemesCreatorIsolation(t *testing.T) {
 	cfg := Config{CodeSchemes: []CodeScheme{
-		{ID: "fmt-g", Prefix: "GL", TotalLength: 12, Status: "active"},                                               // global
-		{ID: "fmt-pub", Prefix: "GP", TotalLength: 13, Status: "active", OwnerGroupID: "grp-1"},                      // group public
-		{ID: "fmt-a", Prefix: "AA", TotalLength: 10, Status: "active", OwnerGroupID: "grp-1", OwnerUserID: "alice"},  // alice's private
-		{ID: "fmt-b", Prefix: "BB", TotalLength: 11, Status: "active", OwnerGroupID: "grp-1", OwnerUserID: "bob"},    // bob's private
-		{ID: "fmt-x", Prefix: "XX", TotalLength: 12, Status: "active", OwnerGroupID: "grp-2", OwnerUserID: "carol"},  // other group
-		{ID: "fmt-d", Prefix: "DD", TotalLength: 9, Status: "disabled", OwnerGroupID: "grp-1", OwnerUserID: "alice"}, // alice disabled
+		{ID: "fmt-g", Prefix: "GL", TotalLength: 12, Status: "active"},                                             // global
+		{ID: "fmt-pub", Prefix: "GP", TotalLength: 13, Status: "active", OwnerOrgID: "grp-1"},                      // group public
+		{ID: "fmt-a", Prefix: "AA", TotalLength: 10, Status: "active", OwnerOrgID: "grp-1", OwnerUserID: "alice"},  // alice's private
+		{ID: "fmt-b", Prefix: "BB", TotalLength: 11, Status: "active", OwnerOrgID: "grp-1", OwnerUserID: "bob"},    // bob's private
+		{ID: "fmt-x", Prefix: "XX", TotalLength: 12, Status: "active", OwnerOrgID: "grp-2", OwnerUserID: "carol"},  // other group
+		{ID: "fmt-d", Prefix: "DD", TotalLength: 9, Status: "disabled", OwnerOrgID: "grp-1", OwnerUserID: "alice"}, // alice disabled
 	}}
 
 	cases := []struct {
@@ -202,9 +202,9 @@ func TestAvailableCodeSchemesCreatorIsolation(t *testing.T) {
 func TestNormalizeSchemesOwnerScopedAndRestartStable(t *testing.T) {
 	in := []CodeScheme{
 		{ID: "fmt-1", Prefix: "GL", TotalLength: 12, Status: "active"},
-		{ID: "fmt-2", Prefix: "G1", TotalLength: 10, Status: "active", OwnerGroupID: "grp-1"},
-		{ID: "fmt-3", Prefix: "G1D", TotalLength: 11, Status: "disabled", OwnerGroupID: "grp-1"},
-		{ID: "fmt-4", Prefix: "G2", TotalLength: 14, Status: "active", OwnerGroupID: "grp-2"},
+		{ID: "fmt-2", Prefix: "G1", TotalLength: 10, Status: "active", OwnerOrgID: "grp-1"},
+		{ID: "fmt-3", Prefix: "G1D", TotalLength: 11, Status: "disabled", OwnerOrgID: "grp-1"},
+		{ID: "fmt-4", Prefix: "G2", TotalLength: 14, Status: "active", OwnerOrgID: "grp-2"},
 		{ID: "fmt-5", Prefix: "OLD", TotalLength: 12, Status: "retired"},
 		{ID: "fmt-6", Prefix: "BAD", TotalLength: 9, Status: "unknown"},
 	}
@@ -254,5 +254,42 @@ func TestNormalizeSchemesRevivesLegacyRegistry(t *testing.T) {
 	})
 	if got[0].Status != "retired" || got[1].Status != "active" {
 		t.Fatalf("legacy registry was not revived at the newest row: %+v", got)
+	}
+}
+
+// Upgrade migration: a config.json written by a pre-organization build stores
+// the scheme scope under the QUOTA-TIER field "ownerGroupId". On load, a
+// non-empty legacy owner is re-scoped into the default organization while
+// global schemes stay global — the scheme must not silently disappear.
+func TestMigrateLegacySchemeOwners(t *testing.T) {
+	raw := []byte(`{"codeSchemes":[
+		{"id":"fmt-g","prefix":"GL","totalLength":12,"status":"active"},
+		{"id":"fmt-q","prefix":"QQ","totalLength":10,"status":"active","ownerGroupId":"tier-2"}
+	]}`)
+	schemes := []CodeScheme{
+		{ID: "fmt-g", Prefix: "GL", TotalLength: 12, Status: "active"},
+		{ID: "fmt-q", Prefix: "QQ", TotalLength: 10, Status: "active"},
+	}
+	if !migrateLegacySchemeOwners(raw, schemes) {
+		t.Fatal("legacy ownerGroupId was not migrated")
+	}
+	if schemes[0].OwnerOrgID != "" {
+		t.Fatalf("global scheme must stay global, got ownerOrgID %q", schemes[0].OwnerOrgID)
+	}
+	if schemes[1].OwnerOrgID != "default" {
+		t.Fatalf("legacy quota-tier owner must land in the default organization, got %q", schemes[1].OwnerOrgID)
+	}
+	// Idempotent on the already-migrated in-memory slice: a second pass must
+	// not report a change (OwnerOrgID is no longer empty).
+	if migrateLegacySchemeOwners(raw, schemes) {
+		t.Fatal("re-migrating an already-migrated slice must be a no-op")
+	}
+	// A config that already carries the new ownerOrgId field must not be
+	// re-migrated either.
+	freshRaw := []byte(`{"codeSchemes":[
+		{"id":"fmt-q","prefix":"QQ","totalLength":10,"status":"active","ownerOrgId":"default"}
+	]}`)
+	if migrateLegacySchemeOwners(freshRaw, []CodeScheme{{ID: "fmt-q", Prefix: "QQ", TotalLength: 10, Status: "active", OwnerOrgID: "default"}}) {
+		t.Fatal("a config already using ownerOrgId must not be re-migrated")
 	}
 }

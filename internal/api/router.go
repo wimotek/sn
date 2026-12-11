@@ -207,6 +207,13 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/user-groups", s.chainPerm("users:manage", s.handleCreateGroup))
 	mux.HandleFunc("PATCH /api/user-groups/{id}", s.chainPerm("users:manage", s.handleUpdateGroup))
 	mux.HandleFunc("DELETE /api/user-groups/{id}", s.chainPerm("users:manage", s.handleDeleteGroup))
+	// Organizations (company/team boundaries) — a separate dimension from
+	// quota tiers and the code-scheme isolation boundary. Reading the list
+	// needs users:read; creating/updating/deleting is super-admin only.
+	mux.HandleFunc("GET /api/organizations", s.chainPerm("users:read", s.handleListOrganizations))
+	mux.HandleFunc("POST /api/organizations", s.orgOnly(s.handleCreateOrganization))
+	mux.HandleFunc("PATCH /api/organizations/{id}", s.orgOnly(s.handleUpdateOrganization))
+	mux.HandleFunc("DELETE /api/organizations/{id}", s.orgOnly(s.handleDeleteOrganization))
 
 	// Audit & scheduled tasks
 	mux.HandleFunc("GET /api/audit", s.chainPerm("audit:read", s.handleAuditLogs))

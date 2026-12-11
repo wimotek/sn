@@ -17,7 +17,8 @@ type AuthedRequest struct {
 	UserID      string
 	Username    string
 	Role        string
-	GroupID     string
+	GroupID     string // quota tier (lifetime code cap) — NOT an isolation boundary
+	OrgID       string // organization (company/team) — the code-scheme isolation boundary
 	Permissions []string
 }
 
@@ -50,11 +51,11 @@ func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *Auth
 		// Verify the account still exists and is active (revoked users cannot continue).
 		var status string
 		var permsJSON string
-		var groupID string
+		var groupID, orgID string
 		err = s.withStore(func(store *sql.DB) error {
 			return store.QueryRowContext(r.Context(),
-				`SELECT status, permissions_json, COALESCE(group_id,'') FROM users WHERE id = ?`, claims.Sub).
-				Scan(&status, &permsJSON, &groupID)
+				`SELECT status, permissions_json, COALESCE(group_id,''), COALESCE(org_id,'') FROM users WHERE id = ?`, claims.Sub).
+				Scan(&status, &permsJSON, &groupID, &orgID)
 		})
 		if err != nil || status != "active" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Account is no longer active"})
@@ -62,12 +63,16 @@ func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *Auth
 		}
 		var perms []string
 		_ = json.Unmarshal([]byte(permsJSON), &perms)
+		if orgID == "" {
+			orgID = defaultGroupID // orgs seed 'default' too; keeps legacy rows in scope
+		}
 
 		u := &AuthedRequest{
 			UserID:      claims.Sub,
 			Username:    claims.Username,
 			Role:        claims.Role,
 			GroupID:     groupID,
+			OrgID:       orgID,
 			Permissions: perms,
 		}
 		next(w, r, u)

@@ -214,18 +214,19 @@ type rpUser struct {
 	LastLoginAt     string
 	PasswordHash    string
 	GroupID         string
+	OrgID           string
 	QuotaOverride   int
 	CodesCreated    int
 }
 
 const rpUserColumns = `id, username, email, display_name, role, permissions_json, status, provider,
-	created_at, COALESCE(last_login_at, ''), password_hash, group_id, quota_override, codes_created`
+	created_at, COALESCE(last_login_at, ''), password_hash, group_id, COALESCE(org_id,''), quota_override, codes_created`
 
 func scanRPUser(scanner interface{ Scan(...any) error }) (*rpUser, error) {
 	var u rpUser
 	err := scanner.Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.Role, &u.PermissionsJSON,
 		&u.Status, &u.Provider, &u.CreatedAt, &u.LastLoginAt, &u.PasswordHash,
-		&u.GroupID, &u.QuotaOverride, &u.CodesCreated)
+		&u.GroupID, &u.OrgID, &u.QuotaOverride, &u.CodesCreated)
 	if err != nil {
 		return nil, err
 	}
@@ -288,6 +289,10 @@ func (s *Server) publicRPUser(ctx context.Context, u *rpUser) map[string]any {
 		lastLogin = u.LastLoginAt
 	}
 	q := s.resolveQuota(u.ID, u.Role, u.GroupID, u.QuotaOverride)
+	orgID := u.OrgID
+	if orgID == "" || orgID == "-" {
+		orgID = defaultOrgID
+	}
 	return map[string]any{
 		"id":               u.ID,
 		"username":         u.Username,
@@ -303,6 +308,8 @@ func (s *Server) publicRPUser(ctx context.Context, u *rpUser) map[string]any {
 		"hasLocalPassword": u.PasswordHash != "",
 		"groupId":          q.GroupID,
 		"groupName":        q.GroupName,
+		"orgId":            orgID,
+		"orgName":          s.orgName(orgID),
 		"quotaOverride":    u.QuotaOverride,
 		"codesCreated":     q.CodesCreated,
 		"quota":            q.Quota,

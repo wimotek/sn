@@ -102,8 +102,8 @@ export function CodesView({
       (sc) =>
         sc.prefix.toUpperCase().includes(schemeSearch) ||
         String(sc.totalLength).includes(schemeSearch) ||
-        (sc.ownerGroupId
-          ? 'GROUP'
+        (sc.ownerOrgId
+          ? 'ORG'
           : 'GLOBAL').includes(schemeSearch) ||
         (sc.createdBy ?? '').toUpperCase().includes(schemeSearch)
     );
@@ -706,7 +706,7 @@ export function CodesView({
                 >
                   {filteredSchemes.map((sc) => (
                     <option key={sc.id} value={sc.id}>
-                      {sc.prefix} · {sc.totalLength} 位{sc.ownerGroupId ? ' · 本组' : ' · 全局'}
+                      {sc.prefix} · {sc.totalLength} 位{sc.ownerOrgId ? ' · 本组织' : ' · 全局'}
                     </option>
                   ))}
                 </select>
@@ -732,7 +732,7 @@ export function CodesView({
                     type="text"
                     value={schemeQuery}
                     onChange={(e) => setSchemeQuery(e.target.value)}
-                    placeholder={lang === 'zh-CN' ? '搜索码制：前缀 / 长度 / 全局·本组' : 'Search formats: prefix / length / global·group'}
+                    placeholder={lang === 'zh-CN' ? '搜索码制：前缀 / 长度 / 全局·本组织' : 'Search formats: prefix / length / global·organization'}
                     className="w-64 rounded border border-emerald-300 bg-white py-0.5 pl-7 pr-2 text-xs text-emerald-900 placeholder:text-emerald-500/70 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200"
                   />
                 </div>

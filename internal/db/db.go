@@ -353,12 +353,26 @@ func (s *Store) Migrate(ctx context.Context) error {
 		// User groups are quota tiers (flat, not a tree). Each group carries a
 		// default lifetime code quota; a user can override it individually.
 		// quota = -1 means unlimited. super_admin is always unlimited regardless.
+		// NOTE: a quota tier is NOT an organization. Organizations are a
+		// separate dimension (see the organizations table) and own the
+		// code-scheme isolation boundary.
 		`CREATE TABLE IF NOT EXISTS user_groups (
 			id VARCHAR(64) PRIMARY KEY,
 			name VARCHAR(128) NOT NULL UNIQUE,
 			quota INT NOT NULL DEFAULT -1,
 			description VARCHAR(255) NOT NULL DEFAULT '',
 			is_default INT NOT NULL DEFAULT 0,
+			created_at VARCHAR(64) NOT NULL
+		)`,
+		// Organizations are company/team boundaries — deliberately separate
+		// from quota tiers. Every user belongs to exactly one organization
+		// (users.org_id); code schemes are scoped by organization, never by
+		// quota tier. The "default" organization is seeded so upgraded
+		// deployments keep every existing user (and its schemes) in scope.
+		`CREATE TABLE IF NOT EXISTS organizations (
+			id VARCHAR(64) PRIMARY KEY,
+			name VARCHAR(128) NOT NULL UNIQUE,
+			description VARCHAR(255) NOT NULL DEFAULT '',
 			created_at VARCHAR(64) NOT NULL
 		)`,
 	}
@@ -396,6 +410,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 	// User groups / quota tiers: add columns to pre-existing databases and seed
 	// a single default group so every existing account has a valid tier.
 	if err := s.migrateUserQuotaSchema(ctx); err != nil {
+		return fmt.Errorf("migration error: %w", err)
+	}
+	// Organizations: a separate dimension from quota tiers. Add users.org_id
+	// and seed the default organization so every pre-existing user (and all
+	// legacy code schemes) stays in one scope.
+	if err := s.migrateOrganizationsSchema(ctx); err != nil {
 		return fmt.Errorf("migration error: %w", err)
 	}
 	// P1: promote free-text dealer/warranty values into master-data tables.
@@ -707,6 +727,36 @@ func (s *Store) migrateUserQuotaSchema(ctx context.Context) error {
 		_, err := s.DB.ExecContext(ctx,
 			`INSERT INTO user_groups (id, name, quota, description, is_default, created_at)
 			 VALUES ('default', '默认组 / Default', -1, 'Default tier with unlimited quota', 1, ?)`,
+			time.Now().UTC().Format(time.RFC3339))
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateOrganizationsSchema adds the organization dimension. It is idempotent:
+// ensureColumns only issues ALTER for missing columns, and the default
+// organization is inserted only when absent. users.org_id defaults to
+// 'default', so every pre-existing user automatically lands in the default
+// organization — matching how legacy code schemes (stored under the old quota
+// tier) are re-scoped by the config layer at load time.
+func (s *Store) migrateOrganizationsSchema(ctx context.Context) error {
+	if err := s.ensureColumns(ctx, "users", []migrationColumn{
+		// org_id is the organization (company/team) the user belongs to.
+		// It is the isolation boundary for code schemes — NOT a quota tier.
+		{name: "org_id", definition: "VARCHAR(64) NOT NULL DEFAULT 'default'"},
+	}); err != nil {
+		return err
+	}
+	var orgCount int
+	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM organizations WHERE id = 'default'`).Scan(&orgCount); err != nil {
+		return err
+	}
+	if orgCount == 0 {
+		_, err := s.DB.ExecContext(ctx,
+			`INSERT INTO organizations (id, name, description, created_at)
+			 VALUES ('default', '默认组织 / Default', 'Default organization for pre-existing users and schemes', ?)`,
 			time.Now().UTC().Format(time.RFC3339))
 		if err != nil {
 			return err

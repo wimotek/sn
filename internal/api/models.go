@@ -31,13 +31,18 @@ type UserAccount struct {
 	Provider    string   `json:"provider"`
 	CreatedAt   string   `json:"createdAt"`
 	LastLoginAt *string  `json:"lastLoginAt"`
-	// Quota tier membership + lifetime code usage.
+	// Quota tier membership + lifetime code usage. A quota tier is a billing
+	// knob only — it is NOT the data-isolation boundary.
 	GroupID       string `json:"groupId"`
 	GroupName     string `json:"groupName,omitempty"`
 	QuotaOverride int    `json:"quotaOverride"` // -1 = inherit group
 	CodesCreated  int    `json:"codesCreated"`
 	Quota         int    `json:"quota"`     // effective lifetime cap (-1 = unlimited)
 	QuotaLeft     int    `json:"quotaLeft"` // -1 = unlimited
+	// Organization (company/team) membership — the code-scheme isolation
+	// boundary. Every user belongs to exactly one organization.
+	OrgID   string `json:"orgId"`
+	OrgName string `json:"orgName,omitempty"`
 }
 
 // UserGroup is a flat quota tier. quota = -1 means unlimited.

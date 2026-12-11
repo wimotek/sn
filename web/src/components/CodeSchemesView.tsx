@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Boxes, ChevronLeft, ChevronRight, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
-import type { CodeScheme, CodeSchemeGroup, Language } from '../core/types';
+import type { CodeScheme, Language, Organization } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import { useToast } from './ToastProvider';
@@ -8,8 +8,8 @@ import { useToast } from './ToastProvider';
 interface RegistryResponse {
   schemes: CodeScheme[];
   allSchemes?: CodeScheme[];
-  groups?: CodeSchemeGroup[];
-  groupID?: string;
+  organizations?: Organization[];
+  orgID?: string;
   canManageAll?: boolean;
   canCreate?: boolean;
   minLength?: number;
@@ -30,8 +30,8 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
     lang === 'zh-CN' ? zh : lang === 'ja-JP' ? ja : en;
 
   const [rows, setRows] = useState<CodeScheme[]>([]);
-  const [groups, setGroups] = useState<CodeSchemeGroup[]>([]);
-  const [groupID, setGroupID] = useState('');
+  const [orgs, setOrgs] = useState<Organization[]>([]);
+  const [orgID, setOrgID] = useState('');
   const [canManageAll, setCanManageAll] = useState(false);
   const [canCreate, setCanCreate] = useState(false);
   const [minLength, setMinLength] = useState(8);
@@ -53,8 +53,8 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
     try {
       const res = await apiFetch<RegistryResponse>('/api/code-schemes');
       setRows(res.allSchemes ?? res.schemes ?? []);
-      setGroups(res.groups ?? []);
-      setGroupID(res.groupID ?? '');
+      setOrgs(res.organizations ?? []);
+      setOrgID(res.orgID ?? '');
       setCanManageAll(res.canManageAll ?? false);
       setCanCreate(res.canCreate ?? (res.canManageAll ?? false));
       setMinLength(res.minLength ?? 8);
@@ -72,14 +72,15 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
 
   // The new scheme's destination is decided by the server from the caller's
   // role: a super admin creates GLOBAL schemes only, an operator creates for
-  // their own group and the row is bound to their account. So the create form
-  // has no owner picker — it just states where the new scheme will land.
+  // their own organization and the row is bound to their account. So the
+  // create form has no owner picker — it just states where the new scheme
+  // will land.
   const ownerLabel = canManageAll
     ? L('全局（对所有人生效）', 'Global (applies to everyone)', 'グローバル（全員に適用）')
-    : L('本组 · 自动绑定到你的账号', 'Own group · bound to your account', '自グループ・あなたのアカウントに紐付け');
+    : L('本组织 · 自动绑定到你的账号', 'Own organization · bound to your account', '自社組織・あなたのアカウントに紐付け');
 
   const ownerName = (id?: string) =>
-    id ? groups.find((g) => g.id === id)?.name ?? id : L('全局', 'Global', 'グローバル');
+    id ? orgs.find((o) => o.id === id)?.name ?? id : L('全局', 'Global', 'グローバル');
 
   const stats = useMemo(
     () => ({
@@ -95,9 +96,9 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
     const q = query.trim().toUpperCase();
     return rows.filter((s) => {
       if (statusFilter !== 'all' && s.status !== statusFilter) return false;
-      if (ownerFilter === 'global' && s.ownerGroupId) return false;
-      if (ownerFilter === 'group' && !s.ownerGroupId) return false;
-      if (ownerFilter.startsWith('id:') && s.ownerGroupId !== ownerFilter.slice(3)) return false;
+      if (ownerFilter === 'global' && s.ownerOrgId) return false;
+      if (ownerFilter === 'org' && !s.ownerOrgId) return false;
+      if (ownerFilter.startsWith('id:') && s.ownerOrgId !== ownerFilter.slice(3)) return false;
       if (!q) return true;
       return (
         s.prefix.toUpperCase().includes(q) ||
@@ -294,14 +295,14 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
             <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
               {canManageAll
                 ? L(
-                    '你作为超级管理员只创建全局码制（对所有人生效）；各组的私有码制由该组的操作员自行创建，但你可管理全部。',
-                    'As a super admin you create GLOBAL schemes (they apply to everyone); group members create their own group schemes, but you can manage all of them.',
-                    'スーパー管理者として作成できるのはグローバル形式（全員に適用）のみ。各グループの形式は該当オペレーターが作成しますが、すべて管理できます。'
+                    '你作为超级管理员只创建全局码制（对所有人生效）；各组织的私有码制由该组织成员自行创建，但你可管理全部。',
+                    'As a super admin you create GLOBAL schemes (they apply to everyone); organization members create their own organization schemes, but you can manage all of them.',
+                    'スーパー管理者として作成できるのはグローバル形式（全員に適用）のみ。各組織の形式は該当メンバーが作成しますが、すべて管理できます。'
                   )
                 : L(
-                    '你只能为本用户组创建码制，新码制会自动绑定到你的账号：同组其它成员看不到也用它生码，只有你能管理。全局码制由超级管理员创建。',
-                    'You can only create schemes for your own group, and each new one is bound to your account: other members of the group cannot see it or generate under it — only you can manage it. Global schemes are created by a super admin.',
-                    '作成できるのは自グループの形式のみで、新規形式はあなたのアカウントに自動紐付けられます。同グループの他のメンバーは閲覧・生成できず、管理もあなたのみ可能です。グローバル形式はスーパー管理者が作成します。'
+                    '你只能为本组织创建码制，新码制会自动绑定到你的账号：同组织其它成员看不到也用它生码，只有你能管理。全局码制由超级管理员创建。',
+                    'You can only create schemes for your own organization, and each new one is bound to your account: other members of the organization cannot see it or generate under it — only you can manage it. Global schemes are created by a super admin.',
+                    '作成できるのは自組織の形式のみで、新規形式はあなたのアカウントに自動紐付けられます。同組織の他のメンバーは閲覧・生成できず、管理もあなたのみ可能です。グローバル形式はスーパー管理者が作成します。'
                   )}
             </p>
           </>
@@ -371,10 +372,10 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
             >
               <option value="all">{L('全部', 'All', 'すべて')}</option>
               <option value="global">{L('全局', 'Global', 'グローバル')}</option>
-              <option value="group">{L('任意用户组', 'Any group', '任意グループ')}</option>
-              {groups.map((g) => (
-                <option key={g.id} value={`id:${g.id}`}>
-                  {g.name}
+              <option value="org">{L('任意组织', 'Any organization', '任意の組織')}</option>
+              {orgs.map((o) => (
+                <option key={o.id} value={`id:${o.id}`}>
+                  {o.name}
                 </option>
               ))}
             </select>
@@ -468,7 +469,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                   const canManage = s.canManage ?? canManageAll;
                   const issued = s.issuedCount ?? 0;
                   const canDelete = canManage && issued === 0;
-                  const isPrivate = !!s.ownerGroupId && !!s.ownerUserId;
+                  const isPrivate = !!s.ownerOrgId && !!s.ownerUserId;
                   return (
                     <tr key={s.id} data-scheme-id={s.id}>
                       <td className="px-3 py-2 font-mono text-slate-500 dark:text-slate-400">{s.id}</td>
@@ -482,7 +483,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                       <td className="px-3 py-2">
                         <span className="inline-flex flex-col gap-0.5">
                           <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                            {ownerName(s.ownerGroupId)}
+                            {ownerName(s.ownerOrgId)}
                           </span>
                           {isPrivate && (
                             <span
@@ -492,14 +493,14 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                               {L(`私有 · ${s.ownerUserId}`, `Private · ${s.ownerUserId}`, `プライベート · ${s.ownerUserId}`)}
                             </span>
                           )}
-                          {!isPrivate && !s.ownerGroupId && (
+                          {!isPrivate && !s.ownerOrgId && (
                             <span className="rounded bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
                               {L('全员可用', 'Everyone', '全員利用可')}
                             </span>
                           )}
-                          {!isPrivate && s.ownerGroupId && (
+                          {!isPrivate && s.ownerOrgId && (
                             <span className="rounded bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
-                              {L('组内公共', 'Group shared', 'グループ共有')}
+                              {L('组织内公共', 'Org shared', '組織共有')}
                             </span>
                           )}
                         </span>

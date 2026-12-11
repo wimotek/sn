@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Layers, Lock, Plus, Shield, Trash2, Unlink, Unlock, UserCheck, X } from 'lucide-react';
-import { ROLE_PERMISSIONS, type Language, type Permission, type RoleName, type UserAccount, type UserGroup } from '../core/types';
+import { Building2, Layers, Lock, Plus, Shield, Trash2, Unlink, Unlock, UserCheck, X } from 'lucide-react';
+import { ROLE_PERMISSIONS, type Language, type Organization, type Permission, type RoleName, type UserAccount, type UserGroup } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import { useToast } from './ToastProvider';
@@ -20,6 +20,7 @@ const ALL_PERMS: Permission[] = [
   'tasks:manage',
   'integrations:manage',
   'settings:write',
+  'schemes:write',
 ];
 
 export function UsersView({
@@ -36,6 +37,7 @@ export function UsersView({
 
   const [users, setUsers] = useState<UserAccount[]>([]);
   const [groups, setGroups] = useState<UserGroup[]>([]);
+  const [orgs, setOrgs] = useState<Organization[]>([]);
   const [allowRegistration, setAllowRegistration] = useState(false);
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
@@ -48,6 +50,7 @@ export function UsersView({
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<RoleName>('operator');
   const [createGroupId, setCreateGroupId] = useState('default');
+  const [createOrgId, setCreateOrgId] = useState('default');
   const [createError, setCreateError] = useState<string | null>(null);
 
   // Permission modal
@@ -55,11 +58,17 @@ export function UsersView({
   const [editRole, setEditRole] = useState<RoleName>('operator');
   const [editPerms, setEditPerms] = useState<Set<Permission>>(new Set());
   const [editGroupId, setEditGroupId] = useState('default');
+  const [editOrgId, setEditOrgId] = useState('default');
   const [editQuotaOverride, setEditQuotaOverride] = useState('-1');
 
   // Group management form
   const [groupName, setGroupName] = useState('');
   const [groupQuota, setGroupQuota] = useState('-1');
+
+  // Organization management form (company/team — separate from quota tiers)
+  const [orgName, setOrgName] = useState('');
+  const [orgDesc, setOrgDesc] = useState('');
+  const [orgBusy, setOrgBusy] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -73,6 +82,13 @@ export function UsersView({
       } catch {
         // Older backends without user-groups are still usable.
         setGroups([]);
+      }
+      try {
+        const o = await apiFetch<{ organizations: Organization[] }>('/api/organizations');
+        setOrgs(o.organizations);
+      } catch {
+        // Older backends without organizations are still usable.
+        setOrgs([]);
       }
     } catch (err: any) {
       toast.error(err.message || 'Failed to load users');
@@ -111,13 +127,23 @@ export function UsersView({
     try {
       await apiFetch('/api/users', {
         method: 'POST',
-        body: { username, email, displayName, password, role, groupId: createGroupId },
+        body: {
+          username,
+          email,
+          displayName,
+          password,
+          role,
+          groupId: createGroupId,
+          // Organization is a super-admin decision; non-admins get the default.
+          ...(isSuperAdmin ? { orgId: createOrgId } : {}),
+        },
       });
       toast.success(lang === 'zh-CN' ? `已创建用户 ${username}` : `Created user ${username}`);
       setUsername('');
       setEmail('');
       setDisplayName('');
       setPassword('');
+      setCreateOrgId('default');
       setShowCreate(false);
       await load();
     } catch (err: any) {
@@ -233,11 +259,55 @@ export function UsersView({
     }
   };
 
+  // ---- Organization (company/team) management: super-admin only ----
+
+  const handleCreateOrganization = async () => {
+    const name = orgName.trim();
+    if (!name) {
+      toast.error(lang === 'zh-CN' ? '请输入组织名称' : 'Enter an organization name');
+      return;
+    }
+    setOrgBusy(true);
+    try {
+      await apiFetch('/api/organizations', {
+        method: 'POST',
+        body: { name, description: orgDesc.trim() },
+      });
+      setOrgName('');
+      setOrgDesc('');
+      toast.success(lang === 'zh-CN' ? `已创建组织 ${name}` : `Created organization ${name}`);
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setOrgBusy(false);
+    }
+  };
+
+  const handleDeleteOrganization = async (o: Organization) => {
+    if (!window.confirm(
+      lang === 'zh-CN'
+        ? `删除组织「${o.name}」？该组织成员将移回默认组织。仍持有码制的组织无法删除。`
+        : `Delete organization "${o.name}"? Members will move to the default organization. An organization that still owns code schemes cannot be deleted.`
+    )) return;
+    setOrgBusy(true);
+    try {
+      await apiFetch(`/api/organizations/${encodeURIComponent(o.id)}`, { method: 'DELETE' });
+      toast.success(lang === 'zh-CN' ? '组织已删除' : 'Organization deleted');
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setOrgBusy(false);
+    }
+  };
+
   const openPermEditor = (u: UserAccount) => {
     setEditingUser(u);
     setEditRole(u.role);
     setEditPerms(new Set(u.permissions));
     setEditGroupId(u.groupId || 'default');
+    setEditOrgId(u.orgId || 'default');
     setEditQuotaOverride(String(u.quotaOverride ?? -1));
   };
 
@@ -254,16 +324,20 @@ export function UsersView({
         permissions: Array.from(editPerms),
         groupId: editGroupId,
       };
-      // Only send the override when the admin is a super_admin (backend enforces).
-      if (isSuperAdmin) patch.quotaOverride = parsedOverride;
+      // Only a super admin may assign the override or move a user between
+      // organizations (both are super-admin-only on the backend).
+      if (isSuperAdmin) {
+        patch.quotaOverride = parsedOverride;
+        patch.orgId = editOrgId;
+      }
       await apiFetch(`/api/users/${editingUser.id}`, {
         method: 'PATCH',
         body: patch,
       });
       toast.success(
         lang === 'zh-CN'
-          ? `已更新 ${editingUser.username} 的角色、分组与额度`
-          : `Updated role, group and quota for ${editingUser.username}`
+          ? `已更新 ${editingUser.username} 的角色、组织、分组与额度`
+          : `Updated role, organization, group and quota for ${editingUser.username}`
       );
       setEditingUser(null);
       await load();
@@ -430,6 +504,29 @@ export function UsersView({
                 ))}
               </select>
             </div>
+
+            {isSuperAdmin && (
+              <div className="space-y-1">
+                <label htmlFor="u-org" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                  {lang === 'zh-CN' ? '所属组织（公司 / 团队）' : 'Organization (company / team)'}
+                </label>
+                <select
+                  id="u-org"
+                  value={createOrgId}
+                  onChange={(e) => setCreateOrgId(e.target.value)}
+                  className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  {(orgs.length > 0 ? orgs : [{ id: 'default', name: 'Default' } as Organization]).map((o) => (
+                    <option key={o.id} value={o.id}>{o.name}</option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                  {lang === 'zh-CN'
+                    ? '组织是码制隔离边界，与配额档位相互独立；仅超管可指定。'
+                    : 'The organization is the code-scheme isolation boundary, independent of the quota tier. Only a super admin can assign it.'}
+                </p>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2 pt-2">
@@ -549,6 +646,99 @@ export function UsersView({
         </div>
       </section>
 
+      {/* Organization Management */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-4">
+        <div className="flex items-center gap-2">
+          <Building2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
+          <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+            {lang === 'zh-CN' ? '组织（公司 / 团队）' : 'Organizations (Company / Team)'}
+          </h2>
+        </div>
+        <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+          {lang === 'zh-CN'
+            ? '组织是公司 / 团队的边界，与上面的配额分组相互独立。每个用户恰好属于一个组织，码制按组织隔离；默认组织用于承接升级前的存量用户与码制。'
+            : 'An organization is the company/team boundary and is independent from the quota tiers above. Each user belongs to exactly one organization, and code schemes are isolated per organization; the default organization carries over pre-existing users and schemes.'}
+        </p>
+
+        {isSuperAdmin && (
+          <div className="flex flex-wrap items-end gap-2">
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '组织名称' : 'Organization name'}
+              </label>
+              <input
+                type="text"
+                value={orgName}
+                onChange={(e) => setOrgName(e.target.value)}
+                placeholder={lang === 'zh-CN' ? '如：华东分公司' : 'e.g. East Branch'}
+                className="ergo-input rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <div className="space-y-1">
+              <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '描述（可选）' : 'Description (optional)'}
+              </label>
+              <input
+                type="text"
+                value={orgDesc}
+                onChange={(e) => setOrgDesc(e.target.value)}
+                placeholder={lang === 'zh-CN' ? '如：负责华东区销售' : 'e.g. Handles East region sales'}
+                className="ergo-input w-56 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+            <button
+              type="button"
+              disabled={orgBusy}
+              onClick={() => void handleCreateOrganization()}
+              className="inline-flex items-center gap-1 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 disabled:opacity-50 dark:bg-emerald-600"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {lang === 'zh-CN' ? '新建组织' : 'Create Organization'}
+            </button>
+          </div>
+        )}
+
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-100 text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '组织' : 'Organization'}</th>
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '描述' : 'Description'}</th>
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '成员数' : 'Members'}</th>
+                <th className="py-2 text-right font-medium">{lang === 'zh-CN' ? '操作' : 'Actions'}</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
+              {orgs.map((o) => (
+                <tr key={o.id}>
+                  <td className="py-2 font-medium text-slate-800 dark:text-slate-200">
+                    {o.name}
+                    {o.id === 'default' && (
+                      <span className="ml-2 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                        {lang === 'zh-CN' ? '默认' : 'default'}
+                      </span>
+                    )}
+                  </td>
+                  <td className="py-2 text-slate-500 dark:text-slate-400">{o.description || '—'}</td>
+                  <td className="py-2 tabular-nums text-slate-600 dark:text-slate-400">{o.memberCount ?? 0}</td>
+                  <td className="py-2 text-right">
+                    {isSuperAdmin && o.id !== 'default' && (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteOrganization(o)}
+                        className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:border-rose-400 dark:border-slate-700 dark:text-rose-400"
+                      >
+                        {lang === 'zh-CN' ? '删除' : 'Delete'}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
       {/* Users Table */}
       <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden">
         <div className="overflow-x-auto">
@@ -558,6 +748,7 @@ export function UsersView({
                 <th className="px-5 py-2.5 font-medium">{lang === 'zh-CN' ? '用户' : 'User'}</th>
                 <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '认证来源' : 'Provider'}</th>
                 <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '角色 / 权限数' : 'Role / Perms'}</th>
+                <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '组织' : 'Organization'}</th>
                 <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '分组 / 码额度' : 'Group / Quota'}</th>
                 <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '状态' : 'Status'}</th>
                 <th className="px-5 py-2.5 font-medium text-right">{lang === 'zh-CN' ? '操作' : 'Actions'}</th>
@@ -566,7 +757,7 @@ export function UsersView({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {loading ? (
                 <tr>
-                  <td colSpan={6} className="px-5 py-8 text-center text-slate-500">
+                  <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
                     {t('loading')}
                   </td>
                 </tr>
@@ -624,6 +815,11 @@ export function UsersView({
                     </td>
                     <td className="px-3 py-3 font-mono text-slate-700 dark:text-slate-300 tabular-nums">
                       {u.role} · {u.permissions.length} perms
+                    </td>
+                    <td className="px-3 py-3 tabular-nums">
+                      <div className="text-slate-700 dark:text-slate-300">
+                        {u.orgName || u.orgId || 'default'}
+                      </div>
                     </td>
                     <td className="px-3 py-3 tabular-nums">
                       <div className="text-slate-700 dark:text-slate-300">{u.groupName || u.groupId || 'default'}</div>
@@ -766,6 +962,33 @@ export function UsersView({
                     onChange={(e) => setEditQuotaOverride(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3">
+                <div>
+                  <label htmlFor="modal-org" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    {lang === 'zh-CN' ? '所属组织' : 'Organization'}
+                    {!isSuperAdmin && <span className="ml-1 text-amber-600">🔒</span>}
+                  </label>
+                  <select
+                    id="modal-org"
+                    disabled={!isSuperAdmin}
+                    value={editOrgId}
+                    onChange={(e) => setEditOrgId(e.target.value)}
+                    className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    {(orgs.length > 0 ? orgs : [{ id: 'default', name: 'Default' } as Organization]).map((o) => (
+                      <option key={o.id} value={o.id}>{o.name}</option>
+                    ))}
+                  </select>
+                  {isSuperAdmin && (
+                    <p className="mt-1 text-[11px] text-slate-400 dark:text-slate-500">
+                      {lang === 'zh-CN'
+                        ? '移动用户到其他组织会改变其可见码制范围；仅超管可操作。'
+                        : 'Moving a user to another organization changes their visible scheme scope; super admin only.'}
+                    </p>
+                  )}
                 </div>
               </div>
 
