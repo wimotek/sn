@@ -6,6 +6,8 @@ import { apiFetch, ApiError } from '../lib/api';
 interface PendingResponse {
   ticket: string;
   allowNewUserRegistration: boolean;
+  /** Invitation captured from the OIDC start request (token stays server-side). */
+  invitation?: { orgName: string; role: string; email: string; expiresAt: string; invalid?: boolean } | null;
   profile: {
     provider: string;
     email: string;
@@ -50,8 +52,9 @@ export function SsoLinkCard({ lang, ticket, returnTo, onResolved, onCancel }: Ss
         setPending(res);
         setDisplayName(res.profile.displayName || '');
         setUsername(res.profile.preferredUsername || res.profile.email.split('@')[0] || '');
-        // When registration is off, only binding is allowed.
-        setMode(res.allowNewUserRegistration ? 'register' : 'bind');
+        // When registration is off, only binding is allowed. An accepted
+        // invitation explicitly authorizes account creation in that org.
+        setMode(res.invitation && !res.invitation.invalid ? 'register' : (res.allowNewUserRegistration ? 'register' : 'bind'));
       } catch (err: any) {
         if (alive) setLoadError(err?.message || 'SSO pending profile is invalid or expired');
       }
@@ -126,6 +129,33 @@ export function SsoLinkCard({ lang, ticket, returnTo, onResolved, onCancel }: Ss
               {pending.profile.emailVerified ? ' · ✓ verified' : ''}
             </div>
           </div>
+
+          {pending.invitation && (
+            <div className={`mb-5 rounded-lg border px-3.5 py-3 text-xs ${
+              pending.invitation.invalid
+                ? 'border-rose-200 bg-rose-50 text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300'
+                : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
+            }`}>
+              {pending.invitation.invalid ? (
+                isZh ? '邀请链接已失效，注册将按默认组织处理或被拒绝。' : 'Invitation is no longer valid.'
+              ) : (
+                <>
+                  <div className="font-semibold">
+                    {isZh ? '受邀加入组织' : 'Invited organization'}: {pending.invitation.orgName}
+                  </div>
+                  <div className="mt-0.5">
+                    {isZh ? '角色' : 'Role'}: {pending.invitation.role}
+                    {pending.invitation.email ? ` · ${pending.invitation.email}` : ''}
+                  </div>
+                  {mode === 'bind' && (
+                    <div className="mt-1 opacity-80">
+                      {isZh ? '绑定已有账号不会改变其所属组织；请使用注册加入受邀组织。' : 'Binding an existing account will not change its organization; register to accept the invitation.'}
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          )}
 
           {/* Mode tabs. Register tab is hidden when the admin toggle is OFF. */}
           <div className="mb-5 flex items-center gap-1 rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">

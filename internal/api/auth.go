@@ -104,7 +104,10 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Get()
-	if !cfg.AllowAnyRegistration || !cfg.AllowRegistration {
+	// The global kill switch blocks every new-account path, including
+	// invitations. The legacy local-registration toggle and the default-org
+	// switch are checked after token validation so invites remain usable.
+	if !cfg.AllowAnyRegistration {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Public user registration is disabled by administrator"})
 		return
 	}
@@ -155,6 +158,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		orgID, role, perms = loaded.OrgID, loaded.Role, loaded.Permissions
 	} else if t := strings.TrimSpace(req.OrgID); t != "" && t != defaultOrgID {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Direct organization selection is disabled; use an invitation link"})
+		return
+	}
+	// An invitation is an explicit authorization to create an account, so it
+	// still works when anonymous signup into the default org is switched off.
+	if inv == nil && (!cfg.AllowRegistration || !cfg.AllowPublicDefaultOrgRegistration) {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "Public registration is disabled by administrator; an invitation is required",
+			"code":  "public_registration_disabled",
+		})
 		return
 	}
 	if _, _, err := s.findUserByUsername(cleanUser); err == nil {

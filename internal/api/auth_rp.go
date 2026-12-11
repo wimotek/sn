@@ -55,7 +55,17 @@ type loginTxn struct {
 	ClientID    string `json:"clientId"`
 	RedirectURI string `json:"redirectUri"`
 	ReturnTo    string `json:"returnTo"`
+	InviteToken string `json:"inviteToken,omitempty"`
 	CreatedAt   int64  `json:"createdAt"`
+}
+
+// ssoPending keeps the verified IdP profile together with the invitation that
+// was presented when the OIDC flow started. Both live only in the single-use
+// 10-minute cache; the raw token is never persisted to the database and is
+// consumed only if the first-time user completes registration.
+type ssoPending struct {
+	Profile     auth.VerifiedProfile `json:"profile"`
+	InviteToken string               `json:"inviteToken,omitempty"`
 }
 
 type exchangeTicket struct {
@@ -430,6 +440,18 @@ func (s *Server) handleRPLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	returnTo := auth.SafeReturnTo(r.URL.Query().Get("returnTo"), "/")
+	// Invitation token travels inside the server-side login transaction, not
+	// through the IdP or the browser callback. Validate it up front so an
+	// expired/revoked link cannot produce a misleading pending profile.
+	inviteToken := strings.TrimSpace(r.URL.Query().Get("invite"))
+	if inviteToken != "" {
+		if _, ok := s.lookupInvitationByToken(inviteToken); !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{
+				"error": "Invitation is invalid, expired or already used", "code": "invalid_invitation",
+			})
+			return
+		}
+	}
 	verifier, challenge, err := auth.NewPKCE()
 	if err != nil {
 		ssoFailure(w, err)
@@ -448,7 +470,7 @@ func (s *Server) handleRPLogin(w http.ResponseWriter, r *http.Request) {
 	txn := loginTxn{
 		State: state, Nonce: nonce, Verifier: verifier,
 		ClientID: cfg.ClientID, RedirectURI: cfg.RedirectURI,
-		ReturnTo: returnTo, CreatedAt: time.Now().Unix(),
+		ReturnTo: returnTo, InviteToken: inviteToken, CreatedAt: time.Now().Unix(),
 	}
 	if err := s.ssoPut(r.Context(), txnKey(state), txn, ssoTTL); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "sso_store_failed"})
@@ -570,7 +592,9 @@ func (s *Server) handleRPCallback(w http.ResponseWriter, r *http.Request) {
 
 	// First-time OIDC user: verified profile lives in a single-use 10m cache.
 	ticket := randomID()
-	if err := s.ssoPut(r.Context(), pendingKey(ticket), profile, ssoTTL); err != nil {
+	if err := s.ssoPut(r.Context(), pendingKey(ticket), ssoPending{
+		Profile: *profile, InviteToken: txn.InviteToken,
+	}, ssoTTL); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "sso_store_failed"})
 		return
 	}
@@ -604,14 +628,35 @@ func (s *Server) handleRPExchange(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRPPending(w http.ResponseWriter, r *http.Request) {
 	auth.NoStore(w)
 	ticket := r.URL.Query().Get("ticket")
-	var profile auth.VerifiedProfile
-	if ticket == "" || !s.ssoPeek(r.Context(), pendingKey(ticket), &profile) {
+	var pending ssoPending
+	if ticket == "" || !s.ssoPeek(r.Context(), pendingKey(ticket), &pending) {
 		writeJSON(w, http.StatusGone, map[string]any{"error": "SSO pending profile expired or already used", "code": "pending_expired"})
 		return
 	}
+	profile := pending.Profile
+	cfg := s.cfgMgr.Get()
+	allowRegister := cfg.AllowAnyRegistration
+	// An invitation is an explicit grant: it can open the register branch even
+	// when the generic OIDC new-user toggle is off, but never overrides the
+	// platform-wide kill switch.
+	if allowRegister && pending.InviteToken == "" {
+		allowRegister = s.ssoConfig().AllowNewUserRegistration
+	}
+	var preview map[string]any
+	if pending.InviteToken != "" {
+		if inv, ok := s.lookupInvitationByToken(pending.InviteToken); ok {
+			preview = map[string]any{
+				"orgName": s.orgName(inv.OrgID), "role": inv.Role, "email": inv.Email,
+				"expiresAt": inv.ExpiresAt,
+			}
+		} else {
+			preview = map[string]any{"invalid": true}
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ticket":                   ticket,
-		"allowNewUserRegistration": s.cfgMgr.Get().AllowAnyRegistration && s.ssoConfig().AllowNewUserRegistration,
+		"allowNewUserRegistration": allowRegister,
+		"invitation":               preview,
 		"profile": map[string]any{
 			"provider":          profile.Provider,
 			"email":             profile.Email,
@@ -633,11 +678,12 @@ func (s *Server) handleRPBind(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid payload", "code": "invalid_payload"})
 		return
 	}
-	var profile auth.VerifiedProfile
-	if req.Ticket == "" || !s.ssoPeek(r.Context(), pendingKey(req.Ticket), &profile) {
+	var pending ssoPending
+	if req.Ticket == "" || !s.ssoPeek(r.Context(), pendingKey(req.Ticket), &pending) {
 		writeJSON(w, http.StatusGone, map[string]any{"error": "SSO pending profile expired or already used", "code": "pending_expired"})
 		return
 	}
+	profile := pending.Profile
 	u, err := s.loadRPUserByUsername(r.Context(), strings.TrimSpace(req.Username))
 	if err != nil || u.PasswordHash == "" || !auth.VerifyPassword(req.Password, u.PasswordHash) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Invalid local username or password", "code": "invalid_credentials"})
@@ -664,7 +710,7 @@ func (s *Server) handleRPBind(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var discard auth.VerifiedProfile
+	var discard ssoPending
 	if !s.ssoTake(r.Context(), pendingKey(req.Ticket), &discard) {
 		writeJSON(w, http.StatusGone, map[string]any{"error": "SSO pending profile expired or already used", "code": "pending_expired"})
 		return
@@ -694,8 +740,9 @@ func (s *Server) handleRPBind(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRPRegister(w http.ResponseWriter, r *http.Request) {
 	auth.NoStore(w)
-	// Enforced server-side so hiding the UI tab can never be bypassed.
-	if !s.cfgMgr.Get().AllowAnyRegistration || !s.ssoConfig().AllowNewUserRegistration {
+	// The platform-wide kill switch always wins; the OIDC-specific and
+	// default-org toggles are checked below once the invitation is known.
+	if !s.cfgMgr.Get().AllowAnyRegistration {
 		writeJSON(w, http.StatusForbidden, map[string]any{
 			"error": "New user registration is disabled. Please bind an existing local account or contact an administrator.",
 			"code":  "registration_disabled",
@@ -712,11 +759,12 @@ func (s *Server) handleRPRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid payload", "code": "invalid_payload"})
 		return
 	}
-	var profile auth.VerifiedProfile
-	if req.Ticket == "" || !s.ssoPeek(r.Context(), pendingKey(req.Ticket), &profile) {
+	var pending ssoPending
+	if req.Ticket == "" || !s.ssoPeek(r.Context(), pendingKey(req.Ticket), &pending) {
 		writeJSON(w, http.StatusGone, map[string]any{"error": "SSO pending profile expired or already used", "code": "pending_expired"})
 		return
 	}
+	profile := pending.Profile
 	username := strings.TrimSpace(req.Username)
 	if len(username) < 3 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Username must be at least 3 characters", "code": "invalid_username"})
@@ -728,6 +776,31 @@ func (s *Server) handleRPRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	if profile.Email == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "The identity provider did not return an email address", "code": "email_required"})
+		return
+	}
+	// The invitation comes from the server-side OIDC transaction; a client
+	// cannot inject a different token in this request body.
+	role := "viewer"
+	perms := parseJSONArray(viewerPermissionsJSON)
+	orgID := defaultOrgID
+	var inv *OrgInvitation
+	if strings.TrimSpace(pending.InviteToken) != "" {
+		loaded, ok := s.lookupInvitationByToken(pending.InviteToken)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invitation is invalid, expired or already used", "code": "invalid_invitation"})
+			return
+		}
+		if loaded.Email != "" && !strings.EqualFold(loaded.Email, profile.Email) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "This invitation is bound to a different email address", "code": "invitation_email_mismatch"})
+			return
+		}
+		inv = &loaded
+		role, perms, orgID = loaded.Role, loaded.Permissions, loaded.OrgID
+	} else if !s.ssoConfig().AllowNewUserRegistration || !s.cfgMgr.Get().AllowPublicDefaultOrgRegistration {
+		writeJSON(w, http.StatusForbidden, map[string]any{
+			"error": "New user registration is disabled. Please bind an existing local account or contact an administrator.",
+			"code":  "registration_disabled",
+		})
 		return
 	}
 	st, _ := s.ssoDeps()
@@ -755,7 +828,7 @@ func (s *Server) handleRPRegister(w http.ResponseWriter, r *http.Request) {
 		}
 		passwordHash = h
 	}
-	var discard auth.VerifiedProfile
+	var discard ssoPending
 	if !s.ssoTake(r.Context(), pendingKey(req.Ticket), &discard) {
 		writeJSON(w, http.StatusGone, map[string]any{"error": "SSO pending profile expired or already used", "code": "pending_expired"})
 		return
@@ -771,10 +844,15 @@ func (s *Server) handleRPRegister(w http.ResponseWriter, r *http.Request) {
 	userID := "usr-" + randomID()
 	identityID := "oidc-" + randomID()
 	if err := st.WithWriteTx(r.Context(), func(tx *sql.Tx) error {
+		if inv != nil {
+			if err := consumeInvitationTx(r.Context(), tx, *inv, now); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(r.Context(),
 			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at, last_login_at, org_id)
-			 VALUES (?, ?, ?, ?, ?, 'viewer', ?, 'active', 'wimotek_oauth', ?, ?, ?)`,
-			userID, username, profile.Email, displayName, passwordHash, viewerPermissionsJSON, now, now, defaultOrgID); err != nil {
+			 VALUES (?, ?, ?, ?, ?, ?, ?, 'active', 'wimotek_oauth', ?, ?, ?)`,
+			userID, username, profile.Email, displayName, passwordHash, role, marshalJSON(perms), now, now, orgID); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(r.Context(),
@@ -782,11 +860,18 @@ func (s *Server) handleRPRegister(w http.ResponseWriter, r *http.Request) {
 			identityID, userID, profile.Provider, profile.Sub, profile.Email, now)
 		return err
 	}); err != nil {
+		if errors.Is(err, errInvitationUnavailable) {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invitation is invalid, expired or already used", "code": "invalid_invitation"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "register_failed"})
 		return
 	}
-	s.ssoAudit(r, username, "viewer", "auth.sso.register", userID, "success",
-		fmt.Sprintf("Registered new viewer account from %s identity", profile.Provider))
+	detail := fmt.Sprintf("Registered new %s account from %s identity (org %s)", role, profile.Provider, orgID)
+	if inv != nil {
+		detail += " via invitation " + inv.ID
+	}
+	s.ssoAudit(r, username, role, "auth.sso.register", userID, "success", detail)
 	u, err := s.loadRPUser(r.Context(), userID)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "user_lookup_failed"})

@@ -147,6 +147,9 @@ export function PublicGateway({
     const raw = `${window.location.pathname}${window.location.search}`;
     const returnTo = raw.startsWith('/') && !raw.startsWith('//') ? raw : '/';
     const params = new URLSearchParams({ returnTo });
+    // Carry the invite through the server-side OIDC transaction so SSO
+    // first-time registration lands in the invited organization too.
+    if (inviteToken.trim()) params.set('invite', inviteToken.trim());
     // prompt=login / max_age=0 forces fresh authentication (switch account).
     if (prompt) {
       params.set('prompt', prompt);

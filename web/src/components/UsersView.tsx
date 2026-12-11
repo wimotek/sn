@@ -84,6 +84,7 @@ export function UsersView({
   const [inviteRole, setInviteRole] = useState<RoleName>('viewer');
   const [inviteHours, setInviteHours] = useState('168');
   const [inviteMaxUses, setInviteMaxUses] = useState('1');
+  const [inviteSendEmail, setInviteSendEmail] = useState(false);
   const [createdInviteUrl, setCreatedInviteUrl] = useState('');
 
   const load = useCallback(async () => {
@@ -335,14 +336,23 @@ export function UsersView({
     setCreatedInviteUrl('');
     setInviteEmail('');
     setInviteRole('viewer');
+    setInviteSendEmail(false);
     await loadInvitations(o);
   };
 
   const handleCreateInvitation = async () => {
     if (!inviteOrg) return;
+    if (inviteSendEmail && !inviteEmail.trim()) {
+      toast.error(lang === 'zh-CN' ? '发送邮件需要先填写邀请邮箱' : 'Enter an email address to send the invitation by email');
+      return;
+    }
     setOrgBusy(true);
     try {
-      const res = await apiFetch<{ invitation: OrganizationInvitation }>(
+      const res = await apiFetch<{
+        invitation: OrganizationInvitation;
+        emailSent?: boolean;
+        emailError?: string;
+      }>(
         `/api/organizations/${encodeURIComponent(inviteOrg.id)}/invitations`,
         {
           method: 'POST',
@@ -351,12 +361,24 @@ export function UsersView({
             role: inviteRole,
             expiresInHours: Math.max(1, Number(inviteHours) || 168),
             maxUses: Math.max(1, Number(inviteMaxUses) || 1),
+            sendEmail: inviteSendEmail,
           },
         }
       );
       const token = res.invitation.token || '';
       setCreatedInviteUrl(`${window.location.origin}/?invite=${encodeURIComponent(token)}`);
-      toast.success(lang === 'zh-CN' ? '邀请链接已生成（仅显示一次）' : 'Invitation link created (shown once)');
+      if (inviteSendEmail) {
+        if (res.emailSent) {
+          toast.success(lang === 'zh-CN' ? '邀请链接已生成并发送邮件（链接仅显示一次）' : 'Invitation created and emailed (shown once)');
+        } else {
+          toast.error(
+            (lang === 'zh-CN' ? '邀请已创建，但邮件发送失败：' : 'Invitation created, but email failed: ') +
+              (res.emailError || 'unknown error')
+          );
+        }
+      } else {
+        toast.success(lang === 'zh-CN' ? '邀请链接已生成（仅显示一次）' : 'Invitation link created (shown once)');
+      }
       await loadInvitations(inviteOrg);
     } catch (err: any) {
       toast.error(err.message);
@@ -934,7 +956,16 @@ export function UsersView({
               />
             </label>
           </div>
-          <div className="mt-3">
+          <div className="mt-3 flex flex-wrap items-center gap-4">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+              <input
+                type="checkbox"
+                checked={inviteSendEmail}
+                onChange={(e) => setInviteSendEmail(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-300 text-blue-600"
+              />
+              {lang === 'zh-CN' ? '创建后发送邀请邮件（需配置 SMTP）' : 'Email the invitation after creation (requires SMTP)'}
+            </label>
             <button
               type="button"
               disabled={orgBusy}

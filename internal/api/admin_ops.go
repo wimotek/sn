@@ -466,7 +466,8 @@ func (s *Server) settingsFromConfig() SystemSettings {
 		CacheMode: cfg.CacheMode, RedisURL: cfg.RedisURL,
 		RedisFallbackActive: s.cache != nil && s.cache.IsFallbackActive(),
 		AllowRegistration:   cfg.AllowRegistration, AllowAnyRegistration: cfg.AllowAnyRegistration,
-		AuditMaxRows: cfg.AuditMaxRows, AuditMaxDays: cfg.AuditMaxDays,
+		AllowPublicDefaultOrgRegistration: cfg.AllowPublicDefaultOrgRegistration,
+		AuditMaxRows:                      cfg.AuditMaxRows, AuditMaxDays: cfg.AuditMaxDays,
 		RateLimitMaxReq: cfg.RateLimitMaxReq, RateLimitWindowSec: cfg.RateLimitWindowSec,
 		RiskRegionThreshold: cfg.RiskRegionThreshold, RiskDeviceThreshold: cfg.RiskDeviceThreshold,
 		CodePrefix: active.Prefix, CodeLength: active.TotalLength,
@@ -538,6 +539,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request, u 
 		}
 		if v, ok := body["allowAnyRegistration"].(bool); ok {
 			cfg.AllowAnyRegistration = v
+		}
+		if v, ok := body["allowPublicDefaultOrgRegistration"].(bool); ok {
+			cfg.AllowPublicDefaultOrgRegistration = v
 		}
 		if v, ok := numValue(body["dbBackupRetentionDays"]); ok && v >= 1 {
 			cfg.DBBackupRetentionDays = v

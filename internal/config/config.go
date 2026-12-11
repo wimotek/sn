@@ -134,15 +134,20 @@ type Config struct {
 	// points (local password register + OIDC first-login registration). When
 	// false, both are disabled regardless of their individual toggles, and the
 	// OIDC toggle becomes read-only. Default false (secure by default).
-	AllowAnyRegistration bool   `json:"allowAnyRegistration"`
-	AuditMaxRows         int    `json:"auditMaxRows"`
-	AuditMaxDays         int    `json:"auditMaxDays"`
-	RateLimitMaxReq      int    `json:"rateLimitMaxReq"`
-	RateLimitWindowSec   int    `json:"rateLimitWindowSec"`
-	RiskRegionThreshold  int    `json:"riskRegionThreshold"`
-	RiskDeviceThreshold  int    `json:"riskDeviceThreshold"`
-	SessionSecret        string `json:"sessionSecret"`
-	CodeHMACKey          string `json:"codeHmacKey"`
+	AllowAnyRegistration bool `json:"allowAnyRegistration"`
+	// AllowPublicDefaultOrgRegistration controls uninvited signups into the
+	// shared default organization. It is independent of the global kill switch:
+	// turning it OFF blocks anonymous default-org signup while invitation-based
+	// registration (local + OIDC) keeps working. Default true for legacy configs.
+	AllowPublicDefaultOrgRegistration bool   `json:"allowPublicDefaultOrgRegistration"`
+	AuditMaxRows                      int    `json:"auditMaxRows"`
+	AuditMaxDays                      int    `json:"auditMaxDays"`
+	RateLimitMaxReq                   int    `json:"rateLimitMaxReq"`
+	RateLimitWindowSec                int    `json:"rateLimitWindowSec"`
+	RiskRegionThreshold               int    `json:"riskRegionThreshold"`
+	RiskDeviceThreshold               int    `json:"riskDeviceThreshold"`
+	SessionSecret                     string `json:"sessionSecret"`
+	CodeHMACKey                       string `json:"codeHmacKey"`
 	// CodeSchemes MAY BE EMPTY. An empty registry is a valid state right after
 	// installation: no code has been issued yet, so there is no format to
 	// preserve. The administrator creates the first entry from the console
@@ -236,23 +241,24 @@ func NewManager(dataDir string) *Manager {
 
 func (m *Manager) defaultConfig() Config {
 	return Config{
-		Initialized:           false,
-		SiteName:              "SN Anti-Counterfeit Platform",
-		IssuerURL:             "https://localhost:8443",
-		DBDriver:              "sqlite3",
-		DBDSN:                 filepath.Join(m.dataDir, "sn.db"),
-		DBBackupRetentionDays: 14,
-		CacheMode:             "sql_cache",
-		AllowRegistration:     false,
-		AllowAnyRegistration:  true,
-		AuditMaxRows:          50000,
-		AuditMaxDays:          90,
-		RateLimitMaxReq:       30,
-		RateLimitWindowSec:    60,
-		RiskRegionThreshold:   2,
-		RiskDeviceThreshold:   4,
-		SessionSecret:         randomHex(32),
-		CodeHMACKey:           randomHex(32),
+		Initialized:                       false,
+		SiteName:                          "SN Anti-Counterfeit Platform",
+		IssuerURL:                         "https://localhost:8443",
+		DBDriver:                          "sqlite3",
+		DBDSN:                             filepath.Join(m.dataDir, "sn.db"),
+		DBBackupRetentionDays:             14,
+		CacheMode:                         "sql_cache",
+		AllowRegistration:                 false,
+		AllowAnyRegistration:              true,
+		AllowPublicDefaultOrgRegistration: true,
+		AuditMaxRows:                      50000,
+		AuditMaxDays:                      90,
+		RateLimitMaxReq:                   30,
+		RateLimitWindowSec:                60,
+		RiskRegionThreshold:               2,
+		RiskDeviceThreshold:               4,
+		SessionSecret:                     randomHex(32),
+		CodeHMACKey:                       randomHex(32),
 		// No format is pre-registered. Setup only provisions the database and
 		// the super admin; the first code format is created afterwards from the
 		// console. This keeps a fresh installation free of a never-used SN row.
@@ -312,8 +318,9 @@ func (m *Manager) load() error {
 	// Detect whether the new toggle was present in the on-disk config;
 	// legacy configs must keep the "default ON" behaviour.
 	var probe struct {
-		AllowAnyRegistration *bool `json:"allowAnyRegistration"`
-		OAuth                struct {
+		AllowAnyRegistration              *bool `json:"allowAnyRegistration"`
+		AllowPublicDefaultOrgRegistration *bool `json:"allowPublicDefaultOrgRegistration"`
+		OAuth                             struct {
 			AllowNewUserRegistration *bool `json:"allowNewUserRegistration"`
 		} `json:"oauth"`
 	}
@@ -323,6 +330,11 @@ func (m *Manager) load() error {
 	// an existing deployment on upgrade.
 	if probe.AllowAnyRegistration == nil {
 		loaded.AllowAnyRegistration = true
+	}
+	// Existing deployments historically allowed uninvited default-org signup;
+	// an absent key must preserve that behaviour instead of locking them out.
+	if probe.AllowPublicDefaultOrgRegistration == nil {
+		loaded.AllowPublicDefaultOrgRegistration = true
 	}
 	if probe.OAuth.AllowNewUserRegistration == nil {
 		loaded.OAuth.AllowNewUserRegistration = true

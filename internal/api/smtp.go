@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"html"
 	"net"
 	"net/http"
 	"net/smtp"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -340,6 +342,54 @@ func (s *Server) handleSendTestSMTPEmail(w http.ResponseWriter, r *http.Request,
 	}
 	s.writeAudit(r, u, "smtp.send", req.To, "success", "Test email sent via "+client.addr())
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "Test email sent", "to": req.To})
+}
+
+// sendInvitationEmail delivers a freshly created invitation link to the
+// invited address. It returns an error message (empty on success) so the API
+// can still return the one-time link for manual copying when mail fails.
+func (s *Server) sendInvitationEmail(r *http.Request, u *AuthedRequest, inv OrgInvitation) string {
+	cfg := s.cfgMgr.Get()
+	if !cfg.SMTP.Enabled {
+		s.writeAudit(r, u, "orgs.invite.email", inv.ID, "error", "SMTP relay is disabled")
+		return "SMTP relay is disabled; copy the invitation link manually"
+	}
+	client, cfgErr, ok := s.smtpClientFromConfig()
+	if !ok {
+		s.writeAudit(r, u, "orgs.invite.email", inv.ID, "error", "Not configured: "+cfgErr)
+		return cfgErr
+	}
+	site := cfg.SiteName
+	if site == "" {
+		site = "SN Anti-Counterfeit Platform"
+	}
+	link := requestOrigin(r) + "/?invite=" + url.QueryEscape(inv.Token)
+	subject := "You are invited to join " + inv.OrgName + " on " + site
+	textBody := "Hello,\n\n" + u.Username + " invited you to join organization " + inv.OrgName +
+		" on " + site + " with the role " + inv.Role + ".\n\n" +
+		"Open this link to accept the invitation:\n" + link + "\n\n" +
+		"The link expires at " + inv.ExpiresAt + " and can be used " + fmt.Sprintf("%d", inv.MaxUses) + " time(s).\n" +
+		"If you were not expecting this invitation, you can safely ignore this message.\n"
+	htmlBody := "<!doctype html><html><body style=\"font-family:system-ui,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#0f172a\">" +
+		"<div style=\"max-width:560px;margin:0 auto;padding:24px\">" +
+		"<h2 style=\"font-size:18px;margin:0 0 12px\">Organization invitation</h2>" +
+		"<p style=\"font-size:14px;line-height:1.6;color:#334155\">" + html.EscapeString(u.Username) +
+		" invited you to join <strong>" + html.EscapeString(inv.OrgName) + "</strong> on " +
+		html.EscapeString(site) + " with the role <strong>" + html.EscapeString(inv.Role) + "</strong>.</p>" +
+		"<p style=\"margin:20px 0\"><a href=\"" + html.EscapeString(link) +
+		"\" style=\"display:inline-block;padding:10px 18px;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font-size:14px\">Accept invitation</a></p>" +
+		"<p style=\"font-size:12px;color:#64748b;line-height:1.6\">Or copy this link into your browser:<br>" +
+		html.EscapeString(link) + "</p>" +
+		"<p style=\"font-size:12px;color:#94a3b8\">Expires: " + html.EscapeString(inv.ExpiresAt) +
+		" · Uses: " + fmt.Sprintf("%d", inv.MaxUses) + ". If you were not expecting this, ignore this message.</p>" +
+		"</div></body></html>"
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	if err := client.send(ctx, inv.Email, subject, textBody, htmlBody); err != nil {
+		s.writeAudit(r, u, "orgs.invite.email", inv.ID, "error", "Send failed: "+err.Error())
+		return err.Error()
+	}
+	s.writeAudit(r, u, "orgs.invite.email", inv.ID, "success", "Invitation email sent via "+client.addr())
+	return ""
 }
 
 func fmtTls(c *smtpClient) string {

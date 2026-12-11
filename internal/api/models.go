@@ -305,30 +305,33 @@ type CodeSchemeSetting struct {
 }
 
 type SystemSettings struct {
-	Initialized           bool                `json:"initialized"`
-	SiteName              string              `json:"siteName"`
-	IssuerURL             string              `json:"issuerUrl"`
-	DBDriver              string              `json:"dbDriver"`
-	DBHost                string              `json:"dbHost,omitempty"`
-	DBPort                int                 `json:"dbPort,omitempty"`
-	DBName                string              `json:"dbName,omitempty"`
-	DBSqlitePath          string              `json:"dbSqlitePath"`
-	DBBackupRetentionDays int                 `json:"dbBackupRetentionDays"`
-	CacheMode             string              `json:"cacheMode"`
-	RedisURL              string              `json:"redisUrl,omitempty"`
-	RedisFallbackActive   bool                `json:"redisFallbackActive"`
-	AllowRegistration     bool                `json:"allowRegistration"`
-	AllowAnyRegistration  bool                `json:"allowAnyRegistration"`
-	AuditMaxRows          int                 `json:"auditMaxRows"`
-	AuditMaxDays          int                 `json:"auditMaxDays"`
-	RateLimitMaxReq       int                 `json:"rateLimitMaxReq"`
-	RateLimitWindowSec    int                 `json:"rateLimitWindowSec"`
-	RiskRegionThreshold   int                 `json:"riskRegionThreshold"`
-	RiskDeviceThreshold   int                 `json:"riskDeviceThreshold"`
-	CodePrefix            string              `json:"codePrefix"`
-	CodeLength            int                 `json:"codeLength"`
-	CodeSchemes           []CodeSchemeSetting `json:"codeSchemes"`
-	AliasLookupEnabled    bool                `json:"aliasLookupEnabled"`
-	OAuth                 OAuthSettings       `json:"oauth"`
-	SMTP                  SMTPSettings        `json:"smtp"`
+	Initialized           bool   `json:"initialized"`
+	SiteName              string `json:"siteName"`
+	IssuerURL             string `json:"issuerUrl"`
+	DBDriver              string `json:"dbDriver"`
+	DBHost                string `json:"dbHost,omitempty"`
+	DBPort                int    `json:"dbPort,omitempty"`
+	DBName                string `json:"dbName,omitempty"`
+	DBSqlitePath          string `json:"dbSqlitePath"`
+	DBBackupRetentionDays int    `json:"dbBackupRetentionDays"`
+	CacheMode             string `json:"cacheMode"`
+	RedisURL              string `json:"redisUrl,omitempty"`
+	RedisFallbackActive   bool   `json:"redisFallbackActive"`
+	AllowRegistration     bool   `json:"allowRegistration"`
+	AllowAnyRegistration  bool   `json:"allowAnyRegistration"`
+	// False means uninvited registration into the default org is blocked;
+	// invitations remain valid. Independent from the global kill switch.
+	AllowPublicDefaultOrgRegistration bool                `json:"allowPublicDefaultOrgRegistration"`
+	AuditMaxRows                      int                 `json:"auditMaxRows"`
+	AuditMaxDays                      int                 `json:"auditMaxDays"`
+	RateLimitMaxReq                   int                 `json:"rateLimitMaxReq"`
+	RateLimitWindowSec                int                 `json:"rateLimitWindowSec"`
+	RiskRegionThreshold               int                 `json:"riskRegionThreshold"`
+	RiskDeviceThreshold               int                 `json:"riskDeviceThreshold"`
+	CodePrefix                        string              `json:"codePrefix"`
+	CodeLength                        int                 `json:"codeLength"`
+	CodeSchemes                       []CodeSchemeSetting `json:"codeSchemes"`
+	AliasLookupEnabled                bool                `json:"aliasLookupEnabled"`
+	OAuth                             OAuthSettings       `json:"oauth"`
+	SMTP                              SMTPSettings        `json:"smtp"`
 }

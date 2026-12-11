@@ -507,6 +507,8 @@ export interface SystemSettings {
   allowRegistration: boolean;
   /** Global kill switch for ALL new-account entry points (local + OIDC). */
   allowAnyRegistration?: boolean;
+  /** OFF blocks uninvited signup into the default org; invitations still work. */
+  allowPublicDefaultOrgRegistration?: boolean;
   auditMaxRows: number;
   auditMaxDays: number;
   rateLimitMaxReq: number;

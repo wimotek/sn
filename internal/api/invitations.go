@@ -130,6 +130,7 @@ func (s *Server) handleCreateInvitation(w http.ResponseWriter, r *http.Request, 
 		Permissions    []string `json:"permissions"`
 		ExpiresInHours int      `json:"expiresInHours"`
 		MaxUses        int      `json:"maxUses"`
+		SendEmail      bool     `json:"sendEmail"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -158,6 +159,13 @@ func (s *Server) handleCreateInvitation(w http.ResponseWriter, r *http.Request, 
 	email := strings.TrimSpace(req.Email)
 	if email != "" && !validEmail(email) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Please provide a valid email address"})
+		return
+	}
+	if req.SendEmail && email == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "An email address is required when sending the invitation by email",
+			"code":  "email_required",
+		})
 		return
 	}
 	hours := req.ExpiresInHours
@@ -199,7 +207,17 @@ func (s *Server) handleCreateInvitation(w http.ResponseWriter, r *http.Request, 
 	inv.OrgName = s.orgName(orgID)
 	s.writeAudit(r, u, "orgs.invite.create", inv.ID, "success",
 		fmt.Sprintf("Created invitation for org %s role %s maxUses=%d", orgID, role, maxUses))
-	writeJSON(w, http.StatusCreated, map[string]any{"invitation": inv})
+	// Email delivery is best-effort: the invitation is already valid, so a relay
+	// outage must not roll it back or hide the copyable link from the admin.
+	emailSent := false
+	emailError := ""
+	if req.SendEmail {
+		emailError = s.sendInvitationEmail(r, u, inv)
+		emailSent = emailError == ""
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"invitation": inv, "emailSent": emailSent, "emailError": emailError,
+	})
 }
 
 func (s *Server) handleListInvitations(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {

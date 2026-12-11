@@ -293,3 +293,53 @@ func TestMigrateLegacySchemeOwners(t *testing.T) {
 		t.Fatal("a config already using ownerOrgId must not be re-migrated")
 	}
 }
+
+// The default-org signup toggle is independent from the global kill switch:
+// legacy configs (no key) keep the historical open behaviour, while an
+// explicit false must survive the load unchanged.
+func TestPublicDefaultOrgRegistrationToggleMigration(t *testing.T) {
+	dir := t.TempDir()
+	legacy := map[string]any{
+		"initialized": true,
+		"siteName":    "Legacy Install",
+		"dbDriver":    "sqlite3",
+		"codeHmacKey": "test-key",
+		// allowAnyRegistration is present here; the new key is deliberately absent.
+		"allowAnyRegistration": true,
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".initialized.lock"), []byte("LOCKED\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := NewManager(dir).Get(); !got.AllowPublicDefaultOrgRegistration {
+		t.Fatal("legacy config must keep uninvited default-org signup enabled")
+	}
+
+	dir2 := t.TempDir()
+	closed := map[string]any{
+		"initialized":                       true,
+		"dbDriver":                          "sqlite3",
+		"codeHmacKey":                       "test-key",
+		"allowAnyRegistration":              true,
+		"allowPublicDefaultOrgRegistration": false,
+	}
+	raw2, err := json.Marshal(closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, "config.json"), raw2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir2, ".initialized.lock"), []byte("LOCKED\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := NewManager(dir2).Get(); got.AllowPublicDefaultOrgRegistration {
+		t.Fatal("explicit false must not be overwritten by the legacy default")
+	}
+}

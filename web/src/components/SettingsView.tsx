@@ -307,6 +307,33 @@ export function SettingsView({
         </p>
       </section>
 
+      {/* Default-org self-service registration (separate from the global kill switch) */}
+      <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-3">
+        <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+          {lang === 'zh-CN' ? '默认组织自助注册' : 'Default Organization Signup'}
+        </h2>
+        <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
+          <input
+            type="checkbox"
+            checked={settings.allowPublicDefaultOrgRegistration !== false}
+            onChange={(e) =>
+              setSettings({ ...settings, allowPublicDefaultOrgRegistration: e.target.checked })
+            }
+            className="h-4 w-4 rounded border-slate-300 text-blue-600"
+          />
+          <span>
+            {lang === 'zh-CN'
+              ? '允许无邀请用户注册到默认组织'
+              : 'Allow uninvited signup into the default organization'}
+          </span>
+        </label>
+        <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
+          {lang === 'zh-CN'
+            ? '关闭后，公开注册与 SSO 首次建号必须携带组织邀请链接；已签发的邀请仍然有效。总开关关闭时此开关无效。'
+            : 'When OFF, public and SSO signup require an organization invitation link; already-issued invitations keep working. The global master switch still takes precedence.'}
+        </p>
+      </section>
+
       {/* Core Site & Cache */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-4">
         <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
