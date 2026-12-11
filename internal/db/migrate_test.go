@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -215,4 +216,112 @@ func TestMigrateLegacySerialCodeColumns(t *testing.T) {
 	if indexCount != 1 {
 		t.Fatal("idx_master_changes_entity missing after migration")
 	}
+}
+
+// TestMigrateUserPermissionBackfill verifies the conservative permission
+// backfill: legacy operators (permission set = pre-release default) gain
+// schemes:write, while custom / downgraded accounts are left untouched.
+func TestMigrateUserPermissionBackfill(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "perms.db")
+
+	legacy, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open legacy database: %v", err)
+	}
+	legacySchema := []string{
+		`CREATE TABLE users (
+			id VARCHAR(64) PRIMARY KEY,
+			username VARCHAR(128) UNIQUE NOT NULL,
+			email VARCHAR(255) NOT NULL,
+			display_name VARCHAR(255) NOT NULL,
+			password_hash TEXT NOT NULL,
+			role VARCHAR(32) NOT NULL,
+			permissions_json TEXT NOT NULL,
+			status VARCHAR(32) NOT NULL DEFAULT 'active',
+			provider VARCHAR(32) NOT NULL DEFAULT 'local',
+			created_at VARCHAR(64) NOT NULL
+		)`,
+		// Legacy default set (no schemes:write) — should be backfilled.
+		`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, created_at)
+		 VALUES ('op-legacy', 'op-legacy', 'op@x.io', 'Op', 'x', 'operator',
+		 '["dashboard:read","codes:read","codes:generate","codes:manage","codes:export","codes:import","risk:read","risk:manage","audit:read"]', '2026-01-01T00:00:00Z')`,
+		// Admin-downgraded operator (missing risk:manage) — must NOT be touched.
+		`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, created_at)
+		 VALUES ('op-down', 'op-down', 'down@x.io', 'Down', 'x', 'operator',
+		 '["dashboard:read","codes:read","audit:read"]', '2026-01-01T00:00:00Z')`,
+		// Upgraded operator with an EXTRA custom perm — must NOT be touched.
+		`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, created_at)
+		 VALUES ('op-custom', 'op-custom', 'custom@x.io', 'Custom', 'x', 'operator',
+		 '["dashboard:read","codes:read","codes:generate","codes:manage","codes:export","codes:import","risk:read","risk:manage","audit:read","tasks:manage"]', '2026-01-01T00:00:00Z')`,
+		// Super admin with the LEGACY default set (no schemes:write) —
+		// should be backfilled (the release added it to super_admin too).
+		`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, created_at)
+		 VALUES ('sa-legacy', 'admin2', 'admin2@x.io', 'Admin2', 'x', 'super_admin',
+		 '["dashboard:read","codes:read","codes:generate","codes:manage","codes:export","codes:import","risk:read","risk:manage","users:read","users:manage","audit:read","tasks:manage","integrations:manage","settings:write"]', '2026-01-01T00:00:00Z')`,
+		// Super admin with a CUSTOM set (extra/missing perms) — must NOT be
+		// touched: it is neither the legacy default nor a subset of it.
+		`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, created_at)
+		 VALUES ('sa-custom', 'admin3', 'admin3@x.io', 'Admin3', 'x', 'super_admin',
+		 '["*"]', '2026-01-01T00:00:00Z')`,
+	}
+	for _, stmt := range legacySchema {
+		if _, err := legacy.Exec(stmt); err != nil {
+			t.Fatalf("seed legacy users: %v", err)
+		}
+	}
+	if err := legacy.Close(); err != nil {
+		t.Fatalf("close legacy database: %v", err)
+	}
+
+	store, err := Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatalf("open with migration: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	permsOf := func(id string) string {
+		var p string
+		if err := store.DB.QueryRow(`SELECT permissions_json FROM users WHERE id = ?`, id).Scan(&p); err != nil {
+			t.Fatalf("read perms %s: %v", id, err)
+		}
+		return p
+	}
+
+	if got := permsOf("op-legacy"); !containsPerm(got, "schemes:write") {
+		t.Fatalf("legacy operator not backfilled: %s", got)
+	}
+	// Downgraded account must be unchanged: no schemes:write.
+	if got := permsOf("op-down"); containsPerm(got, "schemes:write") {
+		t.Fatalf("downgraded operator wrongly backfilled: %s", got)
+	}
+	// Custom-set account keeps its extra perm and gains schemes:write? No —
+	// it is a superset of legacy (has tasks:manage), so it is NOT a subset and
+	// must be left alone.
+	if got := permsOf("op-custom"); containsPerm(got, "schemes:write") {
+		t.Fatalf("custom operator wrongly backfilled: %s", got)
+	}
+	// Super admin with the legacy default set is backfilled too.
+	if got := permsOf("sa-legacy"); !containsPerm(got, "schemes:write") {
+		t.Fatalf("legacy super_admin not backfilled: %s", got)
+	}
+	// Custom super admin ("*") untouched.
+	if got := permsOf("sa-custom"); got != `["*"]` {
+		t.Fatalf("custom super admin perms changed: %s", got)
+	}
+
+	// Idempotency: re-run the migration — legacy op keeps exactly one
+	// schemes:write, nothing else changes.
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatalf("re-run migration: %v", err)
+	}
+	if got := permsOf("op-legacy"); strings.Count(got, "schemes:write") != 1 {
+		t.Fatalf("idempotency violated (op): %s", got)
+	}
+	if got := permsOf("sa-legacy"); strings.Count(got, "schemes:write") != 1 {
+		t.Fatalf("idempotency violated (sa): %s", got)
+	}
+}
+
+func containsPerm(permsJSON, perm string) bool {
+	return strings.Contains(permsJSON, `"`+perm+`"`)
 }

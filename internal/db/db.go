@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -418,6 +419,12 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.migrateOrganizationsSchema(ctx); err != nil {
 		return fmt.Errorf("migration error: %w", err)
 	}
+	// Conservative permission backfill: pre-release operators whose stored set
+	// is a subset of the historical default gain "schemes:write" so an
+	// upgraded deployment does not silently strip their code-scheme rights.
+	if err := s.migrateUserPermissionBackfill(ctx); err != nil {
+		return fmt.Errorf("migration error: %w", err)
+	}
 	// P1: promote free-text dealer/warranty values into master-data tables.
 	if err := s.migrateReferenceData(ctx); err != nil {
 		return fmt.Errorf("migration error: %w", err)
@@ -759,6 +766,97 @@ func (s *Store) migrateOrganizationsSchema(ctx context.Context) error {
 			 VALUES ('default', '默认组织 / Default', 'Default organization for pre-existing users and schemes', ?)`,
 			time.Now().UTC().Format(time.RFC3339))
 		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// migrateUserPermissionBackfill restores role-default permissions that a
+// pre-permission-release database may be missing. It is deliberately
+// CONSERVATIVE: it only touches accounts whose stored permission set is
+// EXACTLY that role's historical default (the set before "schemes:write"
+// was introduced for super_admin and operator). Any account with a custom
+// permission set — including an admin who intentionally removed a
+// permission (a strict subset) or added one — is left alone, so explicit
+// downgrades are never overwritten. Accounts that already carry the permission are skipped. Runs
+// at startup after the org/quota migrations have guaranteed the users
+// columns exist.
+func (s *Store) migrateUserPermissionBackfill(ctx context.Context) error {
+	// Historical role defaults BEFORE the schemes:write release. Roles not
+	// listed were unaffected by that release and are never touched.
+	legacyDefaults := map[string]map[string]bool{
+		"super_admin": {
+			"dashboard:read": true, "codes:read": true, "codes:generate": true,
+			"codes:manage": true, "codes:export": true, "codes:import": true,
+			"risk:read": true, "risk:manage": true, "users:read": true,
+			"users:manage": true, "audit:read": true, "tasks:manage": true,
+			"integrations:manage": true, "settings:write": true,
+		},
+		"operator": {
+			"dashboard:read": true, "codes:read": true, "codes:generate": true,
+			"codes:manage": true, "codes:export": true, "codes:import": true,
+			"risk:read": true, "risk:manage": true, "audit:read": true,
+		},
+	}
+	rows, err := s.DB.QueryContext(ctx,
+		`SELECT id, role, permissions_json, COALESCE(group_id,'default'), COALESCE(org_id,'default')
+		 FROM users WHERE role IN ('super_admin', 'operator')`)
+	if err != nil {
+		return err
+	}
+	type pending struct {
+		id, role, permJSON, groupID, orgID string
+	}
+	pend := []pending{}
+	for rows.Next() {
+		var p pending
+		if err := rows.Scan(&p.id, &p.role, &p.permJSON, &p.groupID, &p.orgID); err == nil {
+			pend = append(pend, p)
+		}
+	}
+	rows.Close()
+	for _, p := range pend {
+		legacy := legacyDefaults[p.role]
+		var perms []string
+		if json.Unmarshal([]byte(p.permJSON), &perms) != nil {
+			continue
+		}
+		permSet := make(map[string]bool, len(perms))
+		for _, pm := range perms {
+			permSet[pm] = true
+		}
+		if permSet["schemes:write"] {
+			continue // already current
+		}
+		// EXACT-match check: the stored set (deduped) must equal the
+		// historical role default. A strict subset means an admin
+		// intentionally downgraded the account — never overwrite that;
+		// a superset / different set is custom — also left alone.
+		if len(permSet) != len(legacy) {
+			continue
+		}
+		equal := true
+		for pm := range permSet {
+			if !legacy[pm] {
+				equal = false
+				break
+			}
+		}
+		if !equal {
+			continue // stored set differs from the historical default
+		}
+		perms = append(perms, "schemes:write")
+		var newJSON string
+		if b, err := json.Marshal(perms); err == nil {
+			newJSON = string(b)
+		} else {
+			continue
+		}
+		if _, err := s.DB.ExecContext(ctx,
+			`UPDATE users SET permissions_json = ? WHERE id = ? AND role = ?
+			 AND COALESCE(group_id,'default') = ? AND COALESCE(org_id,'default') = ?`,
+			newJSON, p.id, p.role, p.groupID, p.orgID); err != nil {
 			return err
 		}
 	}

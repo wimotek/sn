@@ -324,6 +324,13 @@ export function PublicGateway({
                       className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
                   </div>
+                  <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                    {lang === 'zh-CN'
+                      ? '注册后你将加入「默认组织」。组织（公司 / 团队）的归属由管理员在后台分配。'
+                      : lang === 'ja-JP'
+                        ? '登録後は「デフォルト組織」に参加します。組織（会社 / チーム）の割当は管理者が管理画面で行います。'
+                        : "After registering you'll join the default organization. An admin assigns your organization (company / team) from the console."}
+                  </p>
                 </>
               )}
 
