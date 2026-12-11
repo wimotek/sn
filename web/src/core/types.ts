@@ -196,6 +196,35 @@ export interface Organization {
   canManage?: boolean;
 }
 
+/** Public, token-gated preview shown on the registration form. */
+export interface InvitationPreview {
+  orgId: string;
+  orgName: string;
+  role: RoleName;
+  email: string;
+  expiresAt: string;
+  maxUses: number;
+  usedCount: number;
+}
+
+/** Console view of an organization invitation. `token` is returned once. */
+export interface OrganizationInvitation {
+  id: string;
+  orgId: string;
+  orgName?: string;
+  email: string;
+  role: RoleName;
+  permissions: Permission[];
+  createdBy: string;
+  createdByName: string;
+  createdAt: string;
+  expiresAt: string;
+  maxUses: number;
+  usedCount: number;
+  status: 'active' | 'revoked' | 'expired';
+  token?: string;
+}
+
 /** A legacy, unsigned customer code mapped to one official signed code.
  *  Aliases are query-only: they never become ownership credentials. */
 export interface CodeAlias {

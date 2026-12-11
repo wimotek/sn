@@ -140,6 +140,7 @@ func (s *Server) Router() http.Handler {
 	// (OIDC 1.0 Authorization Code + PKCE S256) is layered on top via /login.
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
+	mux.HandleFunc("GET /api/invitations/{token}", s.handleInvitationPreview)
 
 	// Unified SSO relying-party. Every handler emits no-store and bypasses CDN
 	// caching. The session token only ever lives in JS memory; the exchange
@@ -214,6 +215,11 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/organizations", s.orgOnly(s.handleCreateOrganization))
 	mux.HandleFunc("PATCH /api/organizations/{id}", s.orgManageOnly(s.handleUpdateOrganization))
 	mux.HandleFunc("DELETE /api/organizations/{id}", s.orgOnly(s.handleDeleteOrganization))
+	// Invite-only membership: create/list/revoke invitations for one org. The
+	// preview endpoint is public but token-gated, so orgs stay unenumerable.
+	mux.HandleFunc("POST /api/organizations/{id}/invitations", s.orgManageOnly(s.handleCreateInvitation))
+	mux.HandleFunc("GET /api/organizations/{id}/invitations", s.orgManageOnly(s.handleListInvitations))
+	mux.HandleFunc("DELETE /api/organizations/{id}/invitations/{inviteId}", s.orgManageOnly(s.handleRevokeInvitation))
 
 	// Audit & scheduled tasks
 	mux.HandleFunc("GET /api/audit", s.chainPerm("audit:read", s.handleAuditLogs))
@@ -259,23 +265,15 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 // server at the workspace root and must never be shipped to a deployment.
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Get()
-	// joinableOrganizations: the orgs a self-service registrant may choose at
-	// signup — always the default org, plus any org explicitly marked open.
-	// The list is public (no credentials) so the register form can offer it.
-	joinable := []Organization{}
-	for _, o := range s.listOrganizations() {
-		if s.orgOpen(o.ID) {
-			joinable = append(joinable, o)
-		}
-	}
+	// Organization membership is invite-only. The bootstrap endpoint is public,
+	// so it deliberately does NOT enumerate organizations any more.
 	writeJSON(w, http.StatusOK, map[string]any{
-		"initialized":           s.cfgMgr.IsInitialized(),
-		"simulationMode":        false,
-		"siteName":              cfg.SiteName,
-		"issuerUrl":             cfg.IssuerURL,
-		"allowRegistration":     cfg.AllowAnyRegistration && cfg.AllowRegistration,
-		"wimotekEnabled":        cfg.OAuth.WimotekEnabled,
-		"joinableOrganizations": joinable,
+		"initialized":       s.cfgMgr.IsInitialized(),
+		"simulationMode":    false,
+		"siteName":          cfg.SiteName,
+		"issuerUrl":         cfg.IssuerURL,
+		"allowRegistration": cfg.AllowAnyRegistration && cfg.AllowRegistration,
+		"wimotekEnabled":    cfg.OAuth.WimotekEnabled,
 	})
 }
 

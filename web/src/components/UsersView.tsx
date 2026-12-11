@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Building2, Layers, Lock, Plus, Shield, Trash2, Unlink, Unlock, UserCheck, X } from 'lucide-react';
-import { ROLE_PERMISSIONS, type Language, type Organization, type Permission, type RoleName, type UserAccount, type UserGroup } from '../core/types';
+import { ROLE_PERMISSIONS, type Language, type Organization, type OrganizationInvitation, type Permission, type RoleName, type UserAccount, type UserGroup } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import { useToast } from './ToastProvider';
@@ -76,6 +76,15 @@ export function UsersView({
   const [orgName, setOrgName] = useState('');
   const [orgDesc, setOrgDesc] = useState('');
   const [orgBusy, setOrgBusy] = useState(false);
+
+  // Invite-only membership state
+  const [inviteOrg, setInviteOrg] = useState<Organization | null>(null);
+  const [invites, setInvites] = useState<OrganizationInvitation[]>([]);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState<RoleName>('viewer');
+  const [inviteHours, setInviteHours] = useState('168');
+  const [inviteMaxUses, setInviteMaxUses] = useState('1');
+  const [createdInviteUrl, setCreatedInviteUrl] = useState('');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -310,24 +319,63 @@ export function UsersView({
     }
   };
 
-  const handleToggleOrgOpen = async (o: Organization) => {
-    const next = !o.open;
+  const loadInvitations = async (o: Organization) => {
+    try {
+      const res = await apiFetch<{ invitations: OrganizationInvitation[] }>(
+        `/api/organizations/${encodeURIComponent(o.id)}/invitations`
+      );
+      setInvites(res.invitations);
+    } catch (err: any) {
+      toast.error(err.message || (lang === 'zh-CN' ? '加载邀请失败' : 'Failed to load invitations'));
+    }
+  };
+
+  const openInvitePanel = async (o: Organization) => {
+    setInviteOrg(o);
+    setCreatedInviteUrl('');
+    setInviteEmail('');
+    setInviteRole('viewer');
+    await loadInvitations(o);
+  };
+
+  const handleCreateInvitation = async () => {
+    if (!inviteOrg) return;
     setOrgBusy(true);
     try {
-      await apiFetch(`/api/organizations/${encodeURIComponent(o.id)}`, {
-        method: 'PATCH',
-        body: { open: next },
-      });
-      toast.success(
-        next
-          ? lang === 'zh-CN'
-            ? `「${o.name}」已开放注册自选加入`
-            : `"${o.name}" is now open for self-service signup`
-          : lang === 'zh-CN'
-            ? `「${o.name}」已关闭注册自选加入`
-            : `"${o.name}" is no longer open for self-service signup`
+      const res = await apiFetch<{ invitation: OrganizationInvitation }>(
+        `/api/organizations/${encodeURIComponent(inviteOrg.id)}/invitations`,
+        {
+          method: 'POST',
+          body: {
+            email: inviteEmail.trim(),
+            role: inviteRole,
+            expiresInHours: Math.max(1, Number(inviteHours) || 168),
+            maxUses: Math.max(1, Number(inviteMaxUses) || 1),
+          },
+        }
       );
-      await load();
+      const token = res.invitation.token || '';
+      setCreatedInviteUrl(`${window.location.origin}/?invite=${encodeURIComponent(token)}`);
+      toast.success(lang === 'zh-CN' ? '邀请链接已生成（仅显示一次）' : 'Invitation link created (shown once)');
+      await loadInvitations(inviteOrg);
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setOrgBusy(false);
+    }
+  };
+
+  const handleRevokeInvitation = async (inv: OrganizationInvitation) => {
+    if (!inviteOrg) return;
+    if (!window.confirm(lang === 'zh-CN' ? '撤销该邀请链接？撤销后立即失效。' : 'Revoke this invitation link? It stops working immediately.')) return;
+    setOrgBusy(true);
+    try {
+      await apiFetch(
+        `/api/organizations/${encodeURIComponent(inviteOrg.id)}/invitations/${encodeURIComponent(inv.id)}`,
+        { method: 'DELETE' }
+      );
+      toast.success(lang === 'zh-CN' ? '邀请已撤销' : 'Invitation revoked');
+      await loadInvitations(inviteOrg);
     } catch (err: any) {
       toast.error(err.message);
     } finally {
@@ -741,7 +789,7 @@ export function UsersView({
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '组织' : 'Organization'}</th>
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '描述' : 'Description'}</th>
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '成员数' : 'Members'}</th>
-                <th className="py-2 font-medium">{lang === 'zh-CN' ? '开放注册' : 'Open signup'}</th>
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '成员邀请' : 'Member invites'}</th>
                 <th className="py-2 text-right font-medium">{lang === 'zh-CN' ? '操作' : 'Actions'}</th>
               </tr>
             </thead>
@@ -759,28 +807,18 @@ export function UsersView({
                   <td className="py-2 text-slate-500 dark:text-slate-400">{o.description || '—'}</td>
                   <td className="py-2 tabular-nums text-slate-600 dark:text-slate-400">{o.memberCount ?? 0}</td>
                   <td className="py-2">
-                    {o.id === 'default' ? (
-                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
-                        {lang === 'zh-CN' ? '始终开放' : 'always open'}
-                      </span>
-                    ) : o.canManage ? (
+                    {o.canManage ? (
                       <button
                         type="button"
                         disabled={orgBusy}
-                        onClick={() => void handleToggleOrgOpen(o)}
-                        className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
-                          o.open
-                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
-                            : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
-                        }`}
+                        onClick={() => void openInvitePanel(o)}
+                        className="rounded-md border border-blue-300 bg-blue-50 px-2 py-1 text-[11px] font-medium text-blue-800 hover:bg-blue-100 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-200"
                       >
-                        {o.open
-                          ? lang === 'zh-CN' ? '已开放' : 'Open'
-                          : lang === 'zh-CN' ? '已关闭' : 'Closed'}
+                        {lang === 'zh-CN' ? '邀请成员' : 'Invite member'}
                       </button>
                     ) : (
                       <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                        {o.open ? (lang === 'zh-CN' ? '开放' : 'open') : '—'}
+                        {lang === 'zh-CN' ? '仅管理员可邀请' : 'admin only'}
                       </span>
                     )}
                   </td>
@@ -801,6 +839,163 @@ export function UsersView({
           </table>
         </div>
       </section>
+
+      {inviteOrg && (
+        <section className="rounded-xl border border-blue-200 bg-white p-4 dark:border-blue-900 dark:bg-slate-900">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <div className="text-sm font-medium text-slate-800 dark:text-slate-100">
+                {lang === 'zh-CN' ? `邀请成员加入「${inviteOrg.name}」` : `Invite members to ${inviteOrg.name}`}
+              </div>
+              <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                {lang === 'zh-CN'
+                  ? '邀请链接绑定组织与角色，可设邮箱、有效期与次数；无需公开组织列表。'
+                  : 'Invites bind the organization and role; optionally restrict email, expiry and uses. No public org list.'}
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => { setInviteOrg(null); setCreatedInviteUrl(''); setInvites([]); }}
+              className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            >
+              <X size={16} />
+            </button>
+          </div>
+
+          {createdInviteUrl && (
+            <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50 p-3 dark:border-emerald-900 dark:bg-emerald-950/30">
+              <div className="text-[11px] font-medium text-emerald-800 dark:text-emerald-300">
+                {lang === 'zh-CN' ? '邀请链接（仅显示一次，请立即复制）' : 'Invitation link (shown once — copy it now)'}
+              </div>
+              <div className="mt-2 flex gap-2">
+                <input
+                  readOnly
+                  value={createdInviteUrl}
+                  className="min-w-0 flex-1 rounded-md border border-emerald-300 bg-white px-2 py-1.5 text-[11px] text-slate-700 dark:border-emerald-900 dark:bg-slate-950 dark:text-slate-200"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(createdInviteUrl);
+                    toast.success(lang === 'zh-CN' ? '已复制邀请链接' : 'Invitation link copied');
+                  }}
+                  className="rounded-md bg-emerald-700 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-emerald-800"
+                >
+                  {lang === 'zh-CN' ? '复制' : 'Copy'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-4">
+            <label className="text-xs">
+              <span className="mb-1 block text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '限定邮箱（可选）' : 'Email (optional)'}
+              </span>
+              <input
+                value={inviteEmail}
+                onChange={(e) => setInviteEmail(e.target.value)}
+                placeholder="name@company.com"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </label>
+            <label className="text-xs">
+              <span className="mb-1 block text-slate-600 dark:text-slate-400">{lang === 'zh-CN' ? '角色' : 'Role'}</span>
+              <select
+                value={inviteRole}
+                onChange={(e) => setInviteRole(e.target.value as RoleName)}
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                {(Object.keys(ROLE_PERMISSIONS) as RoleName[]).map((r) => (
+                  <option key={r} value={r}>{r}</option>
+                ))}
+              </select>
+            </label>
+            <label className="text-xs">
+              <span className="mb-1 block text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '有效期（小时）' : 'Expires in (hours)'}
+              </span>
+              <input
+                value={inviteHours}
+                onChange={(e) => setInviteHours(e.target.value)}
+                inputMode="numeric"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </label>
+            <label className="text-xs">
+              <span className="mb-1 block text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '可用次数' : 'Max uses'}
+              </span>
+              <input
+                value={inviteMaxUses}
+                onChange={(e) => setInviteMaxUses(e.target.value)}
+                inputMode="numeric"
+                className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </label>
+          </div>
+          <div className="mt-3">
+            <button
+              type="button"
+              disabled={orgBusy}
+              onClick={() => void handleCreateInvitation()}
+              className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-3 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50"
+            >
+              <Plus size={14} />
+              {lang === 'zh-CN' ? '生成邀请链接' : 'Create invitation'}
+            </button>
+          </div>
+
+          <div className="mt-4 border-t border-slate-200 pt-3 dark:border-slate-800">
+            <div className="mb-2 text-xs font-medium text-slate-700 dark:text-slate-200">
+              {lang === 'zh-CN' ? '现有邀请' : 'Existing invitations'}
+            </div>
+            {invites.length === 0 ? (
+              <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                {lang === 'zh-CN' ? '暂无邀请记录。' : 'No invitations yet.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-[11px]">
+                  <thead className="text-slate-500 dark:text-slate-400">
+                    <tr>
+                      <th className="py-1.5 font-medium">{lang === 'zh-CN' ? '邮箱' : 'Email'}</th>
+                      <th className="py-1.5 font-medium">{lang === 'zh-CN' ? '角色' : 'Role'}</th>
+                      <th className="py-1.5 font-medium">{lang === 'zh-CN' ? '使用' : 'Uses'}</th>
+                      <th className="py-1.5 font-medium">{lang === 'zh-CN' ? '到期' : 'Expires'}</th>
+                      <th className="py-1.5 font-medium">{lang === 'zh-CN' ? '状态' : 'Status'}</th>
+                      <th className="py-1.5 text-right font-medium">{lang === 'zh-CN' ? '操作' : 'Actions'}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {invites.map((inv) => (
+                      <tr key={inv.id}>
+                        <td className="py-1.5 text-slate-600 dark:text-slate-300">{inv.email || '—'}</td>
+                        <td className="py-1.5 text-slate-600 dark:text-slate-300">{inv.role}</td>
+                        <td className="py-1.5 tabular-nums text-slate-500">{inv.usedCount}/{inv.maxUses}</td>
+                        <td className="py-1.5 text-slate-500">{inv.expiresAt ? new Date(inv.expiresAt).toLocaleString() : '—'}</td>
+                        <td className="py-1.5 text-slate-500">{inv.status}</td>
+                        <td className="py-1.5 text-right">
+                          {inv.status === 'active' && (
+                            <button
+                              type="button"
+                              disabled={orgBusy}
+                              onClick={() => void handleRevokeInvitation(inv)}
+                              className="rounded border border-rose-200 px-1.5 py-0.5 font-medium text-rose-600 hover:border-rose-400 dark:border-rose-900 dark:text-rose-400"
+                            >
+                              {lang === 'zh-CN' ? '撤销' : 'Revoke'}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </section>
+      )}
 
       {/* Users Table */}
       <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden">

@@ -377,6 +377,27 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at VARCHAR(64) NOT NULL,
 			open INT NOT NULL DEFAULT 0
 		)`,
+		// Organization invitations are the ONLY way for a non-default org to
+		// gain a self-service member. The raw token is never stored — only its
+		// SHA-256 hash — and each invite is bound to one org, role and
+		// permission set chosen by an org admin.
+		`CREATE TABLE IF NOT EXISTS organization_invitations (
+			id VARCHAR(64) PRIMARY KEY,
+			org_id VARCHAR(64) NOT NULL,
+			token_hash VARCHAR(128) NOT NULL UNIQUE,
+			email VARCHAR(255) NOT NULL DEFAULT '',
+			role VARCHAR(32) NOT NULL,
+			permissions_json TEXT NOT NULL,
+			created_by VARCHAR(64) NOT NULL,
+			created_by_name VARCHAR(128) NOT NULL DEFAULT '',
+			created_at VARCHAR(64) NOT NULL,
+			expires_at VARCHAR(64) NOT NULL,
+			max_uses INT NOT NULL DEFAULT 1,
+			used_count INT NOT NULL DEFAULT 0,
+			status VARCHAR(16) NOT NULL DEFAULT 'active',
+			revoked_at VARCHAR(64) NOT NULL DEFAULT '',
+			revoked_by VARCHAR(64) NOT NULL DEFAULT ''
+		)`,
 	}
 
 	for _, stmt := range stmts {
@@ -396,6 +417,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		{table: "user_oauth_identities", name: "idx_oauth_identities_user_id", columns: []string{"user_id"}},
 		{table: "master_data_changes", name: "idx_master_changes_entity", columns: []string{"entity_type", "entity_id", "created_at"}},
 		{table: "master_data_changes", name: "idx_master_changes_created", columns: []string{"created_at"}},
+		{table: "organization_invitations", name: "idx_org_invites_org", columns: []string{"org_id", "status"}},
 	}
 	for _, idx := range indexes {
 		if err := s.ensureIndex(ctx, idx); err != nil {
@@ -757,12 +779,16 @@ func (s *Store) migrateOrganizationsSchema(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	// open: self-service registration may join only the default org or an org
-	// explicitly marked open. Existing orgs default to closed (0) so an
-	// upgraded deployment does not silently open every org to public signup.
+	// The legacy "open" flag is retained for schema compatibility but no
+	// longer grants self-service membership: invitations replaced it. Close
+	// every org on upgrade so an old deployment cannot keep a public-join
+	// surface after the binary is updated.
 	if err := s.ensureColumns(ctx, "organizations", []migrationColumn{
 		{name: "open", definition: "INT NOT NULL DEFAULT 0"},
 	}); err != nil {
+		return err
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE organizations SET open = 0 WHERE open <> 0`); err != nil {
 		return err
 	}
 	var orgCount int

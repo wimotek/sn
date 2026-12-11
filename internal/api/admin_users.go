@@ -9,6 +9,8 @@ import (
 	"github.com/wimotek/sn/internal/auth"
 )
 
+var errUserScopeDenied = fmt.Errorf("user is outside the caller's organization scope")
+
 // ---------- Risk alerts ----------
 
 func (s *Server) handleRiskAlerts(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
@@ -339,6 +341,12 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		if orgID == "" {
 			orgID = defaultOrgID
 		}
+		// Scope check MUST use the account's CURRENT organization, not only
+		// req.OrgID. Otherwise omitting orgId lets an org admin edit users in
+		// another organization.
+		if !s.canManageUser(u, orgID) {
+			return errUserScopeDenied
+		}
 		if validRole(req.Role) {
 			role = req.Role
 			if len(req.Permissions) == 0 {
@@ -367,6 +375,10 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 			role, status, permsJSON, display, groupID, orgID, override, id)
 		return tx.Commit()
 	})
+	if err == errUserScopeDenied {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You may only manage users in your own organization"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "User not found"})
 		return
@@ -393,14 +405,21 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, u *Aut
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Cannot delete your own account"})
 		return
 	}
-	var username string
+	var username, targetOrg string
 	err := s.withStore(func(db *sql.DB) error {
-		if err := db.QueryRow(`SELECT username FROM users WHERE id=?`, id).Scan(&username); err != nil {
+		if err := db.QueryRow(`SELECT username, COALESCE(org_id,'default') FROM users WHERE id=?`, id).Scan(&username, &targetOrg); err != nil {
 			return err
+		}
+		if !s.canManageUser(u, targetOrg) {
+			return errUserScopeDenied
 		}
 		_, err := db.ExecContext(r.Context(), `DELETE FROM users WHERE id=?`, id)
 		return err
 	})
+	if err == errUserScopeDenied {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You may only manage users in your own organization"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "User not found"})
 		return

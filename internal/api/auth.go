@@ -114,6 +114,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		Password    string `json:"password"`
 		DisplayName string `json:"displayName"`
 		OrgID       string `json:"orgId"`
+		InviteToken string `json:"inviteToken"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -133,16 +134,28 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Password must be at least 8 characters"})
 		return
 	}
-	// Optional self-service organization choice (R3). Default is always allowed;
-	// any other org must exist AND be explicitly open, so a registrant can never
-	// self-assign into an org an admin did not open for public join.
+	// Invite-only organization membership. Without a valid token a registrant
+	// always lands in the default org; direct orgId selection is retired so
+	// organization names can no longer be discovered and joined at will.
 	orgID := defaultOrgID
-	if t := strings.TrimSpace(req.OrgID); t != "" {
-		if !s.orgOpen(t) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "This organization is not open for self-service registration"})
+	role := "viewer"
+	perms := rolePermissions[role]
+	var inv *OrgInvitation
+	if strings.TrimSpace(req.InviteToken) != "" {
+		loaded, ok := s.lookupInvitationByToken(req.InviteToken)
+		if !ok {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invitation is invalid, expired or already used"})
 			return
 		}
-		orgID = t
+		if loaded.Email != "" && !strings.EqualFold(loaded.Email, cleanEmail) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "This invitation is bound to a different email address"})
+			return
+		}
+		inv = &loaded
+		orgID, role, perms = loaded.OrgID, loaded.Role, loaded.Permissions
+	} else if t := strings.TrimSpace(req.OrgID); t != "" && t != defaultOrgID {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Direct organization selection is disabled; use an invitation link"})
+		return
 	}
 	if _, _, err := s.findUserByUsername(cleanUser); err == nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Username already exists"})
@@ -157,29 +170,48 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to hash password"})
 		return
 	}
-	perms := marshalJSON(rolePermissions["viewer"])
 	u := UserAccount{
 		ID: newID("usr"), Username: cleanUser, Email: cleanEmail,
-		DisplayName: strings.TrimSpace(req.DisplayName), Role: "viewer",
-		Permissions: rolePermissions["viewer"], Status: "active", Provider: "local",
-		CreatedAt: nowISO(), LastLoginAt: strPtr(nowISO()),
-		OrgID: orgID,
+		DisplayName: strings.TrimSpace(req.DisplayName), Role: role,
+		Permissions: perms, Status: "active", Provider: "local",
+		CreatedAt: nowISO(), LastLoginAt: strPtr(nowISO()), OrgID: orgID,
 	}
 	if u.DisplayName == "" {
 		u.DisplayName = cleanUser
 	}
 	err = s.withStore(func(db *sql.DB) error {
-		_, err := db.ExecContext(r.Context(),
+		tx, err := db.BeginTx(r.Context(), nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if inv != nil {
+			if err := consumeInvitationTx(r.Context(), tx, *inv, nowISO()); err != nil {
+				return err
+			}
+		}
+		_, err = tx.ExecContext(r.Context(),
 			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at, last_login_at, org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-			u.ID, u.Username, u.Email, u.DisplayName, hash, u.Role, perms, u.Status, u.Provider, u.CreatedAt, *u.LastLoginAt, orgID)
-		return err
+			u.ID, u.Username, u.Email, u.DisplayName, hash, u.Role, marshalJSON(perms), u.Status, u.Provider, u.CreatedAt, *u.LastLoginAt, orgID)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
+	if err == errInvitationUnavailable {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invitation is invalid, expired or already used"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create user"})
 		return
 	}
 	s.enrichUser(&u)
-	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, OrgID: u.OrgID, Permissions: u.Permissions}, "auth.register", u.ID, "success", "Registered new user account (org "+orgID+")")
+	detail := "Registered new user account (org " + orgID + ")"
+	if inv != nil {
+		detail += " via invitation " + inv.ID
+	}
+	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, OrgID: u.OrgID, Permissions: u.Permissions}, "auth.register", u.ID, "success", detail)
 	token, _ := s.issueToken(u)
 	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "user": u})
 }

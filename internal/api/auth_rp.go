@@ -928,8 +928,25 @@ func (s *Server) handleRPUsers(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_ = rows.Close()
+	// Platform super admins see every organization. Everyone else with
+	// users:read only sees accounts in their own org, so the user console is
+	// not a cross-tenant directory.
+	scopeAllOrgs := me.Role == "super_admin" || rpHasPerm(me.permissions(), "*")
+	callerOrg := me.OrgID
+	if callerOrg == "" {
+		callerOrg = defaultOrgID
+	}
 	users := make([]map[string]any, 0, len(loaded))
 	for _, u := range loaded {
+		if !scopeAllOrgs {
+			org := u.OrgID
+			if org == "" {
+				org = defaultOrgID
+			}
+			if org != callerOrg {
+				continue
+			}
+		}
 		users = append(users, s.publicRPUser(r.Context(), u))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{

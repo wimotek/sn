@@ -51,24 +51,6 @@ func (s *Server) orgExists(id string) bool {
 	return found
 }
 
-// orgOpen reports whether self-service registration may join the organization:
-// the default organization is always joinable; any other org must be explicitly
-// open. A missing id is never joinable.
-func (s *Server) orgOpen(id string) bool {
-	if id == defaultOrgID {
-		return true
-	}
-	var open int
-	ok := true
-	_ = s.withStore(func(db *sql.DB) error {
-		if err := db.QueryRow(`SELECT COALESCE(open,0) FROM organizations WHERE id = ?`, id).Scan(&open); err != nil {
-			ok = false
-		}
-		return nil
-	})
-	return ok && open == 1
-}
-
 // canManageOrg reports whether the caller may modify the given organization.
 // A super admin (the "*" bootstrap) manages any org. Otherwise the caller needs
 // the grantable "orgs:manage" permission AND must be a member of that org — an
@@ -88,6 +70,29 @@ func (s *Server) canManageOrg(u *AuthedRequest, orgID string) bool {
 		orgID = defaultOrgID
 	}
 	return callerOrg == orgID
+}
+
+// canManageUser reports whether the caller may read/mutate an account that
+// currently belongs to targetOrg. This closes the cross-org hole where an org
+// admin with users:manage could lock or delete users in another organization
+// simply by omitting orgId from a PATCH request. The default org remains the
+// shared bucket: any users:manage holder may manage it; every other org is
+// restricted to its own admins.
+func (s *Server) canManageUser(u *AuthedRequest, targetOrg string) bool {
+	if u.isPlatformSuper() {
+		return true
+	}
+	if !u.hasPermission("users:manage") {
+		return false
+	}
+	if targetOrg == "" {
+		targetOrg = defaultOrgID
+	}
+	callerOrg := u.OrgID
+	if callerOrg == "" {
+		callerOrg = defaultOrgID
+	}
+	return callerOrg == targetOrg
 }
 
 // orgName resolves an organization id to its display name (fallback: id).
@@ -183,7 +188,6 @@ func (s *Server) handleCreateOrganization(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
-		Open        *bool  `json:"open"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -194,17 +198,14 @@ func (s *Server) handleCreateOrganization(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Organization name is required (max 128 chars)"})
 		return
 	}
-	open := false
-	if req.Open != nil {
-		open = *req.Open
-	}
 	org := Organization{
 		ID: newID("org"), Name: name,
-		Description: strings.TrimSpace(req.Description), CreatedAt: nowISO(), Open: open,
+		Description: strings.TrimSpace(req.Description), CreatedAt: nowISO(), Open: false,
 	}
 	err := s.withStore(func(db *sql.DB) error {
-		_, err := db.Exec(`INSERT INTO organizations (id, name, description, created_at, open) VALUES (?,?,?,?,?)`,
-			org.ID, org.Name, org.Description, org.CreatedAt, org.Open)
+		// open is always 0: membership now comes only from invitations.
+		_, err := db.Exec(`INSERT INTO organizations (id, name, description, created_at, open) VALUES (?,?,?,?,0)`,
+			org.ID, org.Name, org.Description, org.CreatedAt)
 		return err
 	})
 	if err != nil {
@@ -220,7 +221,6 @@ func (s *Server) handleUpdateOrganization(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Name        *string `json:"name"`
 		Description *string `json:"description"`
-		Open        *bool   `json:"open"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -228,12 +228,10 @@ func (s *Server) handleUpdateOrganization(w http.ResponseWriter, r *http.Request
 	}
 	var org Organization
 	err := s.withStore(func(db *sql.DB) error {
-		var open int
-		if err := db.QueryRow(`SELECT id, name, description, created_at, COALESCE(open,0) FROM organizations WHERE id = ?`, id).
-			Scan(&org.ID, &org.Name, &org.Description, &org.CreatedAt, &open); err != nil {
+		if err := db.QueryRow(`SELECT id, name, description, created_at FROM organizations WHERE id = ?`, id).
+			Scan(&org.ID, &org.Name, &org.Description, &org.CreatedAt); err != nil {
 			return err
 		}
-		org.Open = open == 1
 		if req.Name != nil {
 			name := strings.TrimSpace(*req.Name)
 			if name == "" {
@@ -244,10 +242,7 @@ func (s *Server) handleUpdateOrganization(w http.ResponseWriter, r *http.Request
 		if req.Description != nil {
 			org.Description = strings.TrimSpace(*req.Description)
 		}
-		if req.Open != nil {
-			org.Open = *req.Open
-		}
-		_, err := db.Exec(`UPDATE organizations SET name=?, description=?, open=? WHERE id=?`, org.Name, org.Description, org.Open, org.ID)
+		_, err := db.Exec(`UPDATE organizations SET name=?, description=? WHERE id=?`, org.Name, org.Description, org.ID)
 		return err
 	})
 	if err != nil {

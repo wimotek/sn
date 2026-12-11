@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { KeyRound, Moon, QrCode, Search, ShieldCheck, Sun } from 'lucide-react';
-import type { Language, ThemeMode, UserAccount, VerifyResponse } from '../core/types';
+import type { InvitationPreview, Language, ThemeMode, UserAccount, VerifyResponse } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch, setAuthToken } from '../lib/api';
 import { LanguageSwitcher } from './LanguageSwitcher';
@@ -15,9 +15,9 @@ interface PublicGatewayProps {
   setTheme: (t: ThemeMode) => void;
   allowRegistration: boolean;
   wimotekEnabled: boolean;
-  /** Organizations a self-service registrant may choose at signup (always the
-   *  default org plus any org marked open). Empty/absent = default only. */
-  joinableOrganizations?: Array<{ id: string; name: string; description?: string }>;
+  /** Organization membership is invite-only. The raw token arrives via the
+   *  ?invite= query string; it is never enumerated or listed publicly. */
+  initialInviteToken?: string;
   oauth?: {
     enabled: boolean;
     issuer: string;
@@ -38,7 +38,7 @@ export function PublicGateway({
   setTheme,
   allowRegistration,
   wimotekEnabled,
-  joinableOrganizations,
+  initialInviteToken,
   oauth,
   ssoPending,
   onSsoResolved,
@@ -61,15 +61,10 @@ export function PublicGateway({
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
-  const [registerOrgId, setRegisterOrgId] = useState('default');
+  const [inviteToken, setInviteToken] = useState('');
+  const [invitePreview, setInvitePreview] = useState<InvitationPreview | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
-
-  // Orgs a self-service registrant may choose: always at least the default
-  // organization, plus any org an admin marked open.
-  const joinable = joinableOrganizations && joinableOrganizations.length > 0
-    ? joinableOrganizations
-    : [{ id: 'default', name: 'Default' }];
 
   const runVerify = async (raw: string) => {
     const trimmed = raw.trim();
@@ -99,6 +94,18 @@ export function PublicGateway({
     }
   }, [initialVerifyCode]);
 
+  useEffect(() => {
+    const fromUrl = new URLSearchParams(window.location.search).get('invite') || initialInviteToken || '';
+    const token = fromUrl.trim();
+    if (!token) return;
+    setInviteToken(token);
+    setAuthMode('register');
+    setAuthError(null);
+    apiFetch<{ invitation: InvitationPreview }>(`/api/invitations/${encodeURIComponent(token)}`)
+      .then((res) => setInvitePreview(res.invitation))
+      .catch((err: any) => setAuthError(err.message || (lang === 'zh-CN' ? '邀请链接无效或已过期' : 'Invitation is invalid or expired')));
+  }, [initialInviteToken, lang]);
+
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError(null);
@@ -115,7 +122,10 @@ export function PublicGateway({
       } else {
         const res = await apiFetch<{ token: string; user: UserAccount }>('/api/auth/register', {
           method: 'POST',
-          body: { username, email, displayName, password, orgId: registerOrgId },
+          body: {
+            username, email, displayName, password,
+            ...(inviteToken ? { inviteToken } : {}),
+          },
         });
         setAuthToken(res.token);
         onAuthenticated(res.user);
@@ -335,27 +345,29 @@ export function PublicGateway({
                       className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
                   </div>
-                  <div className="space-y-1.5">
-                    <label htmlFor="auth-org" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                      {lang === 'zh-CN' ? '所属组织（可选）' : 'Organization (optional)'}
-                    </label>
-                    <select
-                      id="auth-org"
-                      value={registerOrgId}
-                      onChange={(e) => setRegisterOrgId(e.target.value)}
-                      className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                    >
-                      {joinable.map((o) => (
-                        <option key={o.id} value={o.id}>{o.name}</option>
-                      ))}
-                    </select>
-                  </div>
+                  {inviteToken && (
+                    <div className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs text-blue-800 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-200">
+                      {invitePreview ? (
+                        <>
+                          <div className="font-medium">
+                            {lang === 'zh-CN' ? '受邀加入组织' : 'Invited organization'}: {invitePreview.orgName}
+                          </div>
+                          <div className="mt-0.5 opacity-80">
+                            {lang === 'zh-CN' ? '角色' : 'Role'}: {invitePreview.role}
+                            {invitePreview.email ? ` · ${invitePreview.email}` : ''}
+                          </div>
+                        </>
+                      ) : (
+                        <div>{lang === 'zh-CN' ? '正在校验邀请链接…' : 'Validating invitation…'}</div>
+                      )}
+                    </div>
+                  )}
                   <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                     {lang === 'zh-CN'
-                      ? '默认加入「默认组织」；若管理员开放了其他组织，可在此选择。组织（公司 / 团队）的归属管理员可在后台调整。'
+                      ? '未使用邀请链接时仅加入「默认组织」；其他组织必须由管理员邀请，不能自行选择或查看。'
                       : lang === 'ja-JP'
-                        ? '既定では「デフォルト組織」に参加します。管理者が開放した組織がある場合はここから選択できます。'
-                        : "You join the default organization by default; if an admin has opened other organizations, you can choose one here. Your organization can be adjusted by an admin."}
+                        ? '招待リンクがない場合は「デフォルト組織」にのみ参加します。他の組織は管理者の招待が必要です。'
+                        : 'Without an invitation link you join the default organization only. Other organizations are invite-only and cannot be browsed or self-selected.'}
                   </p>
                 </>
               )}
