@@ -18,7 +18,8 @@ export type Permission =
   | 'tasks:manage'
   | 'integrations:manage'
   | 'settings:write'
-  | 'schemes:write';
+  | 'schemes:write'
+  | 'orgs:manage';
 
 export const ROLE_PERMISSIONS: Record<RoleName, Permission[]> = {
   super_admin: [
@@ -187,6 +188,12 @@ export interface Organization {
   description?: string;
   createdAt?: string;
   memberCount?: number;
+  /** Self-service joinable at public registration. The default org is always
+   *  joinable regardless of this flag; others require it to be on. */
+  open?: boolean;
+  /** Caller-specific write permission (API-derived): super admin for any org,
+   *  an orgs:manage holder only for their own org. */
+  canManage?: boolean;
 }
 
 /** A legacy, unsigned customer code mapped to one official signed code.

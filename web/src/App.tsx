@@ -41,6 +41,7 @@ interface BootstrapData {
   issuerUrl: string;
   allowRegistration: boolean;
   wimotekEnabled: boolean;
+  joinableOrganizations?: Array<{ id: string; name: string; description?: string }>;
   oauth?: {
     enabled: boolean;
     issuer: string;
@@ -228,6 +229,7 @@ function AppInner() {
           setTheme={setTheme}
           allowRegistration={bootstrap.allowRegistration}
           wimotekEnabled={bootstrap.wimotekEnabled}
+          joinableOrganizations={bootstrap.joinableOrganizations}
           oauth={bootstrap.oauth}
           ssoPending={ssoPending}
           onSsoResolved={(token, u) => {

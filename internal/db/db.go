@@ -374,7 +374,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 			id VARCHAR(64) PRIMARY KEY,
 			name VARCHAR(128) NOT NULL UNIQUE,
 			description VARCHAR(255) NOT NULL DEFAULT '',
-			created_at VARCHAR(64) NOT NULL
+			created_at VARCHAR(64) NOT NULL,
+			open INT NOT NULL DEFAULT 0
 		)`,
 	}
 
@@ -753,6 +754,14 @@ func (s *Store) migrateOrganizationsSchema(ctx context.Context) error {
 		// org_id is the organization (company/team) the user belongs to.
 		// It is the isolation boundary for code schemes — NOT a quota tier.
 		{name: "org_id", definition: "VARCHAR(64) NOT NULL DEFAULT 'default'"},
+	}); err != nil {
+		return err
+	}
+	// open: self-service registration may join only the default org or an org
+	// explicitly marked open. Existing orgs default to closed (0) so an
+	// upgraded deployment does not silently open every org to public signup.
+	if err := s.ensureColumns(ctx, "organizations", []migrationColumn{
+		{name: "open", definition: "INT NOT NULL DEFAULT 0"},
 	}); err != nil {
 		return err
 	}

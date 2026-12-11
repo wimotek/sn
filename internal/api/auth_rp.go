@@ -772,9 +772,9 @@ func (s *Server) handleRPRegister(w http.ResponseWriter, r *http.Request) {
 	identityID := "oidc-" + randomID()
 	if err := st.WithWriteTx(r.Context(), func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(r.Context(),
-			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at, last_login_at)
-			 VALUES (?, ?, ?, ?, ?, 'viewer', ?, 'active', 'wimotek_oauth', ?, ?)`,
-			userID, username, profile.Email, displayName, passwordHash, viewerPermissionsJSON, now, now); err != nil {
+			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at, last_login_at, org_id)
+			 VALUES (?, ?, ?, ?, ?, 'viewer', ?, 'active', 'wimotek_oauth', ?, ?, ?)`,
+			userID, username, profile.Email, displayName, passwordHash, viewerPermissionsJSON, now, now, defaultOrgID); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(r.Context(),

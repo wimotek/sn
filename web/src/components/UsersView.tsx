@@ -21,6 +21,7 @@ const ALL_PERMS: Permission[] = [
   'integrations:manage',
   'settings:write',
   'schemes:write',
+  'orgs:manage',
 ];
 
 export function UsersView({
@@ -42,6 +43,12 @@ export function UsersView({
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
   const isSuperAdmin = currentUser.role === 'super_admin';
+  // Orgs the current user may assign members into (and whose open flag they may
+  // toggle): the shared default bucket plus any org they manage. The backend
+  // computes canManage per row — a super admin manages every org, an orgs:manage
+  // holder manages only their own. Drives the org selectors below.
+  const manageableOrgs = orgs.filter((o) => o.id === 'default' || o.canManage === true);
+  const canAssignOrg = manageableOrgs.some((o) => o.id !== 'default');
 
   // Create form
   const [username, setUsername] = useState('');
@@ -134,8 +141,9 @@ export function UsersView({
           password,
           role,
           groupId: createGroupId,
-          // Organization is a super-admin decision; non-admins get the default.
-          ...(isSuperAdmin ? { orgId: createOrgId } : {}),
+          // Organization assignment requires managing the target org (super admin
+          // or own-org admin); default is open to everyone.
+          ...(canAssignOrg ? { orgId: createOrgId } : {}),
         },
       });
       toast.success(lang === 'zh-CN' ? `已创建用户 ${username}` : `Created user ${username}`);
@@ -302,6 +310,31 @@ export function UsersView({
     }
   };
 
+  const handleToggleOrgOpen = async (o: Organization) => {
+    const next = !o.open;
+    setOrgBusy(true);
+    try {
+      await apiFetch(`/api/organizations/${encodeURIComponent(o.id)}`, {
+        method: 'PATCH',
+        body: { open: next },
+      });
+      toast.success(
+        next
+          ? lang === 'zh-CN'
+            ? `「${o.name}」已开放注册自选加入`
+            : `"${o.name}" is now open for self-service signup`
+          : lang === 'zh-CN'
+            ? `「${o.name}」已关闭注册自选加入`
+            : `"${o.name}" is no longer open for self-service signup`
+      );
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setOrgBusy(false);
+    }
+  };
+
   const openPermEditor = (u: UserAccount) => {
     setEditingUser(u);
     setEditRole(u.role);
@@ -324,10 +357,13 @@ export function UsersView({
         permissions: Array.from(editPerms),
         groupId: editGroupId,
       };
-      // Only a super admin may assign the override or move a user between
-      // organizations (both are super-admin-only on the backend).
+      // Quota override is super-admin-only (a privileged quota decision).
+      // Organization assignment requires managing the target org (super admin or
+      // own-org admin); everyone may place a user in the shared default org.
       if (isSuperAdmin) {
         patch.quotaOverride = parsedOverride;
+      }
+      if (canAssignOrg) {
         patch.orgId = editOrgId;
       }
       await apiFetch(`/api/users/${editingUser.id}`, {
@@ -505,7 +541,7 @@ export function UsersView({
               </select>
             </div>
 
-            {isSuperAdmin && (
+            {canAssignOrg && (
               <div className="space-y-1">
                 <label htmlFor="u-org" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
                   {lang === 'zh-CN' ? '所属组织（公司 / 团队）' : 'Organization (company / team)'}
@@ -516,14 +552,14 @@ export function UsersView({
                   onChange={(e) => setCreateOrgId(e.target.value)}
                   className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 >
-                  {(orgs.length > 0 ? orgs : [{ id: 'default', name: 'Default' } as Organization]).map((o) => (
+                  {(manageableOrgs.length > 0 ? manageableOrgs : [{ id: 'default', name: 'Default' } as Organization]).map((o) => (
                     <option key={o.id} value={o.id}>{o.name}</option>
                   ))}
                 </select>
                 <p className="text-[11px] text-slate-400 dark:text-slate-500">
                   {lang === 'zh-CN'
-                    ? '组织是码制隔离边界，与配额档位相互独立；仅超管可指定。'
-                    : 'The organization is the code-scheme isolation boundary, independent of the quota tier. Only a super admin can assign it.'}
+                    ? '组织是码制隔离边界，与配额档位相互独立；仅能分配到你所管理的组织（超管可管理全部）。'
+                    : 'The organization is the code-scheme isolation boundary. You can only assign an organization you manage (a super admin manages all).'}
                 </p>
               </div>
             )}
@@ -705,6 +741,7 @@ export function UsersView({
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '组织' : 'Organization'}</th>
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '描述' : 'Description'}</th>
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '成员数' : 'Members'}</th>
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '开放注册' : 'Open signup'}</th>
                 <th className="py-2 text-right font-medium">{lang === 'zh-CN' ? '操作' : 'Actions'}</th>
               </tr>
             </thead>
@@ -721,6 +758,32 @@ export function UsersView({
                   </td>
                   <td className="py-2 text-slate-500 dark:text-slate-400">{o.description || '—'}</td>
                   <td className="py-2 tabular-nums text-slate-600 dark:text-slate-400">{o.memberCount ?? 0}</td>
+                  <td className="py-2">
+                    {o.id === 'default' ? (
+                      <span className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
+                        {lang === 'zh-CN' ? '始终开放' : 'always open'}
+                      </span>
+                    ) : o.canManage ? (
+                      <button
+                        type="button"
+                        disabled={orgBusy}
+                        onClick={() => void handleToggleOrgOpen(o)}
+                        className={`rounded-md border px-2 py-1 text-[11px] font-medium transition-colors ${
+                          o.open
+                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
+                            : 'border-slate-300 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                        }`}
+                      >
+                        {o.open
+                          ? lang === 'zh-CN' ? '已开放' : 'Open'
+                          : lang === 'zh-CN' ? '已关闭' : 'Closed'}
+                      </button>
+                    ) : (
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                        {o.open ? (lang === 'zh-CN' ? '开放' : 'open') : '—'}
+                      </span>
+                    )}
+                  </td>
                   <td className="py-2 text-right">
                     {isSuperAdmin && o.id !== 'default' && (
                       <button
@@ -969,24 +1032,24 @@ export function UsersView({
                 <div>
                   <label htmlFor="modal-org" className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-400">
                     {lang === 'zh-CN' ? '所属组织' : 'Organization'}
-                    {!isSuperAdmin && <span className="ml-1 text-amber-600">🔒</span>}
+                    {!canAssignOrg && <span className="ml-1 text-amber-600">🔒</span>}
                   </label>
                   <select
                     id="modal-org"
-                    disabled={!isSuperAdmin}
+                    disabled={!canAssignOrg}
                     value={editOrgId}
                     onChange={(e) => setEditOrgId(e.target.value)}
                     className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   >
-                    {(orgs.length > 0 ? orgs : [{ id: 'default', name: 'Default' } as Organization]).map((o) => (
+                    {(manageableOrgs.length > 0 ? manageableOrgs : [{ id: 'default', name: 'Default' } as Organization]).map((o) => (
                       <option key={o.id} value={o.id}>{o.name}</option>
                     ))}
                   </select>
-                  {isSuperAdmin && (
+                  {canAssignOrg && (
                     <p className="mt-1 text-[11px] text-slate-400 dark:text-slate-500">
                       {lang === 'zh-CN'
-                        ? '移动用户到其他组织会改变其可见码制范围；仅超管可操作。'
-                        : 'Moving a user to another organization changes their visible scheme scope; super admin only.'}
+                        ? '移动用户到其他组织会改变其可见码制范围；仅能移动到你所管理的组织。'
+                        : 'Moving a user to another organization changes their visible scheme scope; you can only move them into an organization you manage.'}
                     </p>
                   )}
                 </div>

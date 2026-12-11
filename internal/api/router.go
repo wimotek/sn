@@ -212,7 +212,7 @@ func (s *Server) Router() http.Handler {
 	// needs users:read; creating/updating/deleting is super-admin only.
 	mux.HandleFunc("GET /api/organizations", s.chainPerm("users:read", s.handleListOrganizations))
 	mux.HandleFunc("POST /api/organizations", s.orgOnly(s.handleCreateOrganization))
-	mux.HandleFunc("PATCH /api/organizations/{id}", s.orgOnly(s.handleUpdateOrganization))
+	mux.HandleFunc("PATCH /api/organizations/{id}", s.orgManageOnly(s.handleUpdateOrganization))
 	mux.HandleFunc("DELETE /api/organizations/{id}", s.orgOnly(s.handleDeleteOrganization))
 
 	// Audit & scheduled tasks
@@ -259,13 +259,23 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 // server at the workspace root and must never be shipped to a deployment.
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Get()
+	// joinableOrganizations: the orgs a self-service registrant may choose at
+	// signup — always the default org, plus any org explicitly marked open.
+	// The list is public (no credentials) so the register form can offer it.
+	joinable := []Organization{}
+	for _, o := range s.listOrganizations() {
+		if s.orgOpen(o.ID) {
+			joinable = append(joinable, o)
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"initialized":       s.cfgMgr.IsInitialized(),
-		"simulationMode":    false,
-		"siteName":          cfg.SiteName,
-		"issuerUrl":         cfg.IssuerURL,
-		"allowRegistration": cfg.AllowAnyRegistration && cfg.AllowRegistration,
-		"wimotekEnabled":    cfg.OAuth.WimotekEnabled,
+		"initialized":           s.cfgMgr.IsInitialized(),
+		"simulationMode":        false,
+		"siteName":              cfg.SiteName,
+		"issuerUrl":             cfg.IssuerURL,
+		"allowRegistration":     cfg.AllowAnyRegistration && cfg.AllowRegistration,
+		"wimotekEnabled":        cfg.OAuth.WimotekEnabled,
+		"joinableOrganizations": joinable,
 	})
 }
 

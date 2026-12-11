@@ -23,6 +23,16 @@ type Organization struct {
 	Description string `json:"description"`
 	CreatedAt   string `json:"createdAt"`
 	MemberCount int    `json:"memberCount"`
+	// Open marks the organization as joinable at public-registration time. The
+	// default organization is always joinable regardless of this flag. Non-
+	// default orgs are closed by default (secure by default): an admin (super
+	// admin or the org's own manager) must explicitly open them for self-service
+	// sign-up.
+	Open bool `json:"open"`
+	// CanManage is a caller-specific, API-derived flag (never persisted):
+	// whether the current request's user may modify this row — a super admin
+	// for any org, an orgs:manage holder only for their own org.
+	CanManage bool `json:"canManage,omitempty"`
 }
 
 // orgExists reports whether an organization id is valid.
@@ -39,6 +49,45 @@ func (s *Server) orgExists(id string) bool {
 		return nil
 	})
 	return found
+}
+
+// orgOpen reports whether self-service registration may join the organization:
+// the default organization is always joinable; any other org must be explicitly
+// open. A missing id is never joinable.
+func (s *Server) orgOpen(id string) bool {
+	if id == defaultOrgID {
+		return true
+	}
+	var open int
+	ok := true
+	_ = s.withStore(func(db *sql.DB) error {
+		if err := db.QueryRow(`SELECT COALESCE(open,0) FROM organizations WHERE id = ?`, id).Scan(&open); err != nil {
+			ok = false
+		}
+		return nil
+	})
+	return ok && open == 1
+}
+
+// canManageOrg reports whether the caller may modify the given organization.
+// A super admin (the "*" bootstrap) manages any org. Otherwise the caller needs
+// the grantable "orgs:manage" permission AND must be a member of that org — an
+// org admin manages only their own organization, never another one.
+func (s *Server) canManageOrg(u *AuthedRequest, orgID string) bool {
+	if u.hasPermission("*") {
+		return true
+	}
+	if !u.hasPermission("orgs:manage") {
+		return false
+	}
+	callerOrg := u.OrgID
+	if callerOrg == "" {
+		callerOrg = defaultOrgID
+	}
+	if orgID == "" {
+		orgID = defaultOrgID
+	}
+	return callerOrg == orgID
 }
 
 // orgName resolves an organization id to its display name (fallback: id).
@@ -61,7 +110,7 @@ func (s *Server) orgName(id string) string {
 func (s *Server) listOrganizations() []Organization {
 	orgs := []Organization{}
 	_ = s.withStore(func(db *sql.DB) error {
-		rows, err := db.Query(`SELECT o.id, o.name, o.description, o.created_at,
+		rows, err := db.Query(`SELECT o.id, o.name, o.description, o.created_at, COALESCE(o.open,0),
 			(SELECT COUNT(*) FROM users u WHERE u.org_id = o.id) AS member_count
 			FROM organizations o ORDER BY o.created_at ASC, o.name ASC`)
 		if err != nil {
@@ -70,7 +119,9 @@ func (s *Server) listOrganizations() []Organization {
 		defer rows.Close()
 		for rows.Next() {
 			var o Organization
-			if err := rows.Scan(&o.ID, &o.Name, &o.Description, &o.CreatedAt, &o.MemberCount); err == nil {
+			var open int
+			if err := rows.Scan(&o.ID, &o.Name, &o.Description, &o.CreatedAt, &open, &o.MemberCount); err == nil {
+				o.Open = open == 1
 				orgs = append(orgs, o)
 			}
 		}
@@ -79,12 +130,23 @@ func (s *Server) listOrganizations() []Organization {
 	return orgs
 }
 
+// listOrganizationsFor loads the organizations with per-row canManage computed
+// for the given caller (used by the console so the UI can hide actions the
+// backend would refuse).
+func (s *Server) listOrganizationsFor(u *AuthedRequest) []Organization {
+	orgs := s.listOrganizations()
+	for i := range orgs {
+		orgs[i].CanManage = s.canManageOrg(u, orgs[i].ID)
+	}
+	return orgs
+}
+
 // orgOnly gates a handler to super admins (the "*" permission bootstrap).
-// Organizations are a platform-level concept: only the super admin manages
-// them.
+// Organizations are a platform-level concept: only the super admin creates or
+// deletes them.
 func (s *Server) orgOnly(next func(http.ResponseWriter, *http.Request, *AuthedRequest)) http.HandlerFunc {
 	return s.requireAuth(func(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
-		if !u.hasPermission("*") {
+		if !u.isPlatformSuper() {
 			s.writeAudit(r, u, "access.denied", "orgs:manage", "denied", "Super admin required for organization management")
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin can manage organizations"})
 			return
@@ -93,14 +155,35 @@ func (s *Server) orgOnly(next func(http.ResponseWriter, *http.Request, *AuthedRe
 	})
 }
 
+// orgManageOnly gates a handler to callers who may manage the target org: a
+// super admin (any org) or an orgs:manage holder on their own org. The target
+// id is taken from the request's "{id}" path value, which every per-org route
+// carries.
+func (s *Server) orgManageOnly(next func(http.ResponseWriter, *http.Request, *AuthedRequest)) http.HandlerFunc {
+	return s.requireAuth(func(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+		id := r.PathValue("id")
+		if !s.orgExists(id) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "Organization not found"})
+			return
+		}
+		if !s.canManageOrg(u, id) {
+			s.writeAudit(r, u, "access.denied", "orgs:manage", "denied", "Org management denied for org "+id)
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "You may only manage your own organization"})
+			return
+		}
+		next(w, r, u)
+	})
+}
+
 func (s *Server) handleListOrganizations(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
-	writeJSON(w, http.StatusOK, map[string]any{"organizations": s.listOrganizations()})
+	writeJSON(w, http.StatusOK, map[string]any{"organizations": s.listOrganizationsFor(u)})
 }
 
 func (s *Server) handleCreateOrganization(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	var req struct {
 		Name        string `json:"name"`
 		Description string `json:"description"`
+		Open        *bool  `json:"open"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -111,13 +194,17 @@ func (s *Server) handleCreateOrganization(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Organization name is required (max 128 chars)"})
 		return
 	}
+	open := false
+	if req.Open != nil {
+		open = *req.Open
+	}
 	org := Organization{
 		ID: newID("org"), Name: name,
-		Description: strings.TrimSpace(req.Description), CreatedAt: nowISO(),
+		Description: strings.TrimSpace(req.Description), CreatedAt: nowISO(), Open: open,
 	}
 	err := s.withStore(func(db *sql.DB) error {
-		_, err := db.Exec(`INSERT INTO organizations (id, name, description, created_at) VALUES (?,?,?,?)`,
-			org.ID, org.Name, org.Description, org.CreatedAt)
+		_, err := db.Exec(`INSERT INTO organizations (id, name, description, created_at, open) VALUES (?,?,?,?,?)`,
+			org.ID, org.Name, org.Description, org.CreatedAt, org.Open)
 		return err
 	})
 	if err != nil {
@@ -133,6 +220,7 @@ func (s *Server) handleUpdateOrganization(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Name        *string `json:"name"`
 		Description *string `json:"description"`
+		Open        *bool   `json:"open"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -140,10 +228,12 @@ func (s *Server) handleUpdateOrganization(w http.ResponseWriter, r *http.Request
 	}
 	var org Organization
 	err := s.withStore(func(db *sql.DB) error {
-		if err := db.QueryRow(`SELECT id, name, description, created_at FROM organizations WHERE id = ?`, id).
-			Scan(&org.ID, &org.Name, &org.Description, &org.CreatedAt); err != nil {
+		var open int
+		if err := db.QueryRow(`SELECT id, name, description, created_at, COALESCE(open,0) FROM organizations WHERE id = ?`, id).
+			Scan(&org.ID, &org.Name, &org.Description, &org.CreatedAt, &open); err != nil {
 			return err
 		}
+		org.Open = open == 1
 		if req.Name != nil {
 			name := strings.TrimSpace(*req.Name)
 			if name == "" {
@@ -154,7 +244,10 @@ func (s *Server) handleUpdateOrganization(w http.ResponseWriter, r *http.Request
 		if req.Description != nil {
 			org.Description = strings.TrimSpace(*req.Description)
 		}
-		_, err := db.Exec(`UPDATE organizations SET name=?, description=? WHERE id=?`, org.Name, org.Description, org.ID)
+		if req.Open != nil {
+			org.Open = *req.Open
+		}
+		_, err := db.Exec(`UPDATE organizations SET name=?, description=?, open=? WHERE id=?`, org.Name, org.Description, org.Open, org.ID)
 		return err
 	})
 	if err != nil {
@@ -166,6 +259,7 @@ func (s *Server) handleUpdateOrganization(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Organization name already exists or is invalid"})
 		return
 	}
+	org.CanManage = s.canManageOrg(u, org.ID)
 	s.writeAudit(r, u, "orgs.update", org.ID, "success", "Updated organization "+org.Name)
 	writeJSON(w, http.StatusOK, map[string]any{"organization": org})
 }

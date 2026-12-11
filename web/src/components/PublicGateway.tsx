@@ -15,6 +15,9 @@ interface PublicGatewayProps {
   setTheme: (t: ThemeMode) => void;
   allowRegistration: boolean;
   wimotekEnabled: boolean;
+  /** Organizations a self-service registrant may choose at signup (always the
+   *  default org plus any org marked open). Empty/absent = default only. */
+  joinableOrganizations?: Array<{ id: string; name: string; description?: string }>;
   oauth?: {
     enabled: boolean;
     issuer: string;
@@ -35,6 +38,7 @@ export function PublicGateway({
   setTheme,
   allowRegistration,
   wimotekEnabled,
+  joinableOrganizations,
   oauth,
   ssoPending,
   onSsoResolved,
@@ -57,8 +61,15 @@ export function PublicGateway({
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
+  const [registerOrgId, setRegisterOrgId] = useState('default');
   const [authError, setAuthError] = useState<string | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
+
+  // Orgs a self-service registrant may choose: always at least the default
+  // organization, plus any org an admin marked open.
+  const joinable = joinableOrganizations && joinableOrganizations.length > 0
+    ? joinableOrganizations
+    : [{ id: 'default', name: 'Default' }];
 
   const runVerify = async (raw: string) => {
     const trimmed = raw.trim();
@@ -104,7 +115,7 @@ export function PublicGateway({
       } else {
         const res = await apiFetch<{ token: string; user: UserAccount }>('/api/auth/register', {
           method: 'POST',
-          body: { username, email, displayName, password },
+          body: { username, email, displayName, password, orgId: registerOrgId },
         });
         setAuthToken(res.token);
         onAuthenticated(res.user);
@@ -324,12 +335,27 @@ export function PublicGateway({
                       className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
                   </div>
+                  <div className="space-y-1.5">
+                    <label htmlFor="auth-org" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                      {lang === 'zh-CN' ? '所属组织（可选）' : 'Organization (optional)'}
+                    </label>
+                    <select
+                      id="auth-org"
+                      value={registerOrgId}
+                      onChange={(e) => setRegisterOrgId(e.target.value)}
+                      className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    >
+                      {joinable.map((o) => (
+                        <option key={o.id} value={o.id}>{o.name}</option>
+                      ))}
+                    </select>
+                  </div>
                   <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                     {lang === 'zh-CN'
-                      ? '注册后你将加入「默认组织」。组织（公司 / 团队）的归属由管理员在后台分配。'
+                      ? '默认加入「默认组织」；若管理员开放了其他组织，可在此选择。组织（公司 / 团队）的归属管理员可在后台调整。'
                       : lang === 'ja-JP'
-                        ? '登録後は「デフォルト組織」に参加します。組織（会社 / チーム）の割当は管理者が管理画面で行います。'
-                        : "After registering you'll join the default organization. An admin assigns your organization (company / team) from the console."}
+                        ? '既定では「デフォルト組織」に参加します。管理者が開放した組織がある場合はここから選択できます。'
+                        : "You join the default organization by default; if an admin has opened other organizations, you can choose one here. Your organization can be adjusted by an admin."}
                   </p>
                 </>
               )}

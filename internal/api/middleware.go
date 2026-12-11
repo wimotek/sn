@@ -33,6 +33,16 @@ func (u *AuthedRequest) hasPermission(perm string) bool {
 	return false
 }
 
+// isPlatformSuper reports whether the caller has platform-level (cross-org)
+// authority: the super_admin role OR the "*" permission. The seeded super admin
+// carries ["*"] while a super admin created through the console carries the
+// explicit super_admin permission set (no "*"), so BOTH forms must qualify.
+// This is the single source of truth for platform-super decisions so the
+// backend and the frontend agree on who can manage any organization.
+func (u *AuthedRequest) isPlatformSuper() bool {
+	return u.Role == "super_admin" || u.hasPermission("*")
+}
+
 // requireAuth wraps a handler and enforces a valid Bearer JWT.
 func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *AuthedRequest)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {

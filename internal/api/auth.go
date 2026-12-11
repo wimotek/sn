@@ -113,6 +113,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		Email       string `json:"email"`
 		Password    string `json:"password"`
 		DisplayName string `json:"displayName"`
+		OrgID       string `json:"orgId"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -131,6 +132,17 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if len(req.Password) < 8 {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Password must be at least 8 characters"})
 		return
+	}
+	// Optional self-service organization choice (R3). Default is always allowed;
+	// any other org must exist AND be explicitly open, so a registrant can never
+	// self-assign into an org an admin did not open for public join.
+	orgID := defaultOrgID
+	if t := strings.TrimSpace(req.OrgID); t != "" {
+		if !s.orgOpen(t) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "This organization is not open for self-service registration"})
+			return
+		}
+		orgID = t
 	}
 	if _, _, err := s.findUserByUsername(cleanUser); err == nil {
 		writeJSON(w, http.StatusConflict, map[string]string{"error": "Username already exists"})
@@ -151,21 +163,23 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		DisplayName: strings.TrimSpace(req.DisplayName), Role: "viewer",
 		Permissions: rolePermissions["viewer"], Status: "active", Provider: "local",
 		CreatedAt: nowISO(), LastLoginAt: strPtr(nowISO()),
+		OrgID: orgID,
 	}
 	if u.DisplayName == "" {
 		u.DisplayName = cleanUser
 	}
 	err = s.withStore(func(db *sql.DB) error {
 		_, err := db.ExecContext(r.Context(),
-			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at, last_login_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-			u.ID, u.Username, u.Email, u.DisplayName, hash, u.Role, perms, u.Status, u.Provider, u.CreatedAt, *u.LastLoginAt)
+			`INSERT INTO users (id, username, email, display_name, password_hash, role, permissions_json, status, provider, created_at, last_login_at, org_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			u.ID, u.Username, u.Email, u.DisplayName, hash, u.Role, perms, u.Status, u.Provider, u.CreatedAt, *u.LastLoginAt, orgID)
 		return err
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to create user"})
 		return
 	}
-	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, Permissions: u.Permissions}, "auth.register", u.ID, "success", "Registered new user account")
+	s.enrichUser(&u)
+	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, OrgID: u.OrgID, Permissions: u.Permissions}, "auth.register", u.ID, "success", "Registered new user account (org "+orgID+")")
 	token, _ := s.issueToken(u)
 	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "user": u})
 }

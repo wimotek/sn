@@ -193,14 +193,16 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		groupID = defaultGroupID
 	}
 	// Organization (company/team) — a separate dimension from the quota tier.
-	// Only a super admin may place a new user into a specific organization;
-	// other callers get the default organization.
+	// Placing a user into the default organization is open to any users:manage
+	// holder (it is the shared bucket). Placing them into a specific organization
+	// requires managing that org: a super admin (any org) or an orgs:manage
+	// holder whose own org is the target.
 	orgID := strings.TrimSpace(req.OrgID)
 	if orgID == "" {
 		orgID = defaultOrgID
 	}
-	if orgID != defaultOrgID && !u.hasPermission("*") {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin can assign a user to an organization"})
+	if orgID != defaultOrgID && !s.canManageOrg(u, orgID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin or an admin of that organization can assign a user to it"})
 		return
 	}
 	override := quotaInheritSentinel
@@ -307,14 +309,19 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		return
 	}
 	// Moving a user between organizations changes the scope of every scheme
-	// they can see/use: a super-admin-only decision.
-	if req.OrgID != nil && !u.hasPermission("*") {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin can move a user between organizations"})
-		return
-	}
-	if req.OrgID != nil && !s.orgExists(strings.TrimSpace(*req.OrgID)) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown orgId"})
-		return
+	// they can see/use. The default organization is the shared bucket (open to
+	// any users:manage holder); any other org requires managing it — a super
+	// admin (any org) or an orgs:manage holder on their own org.
+	if req.OrgID != nil {
+		targetOrg := strings.TrimSpace(*req.OrgID)
+		if !s.orgExists(targetOrg) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown orgId"})
+			return
+		}
+		if targetOrg != defaultOrgID && !s.canManageOrg(u, targetOrg) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin or an admin of that organization can move a user to it"})
+			return
+		}
 	}
 	err := s.withStore(func(db *sql.DB) error {
 		tx, err := db.BeginTx(r.Context(), nil)
