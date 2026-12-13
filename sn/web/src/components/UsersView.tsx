@@ -100,6 +100,12 @@ export function UsersView({
   const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
   const [editingGroupQuotaDraft, setEditingGroupQuotaDraft] = useState('-1');
 
+  // Sub-tab navigation matching MasterDataView (Users | Organizations | Quota Groups)
+  const [activeTab, setActiveTab] = useState<'users' | 'orgs' | 'groups'>(
+    canReadUsers ? 'users' : 'orgs'
+  );
+  const [confirmDeleteOrgId, setConfirmDeleteOrgId] = useState<string | null>(null);
+
   // Organization management form
   const [orgName, setOrgName] = useState('');
   const [orgDesc, setOrgDesc] = useState('');
@@ -380,17 +386,13 @@ export function UsersView({
   };
 
   const handleDeleteOrganization = async (o: Organization) => {
-    if (!window.confirm(
-      lang === 'zh-CN'
-        ? `删除组织「${o.name}」？该组织成员将恢复为个人账号（无所属组织），现有邀请立即失效。仍持有码制的组织无法删除。`
-        : `Delete organization "${o.name}"? Members will return to personal accounts and active invites will be revoked. Organizations that still own code schemes cannot be deleted.`
-    )) return;
     setOrgBusy(true);
     try {
       const res = await apiFetch<{ ok: boolean; token?: string; user?: UserAccount }>(
         `/api/organizations/${encodeURIComponent(o.id)}`,
         { method: 'DELETE' }
       );
+      setConfirmDeleteOrgId(null);
       if (res.token) setAuthToken(res.token);
       if (res.user) onUserUpdated?.(res.user);
       if (inviteOrg?.id === o.id) {
@@ -398,7 +400,7 @@ export function UsersView({
         setCreatedInviteUrl('');
         setInvites([]);
       }
-      toast.success(lang === 'zh-CN' ? '组织已删除' : 'Organization deleted');
+      toast.success(lang === 'zh-CN' ? '组织已删除（成员已恢复为个人账号，已发码的旧码制已自动归档以保障查验）' : 'Organization deleted (members detached; used schemes archived)');
       await load();
     } catch (err: any) {
       toast.error(err.message);
@@ -582,7 +584,10 @@ export function UsersView({
           {canManageUsers && (isSuperAdmin || !!currentUser.orgId) && (
             <button
               type="button"
-              onClick={() => setShowCreate(!showCreate)}
+              onClick={() => {
+                setActiveTab('users');
+                setShowCreate(!showCreate);
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-800 whitespace-nowrap dark:bg-blue-600"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -592,8 +597,49 @@ export function UsersView({
         </div>
       </div>
 
+      {/* Sub-tabs: Users | Organizations | Quota Groups (Super Admin) */}
+      <div className="flex gap-1 border-b border-slate-200 dark:border-slate-800">
+        {canReadUsers && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('users')}
+            className={`-mb-px border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+              activeTab === 'users'
+                ? 'border-slate-900 text-slate-900 dark:border-slate-100 dark:text-slate-100'
+                : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            {lang === 'zh-CN' ? `用户列表 (${users.length})` : `Users (${users.length})`}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={() => setActiveTab('orgs')}
+          className={`-mb-px border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+            activeTab === 'orgs'
+              ? 'border-slate-900 text-slate-900 dark:border-slate-100 dark:text-slate-100'
+              : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+          }`}
+        >
+          {lang === 'zh-CN' ? `组织管理 (${orgs.length})` : `Organizations (${orgs.length})`}
+        </button>
+        {isSuperAdmin && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('groups')}
+            className={`-mb-px border-b-2 px-3 py-2 text-xs font-medium transition-colors ${
+              activeTab === 'groups'
+                ? 'border-slate-900 text-slate-900 dark:border-slate-100 dark:text-slate-100'
+                : 'border-transparent text-slate-500 hover:text-slate-700 dark:text-slate-400 dark:hover:text-slate-200'
+            }`}
+          >
+            {lang === 'zh-CN' ? `分组配额 (${groups.length})` : `Quota Tiers (${groups.length})`}
+          </button>
+        )}
+      </div>
+
       {/* Create User Ergonomic Card Form */}
-      {showCreate && (
+      {activeTab === 'users' && showCreate && (
         <form
           onSubmit={handleCreate}
           className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-4"
@@ -755,6 +801,7 @@ export function UsersView({
       )}
 
       {/* Organization Management (GitHub-style: visible to all authenticated users) */}
+      {activeTab === 'orgs' && (
       <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-4">
         <div className="flex items-center gap-2">
           <Building2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
@@ -891,13 +938,34 @@ export function UsersView({
                     </td>
                     <td className="py-2 text-right">
                       {o.canDelete && (
-                        <button
-                          type="button"
-                          onClick={() => void handleDeleteOrganization(o)}
-                          className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:border-rose-400 dark:border-slate-700 dark:text-rose-400"
-                        >
-                          {lang === 'zh-CN' ? '删除' : 'Delete'}
-                        </button>
+                        confirmDeleteOrgId === o.id ? (
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={orgBusy}
+                              onClick={() => void handleDeleteOrganization(o)}
+                              className="rounded-md bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                            >
+                              {lang === 'zh-CN' ? '确认删除' : 'Confirm'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteOrgId(null)}
+                              className="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                            >
+                              {t('cancel')}
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={orgBusy}
+                            onClick={() => setConfirmDeleteOrgId(o.id)}
+                            className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:border-rose-400 disabled:opacity-50 dark:border-slate-700 dark:text-rose-400"
+                          >
+                            {lang === 'zh-CN' ? '删除' : 'Delete'}
+                          </button>
+                        )
                       )}
                     </td>
                   </tr>
@@ -907,8 +975,9 @@ export function UsersView({
           </table>
         </div>
       </section>
+      )}
 
-      {inviteOrg && (
+      {activeTab === 'orgs' && inviteOrg && (
         <section className="rounded-xl border border-blue-200 bg-white p-4 dark:border-blue-900 dark:bg-slate-900">
           <div className="flex items-start justify-between gap-3">
             <div>
@@ -1075,7 +1144,7 @@ export function UsersView({
       )}
 
       {/* Quota Tier / User Group Management — STRICTLY Super Admin ONLY */}
-      {isSuperAdmin && (
+      {activeTab === 'groups' && isSuperAdmin && (
         <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-4">
           <div className="flex items-center gap-2">
             <Layers className="h-4 w-4 text-blue-600 dark:text-blue-400" />
@@ -1204,7 +1273,7 @@ export function UsersView({
       )}
 
       {/* Users Table (visible to users with users:read) */}
-      {canReadUsers && (
+      {activeTab === 'users' && canReadUsers && (
         <div className="rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900 overflow-hidden">
           <div className="overflow-x-auto">
             <table className="w-full text-left text-xs">

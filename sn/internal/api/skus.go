@@ -379,3 +379,54 @@ func (s *Server) handleUpdateSku(w http.ResponseWriter, r *http.Request, u *Auth
 	s.recordMasterChange(r, u, change)
 	writeJSON(w, http.StatusOK, map[string]any{"sku": sku})
 }
+
+// handleDeleteSku removes an unused SKU version. Any SKU referenced by at
+// least one batch or serial code cannot be deleted (retire it instead).
+func (s *Server) handleDeleteSku(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	id := r.PathValue("id")
+	var sku SKU
+	notFound := false
+	var batchRefs, codeRefs int
+	err := s.withStore(func(db *sql.DB) error {
+		e := db.QueryRow(`SELECT id, sku_code, gtin, product_name, brand, version, status FROM skus WHERE id = ?`, id).
+			Scan(&sku.ID, &sku.SkuCode, &sku.GTIN, &sku.ProductName, &sku.Brand, &sku.Version, &sku.Status)
+		if e == sql.ErrNoRows {
+			notFound = true
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		batchRefs, codeRefs = skuRefCounts(db, id)
+		if batchRefs > 0 || codeRefs > 0 {
+			return nil
+		}
+		_, e = db.ExecContext(r.Context(), `DELETE FROM skus WHERE id = ?`, id)
+		return e
+	})
+	if err != nil {
+		log.Printf("[sn] failed to delete sku %s: %v", id, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete SKU"})
+		return
+	}
+	if notFound {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "SKU not found"})
+		return
+	}
+	if batchRefs > 0 || codeRefs > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":     "SKU is referenced by batches or codes and cannot be deleted; retire it instead",
+			"code":      "sku_in_use",
+			"batchRefs": batchRefs,
+			"codeRefs":  codeRefs,
+		})
+		return
+	}
+	s.writeAudit(r, u, "skus.delete", id, "success", fmt.Sprintf("Deleted unused SKU %s v%d (%s)", sku.SkuCode, sku.Version, sku.ProductName))
+	s.recordMasterChange(r, u, masterChange(masterEntitySku, id, sku.SkuCode, sku.Version, "delete",
+		FieldChange{Field: "skuCode", From: sku.SkuCode},
+		FieldChange{Field: "productName", From: sku.ProductName},
+		FieldChange{Field: "status", From: sku.Status},
+	))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}

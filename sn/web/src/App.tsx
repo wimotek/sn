@@ -70,6 +70,7 @@ function AppInner() {
   const [lang, setLang] = useState<Language>('zh-CN');
   const [theme, setTheme] = useState<ThemeMode>('light');
   const [bootstrap, setBootstrap] = useState<BootstrapData | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
   const [user, setUser] = useState<UserAccount | null>(null);
   const [activeNav, setActiveNav] = useState<NavKey>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -118,37 +119,56 @@ function AppInner() {
     };
 
     void (async () => {
-      const data = await fetchBootstrap();
-      if (!data) return;
+      try {
+        const data = await fetchBootstrap();
+        if (!data) return;
 
-      // OIDC callback finished: exchange the one-time httpOnly cookie for a
-      // local session token. The token only ever lives in JS memory.
-      if (params.get('sso') === 'ok') {
-        try {
-          const res = await fetch('/api/auth/sso/exchange', {
-            method: 'POST',
-            credentials: 'include',
-          });
-          const payload = await res.json();
-          if (res.ok && payload.token) {
-            setAuthToken(payload.token);
-            setUser(payload.user);
-            toast.success('统一身份认证成功 / Signed in with Unified SSO');
-          } else {
-            toast.error(payload.error || 'SSO session exchange failed');
+        // OIDC callback finished: exchange the one-time httpOnly cookie for a
+        // local session token. The token only ever lives in JS memory.
+        if (params.get('sso') === 'ok') {
+          try {
+            const res = await fetch('/api/auth/sso/exchange', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'X-Requested-With': 'XMLHttpRequest' },
+            });
+            const payload = await res.json();
+            if (res.ok && payload.token) {
+              setAuthToken(payload.token);
+              setUser(payload.user);
+              toast.success('统一身份认证成功 / Signed in with Unified SSO');
+            } else {
+              toast.error(payload.error || 'SSO session exchange failed');
+            }
+          } catch {
+            toast.error('SSO session exchange failed / 统一身份认证会话交换失败');
           }
-        } catch {
-          toast.error('SSO session exchange failed / 统一身份认证会话交换失败');
+          stripSsoParams();
+          return;
         }
-        stripSsoParams();
-        return;
-      }
 
-      // First-time OIDC identity: show bind / register UI on the local login page.
-      if (params.get('sso') === 'pending' && params.get('ticket')) {
-        setSsoPending({ ticket: params.get('ticket')!, returnTo: params.get('returnTo') || '/' });
-        stripSsoParams();
-        return;
+        // First-time OIDC identity: show bind / register UI on the local login page.
+        if (params.get('sso') === 'pending' && params.get('ticket')) {
+          setSsoPending({ ticket: params.get('ticket')!, returnTo: params.get('returnTo') || '/' });
+          stripSsoParams();
+          return;
+        }
+
+        // Restore an existing HttpOnly cookie session on page reload so refreshing
+        // the browser stays signed in without storing tokens in localStorage.
+        if (data.initialized) {
+          try {
+            const me = await apiFetch<{ user?: UserAccount; token?: string }>('/api/auth/me');
+            if (me?.user) {
+              if (me.token) setAuthToken(me.token);
+              setUser(me.user);
+            }
+          } catch {
+            // Unauthenticated visitor — continue to PublicGateway cleanly.
+          }
+        }
+      } finally {
+        setAuthChecking(false);
       }
     })();
   }, [fetchBootstrap, toast]);
@@ -250,7 +270,7 @@ function AppInner() {
     if (logoutUrl) window.location.assign(logoutUrl);
   };
 
-  if (!bootstrap) {
+  if (!bootstrap || authChecking) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500 dark:bg-slate-950 dark:text-slate-400">
         {t('loading')}

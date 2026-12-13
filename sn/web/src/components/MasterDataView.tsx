@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Boxes, CirclePause, CirclePlay, Download, History, Plus, ShieldCheck, X } from 'lucide-react';
+import { Boxes, CirclePause, CirclePlay, Download, History, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
+import { canDeleteDealer, canDeletePolicy } from '../core/masterDataRules';
 import type { Dealer, Language, MasterDataChange, Organization, UserAccount, WarrantyPolicy } from '../core/types';
 import { apiFetch, ApiError, downloadBlob } from '../lib/api';
 import { SkusView } from './SkusView';
@@ -8,6 +9,7 @@ import { useToast } from './ToastProvider';
 type Tab = 'dealers' | 'policies' | 'skus' | 'changes';
 
 const CHANNEL_OPTIONS = [
+  { value: 'headquarters', zh: '总部 / 直营', en: 'Headquarters / Direct', ja: '本社・直営' },
   { value: 'distributor', zh: '经销商', en: 'Distributor', ja: '販売代理店' },
   { value: 'retailer', zh: '零售商', en: 'Retailer', ja: '小売店' },
   { value: 'service_center', zh: '服务中心', en: 'Service center', ja: 'サービスセンター' },
@@ -93,6 +95,11 @@ interface Copy {
   actionReactivate: string;
   actionRetire: string;
   actionRetireBlocked: string;
+  actionDelete: string;
+  deleteBtn: string;
+  confirmDeleteBtn: string;
+  dealerDeleted: string;
+  policyDeleted: string;
   fieldLabels: Record<string, string>;
 }
 
@@ -169,6 +176,11 @@ const COPY: Record<Language, Copy> = {
     actionReactivate: '启用',
     actionRetire: '停用政策',
     actionRetireBlocked: '停用被拦截',
+    actionDelete: '删除',
+    deleteBtn: '删除',
+    confirmDeleteBtn: '确认删除',
+    dealerDeleted: '空经销商记录已删除',
+    policyDeleted: '空保修政策已删除',
     fieldLabels: {
       name: '名称',
       authorizedRegion: '授权区域',
@@ -260,6 +272,11 @@ const COPY: Record<Language, Copy> = {
     actionReactivate: 'Reactivated',
     actionRetire: 'Policy retired',
     actionRetireBlocked: 'Retire blocked',
+    actionDelete: 'Deleted',
+    deleteBtn: 'Delete',
+    confirmDeleteBtn: 'Confirm',
+    dealerDeleted: 'Unused dealer deleted',
+    policyDeleted: 'Unused warranty policy deleted',
     fieldLabels: {
       name: 'Name',
       authorizedRegion: 'Authorized region',
@@ -351,6 +368,11 @@ const COPY: Record<Language, Copy> = {
     actionReactivate: '有効化',
     actionRetire: 'ポリシー停止',
     actionRetireBlocked: '停止を拒否',
+    actionDelete: '削除',
+    deleteBtn: '削除',
+    confirmDeleteBtn: '削除確定',
+    dealerDeleted: '未使用の代理店を削除しました',
+    policyDeleted: '未使用の保証ポリシーを削除しました',
     fieldLabels: {
       name: '名称',
       authorizedRegion: '認可地域',
@@ -413,6 +435,7 @@ export function MasterDataView({
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Master-data change log. entityFilter narrows the list to one record when the
   // operator arrived here through a row's "history" action.
@@ -584,6 +607,22 @@ export function MasterDataView({
     }
   };
 
+  const deleteDealer = async (dealer: Dealer) => {
+    setBusyId(dealer.id);
+    try {
+      await apiFetch(`/api/reference/dealers/${encodeURIComponent(dealer.id)}`, {
+        method: 'DELETE',
+      });
+      setConfirmDeleteId(null);
+      toast.success(c.dealerDeleted);
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : c.saveFailed);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const submitPolicy = async (e: React.FormEvent) => {
     e.preventDefault();
     const name = policyName.trim();
@@ -652,6 +691,22 @@ export function MasterDataView({
     }
   };
 
+  const deletePolicy = async (policy: WarrantyPolicy) => {
+    setBusyId(policy.id);
+    try {
+      await apiFetch(`/api/reference/warranty-policies/${encodeURIComponent(policy.id)}`, {
+        method: 'DELETE',
+      });
+      setConfirmDeleteId(null);
+      toast.success(c.policyDeleted);
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : c.saveFailed);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const dealerStatusLabel = (status: string) =>
     status === 'active' ? c.active : status === 'terminated' ? c.terminated : c.suspended;
   const policyStatusLabel = (status: string) => (status === 'active' ? c.active : c.retired);
@@ -668,6 +723,8 @@ export function MasterDataView({
         return c.actionRetire;
       case 'retire_blocked':
         return c.actionRetireBlocked;
+      case 'delete':
+        return c.actionDelete;
       default:
         return c.actionUpdate;
     }
@@ -951,7 +1008,7 @@ export function MasterDataView({
 
       {/* Tables */}
       {tab === 'skus' ? (
-        <SkusView lang={lang} onOpenHistory={openHistory} />
+        <SkusView lang={lang} canManage={canManagePolicies} onOpenHistory={openHistory} />
       ) : (
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         {loading ? (
@@ -1041,6 +1098,37 @@ export function MasterDataView({
                               )}
                               {d.contractStatus === 'active' ? c.suspend : c.activate}
                             </button>
+                          )}
+                          {canDeleteDealer(d, canEditRow) && (
+                            confirmDeleteId === d.id ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={busyId === d.id}
+                                  onClick={() => void deleteDealer(d)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                                >
+                                  {c.confirmDeleteBtn}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+                                >
+                                  {c.cancel}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busyId === d.id}
+                                onClick={() => setConfirmDeleteId(d.id)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-50 disabled:opacity-50 dark:border-rose-900 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                {c.deleteBtn}
+                              </button>
+                            )
                           )}
                         </div>
                       </td>
@@ -1134,6 +1222,37 @@ export function MasterDataView({
                             )}
                             {p.status === 'active' ? c.retire : c.activate}
                           </button>
+                        )}
+                        {canDeletePolicy(p, canManagePolicies) && (
+                          confirmDeleteId === p.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={busyId === p.id}
+                                onClick={() => void deletePolicy(p)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                              >
+                                {c.confirmDeleteBtn}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+                              >
+                                {c.cancel}
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={busyId === p.id}
+                              onClick={() => setConfirmDeleteId(p.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-50 disabled:opacity-50 dark:border-rose-900 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              {c.deleteBtn}
+                            </button>
+                          )
                         )}
                       </div>
                     </td>
@@ -1253,7 +1372,7 @@ export function MasterDataView({
                         <td className="px-3 py-3">
                           <span
                             className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                              entry.action === 'retire_blocked'
+                              entry.action === 'retire_blocked' || entry.action === 'delete'
                                 ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
                                 : entry.action === 'create' || entry.action === 'reactivate'
                                   ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'

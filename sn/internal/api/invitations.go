@@ -371,6 +371,7 @@ func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request, 
 	}
 	if refreshed, loadErr := s.loadRPUser(r.Context(), u.UserID); loadErr == nil {
 		if tok, tokErr := s.issueRPToken(refreshed); tokErr == nil {
+			setSessionCookie(w, r, tok)
 			resp["token"] = tok
 		}
 		resp["user"] = s.publicRPUser(r.Context(), refreshed)

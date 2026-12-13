@@ -167,6 +167,7 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("GET /api/reference/skus", s.chainPerm("codes:read", s.handleListSkus))
 	mux.HandleFunc("POST /api/reference/skus", s.chainPerm("codes:manage", s.handleCreateSku))
 	mux.HandleFunc("PATCH /api/reference/skus/{id}", s.chainPerm("codes:manage", s.handleUpdateSku))
+	mux.HandleFunc("DELETE /api/reference/skus/{id}", s.chainPerm("codes:manage", s.handleDeleteSku))
 	mux.HandleFunc("GET /api/code-schemes", s.chainPerm("codes:read", s.handleGetCodeSchemes))
 	mux.HandleFunc("POST /api/code-schemes", s.chainPerm("schemes:write", s.handleCreateCodeScheme))
 	mux.HandleFunc("PATCH /api/code-schemes/{id}", s.chainPerm("schemes:write", s.handlePatchCodeScheme))
@@ -176,11 +177,13 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("DELETE /api/code-aliases/{alias}", s.chainPerm("codes:manage", s.handleDeleteAlias))
 	mux.HandleFunc("POST /api/reference/dealers", s.chainAnyPerm([]string{"codes:manage", "orgs:manage"}, s.handleCreateDealer))
 	mux.HandleFunc("PATCH /api/reference/dealers/{id}", s.chainAnyPerm([]string{"codes:manage", "orgs:manage"}, s.handleUpdateDealer))
+	mux.HandleFunc("DELETE /api/reference/dealers/{id}", s.chainAnyPerm([]string{"codes:manage", "orgs:manage"}, s.handleDeleteDealer))
 	mux.HandleFunc("GET /api/reference/warranty-policies", s.chainPerm("codes:read", s.handleListPolicies))
 	mux.HandleFunc("GET /api/reference/changes", s.chainPerm("codes:read", s.handleListMasterDataChanges))
 	mux.HandleFunc("GET /api/reference/changes/export", s.chainPerm("codes:read", s.handleExportMasterDataChanges))
 	mux.HandleFunc("POST /api/reference/warranty-policies", s.chainPerm("codes:manage", s.handleCreatePolicy))
 	mux.HandleFunc("PATCH /api/reference/warranty-policies/{id}", s.chainPerm("codes:manage", s.handleUpdatePolicy))
+	mux.HandleFunc("DELETE /api/reference/warranty-policies/{id}", s.chainPerm("codes:manage", s.handleDeletePolicy))
 	mux.HandleFunc("POST /api/codes/generate", s.chainPerm("codes:generate", s.handleGenerateCodes))
 	mux.HandleFunc("PATCH /api/codes/batch-status", s.chainPerm("codes:manage", s.handleBatchStatus))
 	mux.HandleFunc("PATCH /api/codes/{code}/fulfillment", s.chainPerm("codes:manage", s.handleCodeFulfillment))
@@ -482,13 +485,14 @@ func (s *Server) handleCompleteSetup(w http.ResponseWriter, r *http.Request) {
 		Role:        "super_admin",
 		Permissions: []string{"*"},
 		Iat:         nowUnix,
-		Exp:         nowUnix + 24*60*60,
+		Exp:         nowUnix + int64(sessionTTL.Seconds()),
 		Iss:         cfg.IssuerURL,
 	}, cfg.SessionSecret)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue session token"})
 		return
 	}
+	setSessionCookie(w, r, token)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"initialized": true,

@@ -43,20 +43,29 @@ func (u *AuthedRequest) isPlatformSuper() bool {
 	return u.Role == "super_admin" || u.hasPermission("*")
 }
 
-// requireAuth wraps a handler and enforces a valid Bearer JWT.
+// requireAuth wraps a handler and enforces a valid Bearer or HttpOnly cookie session.
 func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *AuthedRequest)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cfg := s.cfgMgr.Get()
-		header := r.Header.Get("Authorization")
-		if !strings.HasPrefix(header, "Bearer ") {
+		token, fromCookie := extractAuthToken(r)
+		if token == "" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 			return
 		}
-		token := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+		if fromCookie && !verifyCookieCsrf(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Cross-site request rejected"})
+			return
+		}
 		claims, err := auth.VerifyToken(token, cfg.SessionSecret)
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid or expired session"})
 			return
+		}
+		if _, c := s.ssoDeps(); c != nil {
+			if _, ok := c.Get(r.Context(), revokedKey(token)); ok {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Session has been revoked"})
+				return
+			}
 		}
 		// Verify the account still exists and is active (revoked users cannot continue),
 		// and read live role/org/permissions from DB so org creation or admin changes take effect immediately.

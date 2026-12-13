@@ -22,7 +22,7 @@ var (
 	// from inside a withStore closure as HTTP 400 instead of 500.
 	errBadRequest = errors.New("bad request")
 
-	mdChannelTypes     = map[string]bool{"distributor": true, "retailer": true, "service_center": true, "other": true}
+	mdChannelTypes     = map[string]bool{"headquarters": true, "distributor": true, "retailer": true, "service_center": true, "other": true}
 	mdDealerStatuses   = map[string]bool{"active": true, "suspended": true, "terminated": true}
 	mdPolicyStatuses   = map[string]bool{"active": true, "retired": true}
 	mdPolicyStartRules = map[string]bool{"outbound": true, "activation": true, "invoice": true}
@@ -265,6 +265,67 @@ func (s *Server) handleUpdateDealer(w http.ResponseWriter, r *http.Request, u *A
 	writeJSON(w, http.StatusOK, map[string]any{"dealer": dealer})
 }
 
+// handleDeleteDealer removes an unused dealer record. Any dealer referenced by
+// at least one serial code cannot be deleted (suspend or terminate instead).
+func (s *Server) handleDeleteDealer(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	id := r.PathValue("id")
+	var dealer Dealer
+	dealer.ID = id
+	notFound, forbidden := false, false
+	codeCount := 0
+	err := s.withStore(func(db *sql.DB) error {
+		e := db.QueryRow(`SELECT name, authorized_region, channel_type, contract_status, COALESCE(org_id,'') FROM dealers WHERE id = ?`, id).
+			Scan(&dealer.Name, &dealer.AuthorizedRegion, &dealer.ChannelType, &dealer.ContractStatus, &dealer.OrgID)
+		if e == sql.ErrNoRows {
+			notFound = true
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		if !s.canManageDealer(u, dealer.OrgID) {
+			forbidden = true
+			return nil
+		}
+		if e := db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE dealer_id = ?`, id).Scan(&codeCount); e != nil {
+			return e
+		}
+		if codeCount > 0 {
+			return nil
+		}
+		_, e = db.ExecContext(r.Context(), `DELETE FROM dealers WHERE id = ?`, id)
+		return e
+	})
+	if err != nil {
+		log.Printf("[sn] failed to delete dealer %s: %v", id, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete dealer"})
+		return
+	}
+	if notFound {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Dealer not found"})
+		return
+	}
+	if forbidden {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You can only manage dealers belonging to your own organization"})
+		return
+	}
+	if codeCount > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":     "Dealer is referenced by serial codes and cannot be deleted; suspend it instead",
+			"code":      "dealer_in_use",
+			"codeCount": codeCount,
+		})
+		return
+	}
+	s.writeAudit(r, u, "dealers.delete", id, "success", "Deleted unused dealer "+dealer.Name)
+	s.recordMasterChange(r, u, masterChange(masterEntityDealer, id, dealer.Name, 0, "delete",
+		FieldChange{Field: "name", From: dealer.Name},
+		FieldChange{Field: "channelType", From: dealer.ChannelType},
+		FieldChange{Field: "contractStatus", From: dealer.ContractStatus},
+	))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) handleListPolicies(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	policies := []WarrantyPolicy{}
 	err := s.withStore(func(db *sql.DB) error {
@@ -488,6 +549,57 @@ func (s *Server) handleUpdatePolicy(w http.ResponseWriter, r *http.Request, u *A
 	}
 	s.recordMasterChange(r, u, policyChange)
 	writeJSON(w, http.StatusOK, map[string]any{"policy": policy})
+}
+
+// handleDeletePolicy removes an unused warranty policy version. Versions with
+// any referencing batch or serial code cannot be deleted (retire instead).
+func (s *Server) handleDeletePolicy(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	id := r.PathValue("id")
+	var policy WarrantyPolicy
+	notFound := false
+	var batchRefs, codeRefs int
+	err := s.withStore(func(db *sql.DB) error {
+		e := db.QueryRow(`SELECT id, name, version, months, start_rule, status FROM warranty_policies WHERE id = ?`, id).
+			Scan(&policy.ID, &policy.Name, &policy.Version, &policy.Months, &policy.StartRule, &policy.Status)
+		if e == sql.ErrNoRows {
+			notFound = true
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		_ = db.QueryRow(`SELECT COUNT(*) FROM batches WHERE policy_id = ?`, id).Scan(&batchRefs)
+		_ = db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE policy_id = ?`, id).Scan(&codeRefs)
+		if batchRefs > 0 || codeRefs > 0 {
+			return nil
+		}
+		_, e = db.ExecContext(r.Context(), `DELETE FROM warranty_policies WHERE id = ?`, id)
+		return e
+	})
+	if err != nil {
+		log.Printf("[sn] failed to delete policy %s: %v", id, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete warranty policy"})
+		return
+	}
+	if notFound {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Warranty policy not found"})
+		return
+	}
+	if batchRefs > 0 || codeRefs > 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":     "Warranty policy is referenced by batches or codes and cannot be deleted; retire it instead",
+			"code":      "policy_in_use",
+			"batchRefs": batchRefs,
+			"codeRefs":  codeRefs,
+		})
+		return
+	}
+	s.writeAudit(r, u, "warranty_policies.delete", id, "success", fmt.Sprintf("Deleted unused policy %s v%d", policy.Name, policy.Version))
+	s.recordMasterChange(r, u, masterChange(masterEntityPolicy, id, policy.Name, policy.Version, "delete",
+		FieldChange{Field: "months", From: strconv.Itoa(policy.Months)},
+		FieldChange{Field: "status", From: policy.Status},
+	))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // ---------- List codes ----------

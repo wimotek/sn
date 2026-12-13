@@ -18,7 +18,7 @@ func (s *Server) issueToken(u UserAccount) (string, error) {
 		Role:        u.Role,
 		Permissions: u.Permissions,
 		Iat:         now,
-		Exp:         now + 24*60*60,
+		Exp:         now + int64(sessionTTL.Seconds()),
 		Iss:         cfg.IssuerURL,
 	}, cfg.SessionSecret)
 }
@@ -100,6 +100,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue session token"})
 		return
 	}
+	setSessionCookie(w, r, token)
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
 }
 
@@ -229,6 +230,9 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, OrgID: u.OrgID, Permissions: u.Permissions}, "auth.register", u.ID, "success", detail)
 	token, _ := s.issueToken(u)
+	if token != "" {
+		setSessionCookie(w, r, token)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "user": u})
 }
 
@@ -268,6 +272,9 @@ func (s *Server) handleWimotekLogin(w http.ResponseWriter, r *http.Request) {
 	u.LastLoginAt = &now
 	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, OrgID: u.OrgID, Permissions: u.Permissions}, "auth.wimotek_oauth", cfg.OAuth.IssuerURL, "success", "Signed in via Wimotek OIDC")
 	token, _ := s.issueToken(u)
+	if token != "" {
+		setSessionCookie(w, r, token)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
 }
 
@@ -292,5 +299,6 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, u *AuthedReque
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	clearSessionCookie(w, isSecureRequest(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+
+	"github.com/wimotek/sn/internal/config"
 )
 
 // orgs.go implements a GitHub-style organization dimension — company/team
@@ -324,6 +326,7 @@ func (s *Server) handleCreateOrganization(w http.ResponseWriter, r *http.Request
 	if !isSuper {
 		if refreshed, loadErr := s.loadRPUser(r.Context(), u.UserID); loadErr == nil {
 			if tok, tokErr := s.issueRPToken(refreshed); tokErr == nil {
+				setSessionCookie(w, r, tok)
 				resp["token"] = tok
 			}
 			resp["user"] = s.publicRPUser(r.Context(), refreshed)
@@ -381,28 +384,28 @@ func (s *Server) handleUpdateOrganization(w http.ResponseWriter, r *http.Request
 }
 
 // handleDeleteOrganization removes an organization. Its members become
-// personal accounts (org_id = "") and active invitations are revoked.
-// Organizations that still own code schemes cannot be deleted until those
-// schemes are deleted.
+// personal accounts (org_id = ""), active invitations are revoked, and org
+// dealers are detached to platform-shared scope. Org-owned code schemes that
+// have never issued codes are removed; schemes with issued codes are retired
+// and detached from the org so historical codes stay 100% verifiable without
+// deadlocking organization deletion.
 func (s *Server) handleDeleteOrganization(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	id := r.PathValue("id")
+	now := nowISO()
 	cfg := s.cfgMgr.Get()
-	schemeCount := 0
+	orgSchemeIssued := map[string]int{}
 	for _, sc := range cfg.CodeSchemes {
-		if sc.OwnerOrgID == id {
-			schemeCount++
+		if sc.OwnerOrgID != id {
+			continue
 		}
-	}
-	if schemeCount > 0 {
-		writeJSON(w, http.StatusConflict, map[string]any{
-			"error":       "org_in_use",
-			"schemeCount": schemeCount,
-			"message":     fmt.Sprintf("This organization owns %d code scheme(s). Delete them first.", schemeCount),
-		})
-		return
+		cnt, cntErr := s.schemeIssuedCount(sc.ID, sc.Prefix)
+		if cntErr != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to inspect organization code schemes"})
+			return
+		}
+		orgSchemeIssued[sc.ID] = cnt
 	}
 	var name string
-	now := nowISO()
 	err := s.withStore(func(db *sql.DB) error {
 		tx, err := db.BeginTx(r.Context(), nil)
 		if err != nil {
@@ -442,6 +445,11 @@ func (s *Server) handleDeleteOrganization(w http.ResponseWriter, r *http.Request
 		if _, err := tx.ExecContext(r.Context(), `UPDATE users SET org_id = '' WHERE org_id = ?`, id); err != nil {
 			return err
 		}
+		// Detach organization-owned dealers to platform-shared scope so historical
+		// serial_codes referencing them remain intact.
+		if _, err := tx.ExecContext(r.Context(), `UPDATE dealers SET org_id = '' WHERE org_id = ?`, id); err != nil {
+			return err
+		}
 		// Revoke any active invitations targeting this organization.
 		if _, err := tx.ExecContext(r.Context(),
 			`UPDATE organization_invitations SET status = 'revoked', revoked_at = ?, revoked_by = ? WHERE org_id = ? AND status = 'active'`,
@@ -461,11 +469,43 @@ func (s *Server) handleDeleteOrganization(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to delete organization"})
 		return
 	}
-	s.writeAudit(r, u, "orgs.delete", id, "success", "Deleted organization "+name+"; members returned to personal accounts")
-	resp := map[string]any{"ok": true}
+
+	removedSchemes := 0
+	archivedSchemes := 0
+	if len(orgSchemeIssued) > 0 {
+		_ = s.cfgMgr.Update(func(c *config.Config) {
+			next := make([]config.CodeScheme, 0, len(c.CodeSchemes))
+			for _, sc := range c.CodeSchemes {
+				if sc.OwnerOrgID != id {
+					next = append(next, sc)
+					continue
+				}
+				if orgSchemeIssued[sc.ID] == 0 {
+					removedSchemes++
+					continue
+				}
+				sc.Status = "retired"
+				sc.OwnerOrgID = ""
+				sc.UpdatedAt = now
+				sc.UpdatedBy = u.Username
+				archivedSchemes++
+				next = append(next, sc)
+			}
+			c.CodeSchemes = next
+		})
+	}
+
+	s.writeAudit(r, u, "orgs.delete", id, "success",
+		fmt.Sprintf("Deleted organization %s; members returned to personal accounts (schemes removed=%d, archived=%d)", name, removedSchemes, archivedSchemes))
+	resp := map[string]any{
+		"ok":              true,
+		"removedSchemes":  removedSchemes,
+		"archivedSchemes": archivedSchemes,
+	}
 	if !u.isPlatformSuper() && u.OrgID == id {
 		if refreshed, loadErr := s.loadRPUser(r.Context(), u.UserID); loadErr == nil {
 			if tok, tokErr := s.issueRPToken(refreshed); tokErr == nil {
+				setSessionCookie(w, r, tok)
 				resp["token"] = tok
 			}
 			resp["user"] = s.publicRPUser(r.Context(), refreshed)
