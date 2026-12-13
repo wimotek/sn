@@ -1,0 +1,13 @@
+# WorkBuddy 项目数据与本地运行时目录，不纳入版本控制
+.workbuddy/
+.sn-test-data/
+data/
+certs/
+*.log
+
+# 依赖
+node_modules/
+
+# 环境变量与密钥（仅提交占位示例）
+.env*
+!.env.example
