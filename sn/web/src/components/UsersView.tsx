@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Building2, KeyRound, Layers, Lock, Plus, Shield, Trash2, Unlink, Unlock, UserCheck, X } from 'lucide-react';
+import { Building2, Globe, KeyRound, Layers, Lock, Plus, Shield, Trash2, Unlink, Unlock, UserCheck, X } from 'lucide-react';
 import { ROLE_PERMISSIONS, type Language, type Organization, type OrganizationInvitation, type Permission, type RoleName, type UserAccount, type UserGroup } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch, setAuthToken } from '../lib/api';
@@ -44,11 +44,13 @@ export function UsersView({
   currentUser,
   onRegistrationToggle,
   onUserUpdated,
+  onOpenOrgPortal,
 }: {
   lang: Language;
   currentUser: UserAccount;
   onRegistrationToggle: (val: boolean) => void;
   onUserUpdated?: (user: UserAccount) => void;
+  onOpenOrgPortal?: (orgId: string) => void;
 }) {
   const t = useT(lang);
   const toast = useToast();
@@ -460,6 +462,32 @@ export function UsersView({
         lang === 'zh-CN'
           ? `已彻底清理组织「${o.name}」（清除 ${res.purgedDealers ?? 0} 个空经销商、${res.purgedSchemes ?? 0} 条空码制；已绑定历史码的资产保留在托管池保障验真）`
           : `Purged "${o.name}" (removed ${res.purgedDealers ?? 0} empty dealers, ${res.purgedSchemes ?? 0} unused schemes; referenced history preserved)`
+      );
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setOrgBusy(false);
+    }
+  };
+
+  const handleToggleOrgPortalAccess = async (o: Organization) => {
+    if (!isSuperAdmin || o.status === 'archived') return;
+    const nextEnabled = !o.customPortal?.enabled;
+    setOrgBusy(true);
+    try {
+      await apiFetch(`/api/organizations/${encodeURIComponent(o.id)}/portal-access`, {
+        method: 'PATCH',
+        body: { enabled: nextEnabled },
+      });
+      toast.success(
+        nextEnabled
+          ? lang === 'zh-CN'
+            ? `已为「${o.name}」开通专属域名与首页权限`
+            : `Enabled custom portal for ${o.name}`
+          : lang === 'zh-CN'
+            ? `已关闭「${o.name}」的专属域名权限`
+            : `Disabled custom portal for ${o.name}`
       );
       await load();
     } catch (err: any) {
@@ -949,6 +977,7 @@ export function UsersView({
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '状态 / 留存期' : 'Status / Retention'}</th>
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '创建者' : 'Owner'}</th>
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '成员 / 资产' : 'Members / Assets'}</th>
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '专属官网 / 域名' : 'Custom Portal'}</th>
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '成员邀请' : 'Member invites'}</th>
                 <th className="py-2 text-right font-medium">{lang === 'zh-CN' ? '操作' : 'Actions'}</th>
               </tr>
@@ -956,7 +985,7 @@ export function UsersView({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {orgs.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-6 text-center text-slate-400 dark:text-slate-500">
+                  <td colSpan={7} className="py-6 text-center text-slate-400 dark:text-slate-500">
                     {isSuperAdmin
                       ? lang === 'zh-CN'
                         ? '尚未创建任何组织，可在上方新建。'
@@ -1013,6 +1042,76 @@ export function UsersView({
                           ? `${o.dealerCount ?? 0} 经销商 · ${o.schemeCount ?? 0} 码制`
                           : `${o.dealerCount ?? 0} dealers · ${o.schemeCount ?? 0} schemes`}
                       </div>
+                    </td>
+                    <td className="py-2">
+                      {isArchived ? (
+                        <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                          {lang === 'zh-CN' ? '已冻结' : 'Frozen'}
+                        </span>
+                      ) : (
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {isSuperAdmin ? (
+                              <button
+                                type="button"
+                                disabled={orgBusy}
+                                onClick={() => void handleToggleOrgPortalAccess(o)}
+                                className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                                  o.customPortal?.enabled
+                                    ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                    : 'border-slate-300 bg-white text-slate-600 hover:border-blue-400 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                                }`}
+                              >
+                                {o.customPortal?.enabled
+                                  ? lang === 'zh-CN'
+                                    ? '已开通'
+                                    : 'Enabled'
+                                  : lang === 'zh-CN'
+                                    ? '开通权限'
+                                    : 'Enable'}
+                              </button>
+                            ) : (
+                              <span
+                                className={`text-[11px] font-medium ${
+                                  o.customPortal?.enabled
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-slate-400 dark:text-slate-500'
+                                }`}
+                              >
+                                {o.customPortal?.enabled
+                                  ? lang === 'zh-CN'
+                                    ? '已开通'
+                                    : 'Enabled'
+                                  : lang === 'zh-CN'
+                                    ? '未开通（需超管开启）'
+                                    : 'Locked (Super Admin)'}
+                              </span>
+                            )}
+                            {o.customPortal?.enabled && o.canManage && onOpenOrgPortal && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenOrgPortal(o.id)}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:border-blue-400 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                              >
+                                <Globe className="h-3 w-3" />
+                                {lang === 'zh-CN' ? '配置官网' : 'Configure'}
+                              </button>
+                            )}
+                          </div>
+                          {o.customPortal?.enabled && o.customPortal.customDomain && (
+                            <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                              {o.customPortal.customDomain} ·{' '}
+                              {o.customPortal.domainStatus === 'verified'
+                                ? lang === 'zh-CN'
+                                  ? '已生效'
+                                  : 'active'
+                                : lang === 'zh-CN'
+                                  ? '待验证'
+                                  : 'pending'}
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </td>
                     <td className="py-2">
                       {isArchived ? (
@@ -1444,7 +1543,18 @@ export function UsersView({
                         <div className="font-medium text-slate-900 dark:text-slate-100">
                           {u.displayName} <span className="font-mono text-slate-400">(@{u.username})</span>
                         </div>
-                        <div className="text-[11px] text-slate-500">{u.email}</div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                          <span>{u.email}</span>
+                          {u.emailVerified === false ? (
+                            <span className="font-medium text-amber-600 dark:text-amber-400">
+                              · {lang === 'zh-CN' ? '待邮箱认证' : 'Unverified'}
+                            </span>
+                          ) : (
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              · {lang === 'zh-CN' ? '邮箱已认证' : 'Verified'}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-3 py-3">
                         <div className="font-mono text-slate-600 dark:text-slate-300">

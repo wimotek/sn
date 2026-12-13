@@ -193,6 +193,56 @@ export interface CodeScheme {
   canManage?: boolean;
 }
 
+export type DomainVerifyStatus = 'unconfigured' | 'pending' | 'verified';
+
+export type PortalThemePreset =
+  | 'cobalt-trust'
+  | 'emerald-medical'
+  | 'obsidian-luxury'
+  | 'slate-industrial';
+
+export interface OrgPortalTemplate {
+  brandTitle: string;
+  tagline: string;
+  heroTitle: string;
+  heroSubtitle: string;
+  searchPlaceholder: string;
+  accentPreset: PortalThemePreset;
+  logoUrl?: string;
+  bannerNotice?: string;
+  supportEmail?: string;
+  supportPhone?: string;
+  officialWebsite?: string;
+  footerCopyright?: string;
+  showGuideSection: boolean;
+  showStandardsSection: boolean;
+  showFaqSection: boolean;
+  customFaq?: Array<{ q: string; a: string }>;
+}
+
+export interface OrgCustomPortal {
+  /** Gated strictly by Super Admin. */
+  enabled: boolean;
+  customDomain: string;
+  dnsRecordType: 'TXT' | 'CNAME';
+  dnsRecordHost: string;
+  dnsRecordValue: string;
+  cnameTarget: string;
+  domainStatus: DomainVerifyStatus;
+  verifiedAt: string | null;
+  lastCheckedAt: string | null;
+  lastCheckMessage?: string;
+  template: OrgPortalTemplate;
+}
+
+export interface PublicPortalContext {
+  isCustomPortal: boolean;
+  orgId: string;
+  orgName: string;
+  domain: string;
+  template: OrgPortalTemplate;
+}
+
 /** An organization (company/team) — the isolation boundary for dealers and org schemes.
  *  Closing an organization archives it with a retention window instead of exposing its
  *  assets to other tenants. */
@@ -219,6 +269,8 @@ export interface Organization {
   canManage?: boolean;
   /** Caller-specific delete/archive permission (API-derived). */
   canDelete?: boolean;
+  /** Organization custom domain & branded homepage portal configuration. */
+  customPortal?: OrgCustomPortal;
 }
 
 export interface CleanupBatchSummary {

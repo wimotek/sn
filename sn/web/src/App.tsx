@@ -5,6 +5,7 @@ import {
   Boxes,
   Building2,
   Clock,
+  Globe,
   Layers,
   LogOut,
   Menu,
@@ -18,7 +19,15 @@ import {
   Webhook,
   X,
 } from 'lucide-react';
-import type { Language, Permission, SystemSettings, ThemeMode, UserAccount } from './core/types';
+import type { DemoSamples } from './core/gatewayRouting';
+import type {
+  Language,
+  Permission,
+  PublicPortalContext,
+  SystemSettings,
+  ThemeMode,
+  UserAccount,
+} from './core/types';
 import { useT } from './i18n/translations';
 import { apiFetch, setAuthToken } from './lib/api';
 import { AuditTasksView } from './components/AuditTasksView';
@@ -29,6 +38,7 @@ import { HelpView } from './components/HelpView';
 import { IntegrationsView } from './components/IntegrationsView';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { MasterDataView } from './components/MasterDataView';
+import { OrgPortalView } from './components/OrgPortalView';
 import { OrgSetupView } from './components/OrgSetupView';
 import { PublicGateway } from './components/PublicGateway';
 import { RiskCenterView } from './components/RiskCenterView';
@@ -51,6 +61,8 @@ interface BootstrapData {
     clientId: string;
     allowNewUserRegistration: boolean;
   };
+  demoSamples?: DemoSamples;
+  portalContext?: PublicPortalContext | null;
 }
 
 type NavKey =
@@ -61,6 +73,7 @@ type NavKey =
   | 'schemes'
   | 'risk'
   | 'users'
+  | 'portal'
   | 'integrations'
   | 'audit'
   | 'settings'
@@ -76,6 +89,11 @@ function AppInner() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [initialVerifyCode, setInitialVerifyCode] = useState<string | undefined>(undefined);
   const [ssoPending, setSsoPending] = useState<{ ticket: string; returnTo: string } | null>(null);
+  const [selectedPortalOrgId, setSelectedPortalOrgId] = useState<string | null>(null);
+  const [previewPortalDomain, setPreviewPortalDomain] = useState<string | null>(() => {
+    const p = new URLSearchParams(window.location.search).get('portalDomain');
+    return p ? p.trim() : null;
+  });
   // Drill-down focus from the Dashboard four-layer model panel:
   // 'skus' opens Master Data on the SKU tab, the rest focus a region of the
   // Codes view (batch panel / code table / EPCIS event stream).
@@ -95,16 +113,26 @@ function AppInner() {
     document.documentElement.lang = lang;
   }, [lang]);
 
-  const fetchBootstrap = useCallback(async () => {
-    try {
-      const data = await apiFetch<BootstrapData>('/api/system/bootstrap');
-      setBootstrap(data);
-      return data;
-    } catch (err: any) {
-      toast.error(err.message || 'Failed to reach server');
-      return null;
-    }
-  }, [toast]);
+  const fetchBootstrap = useCallback(
+    async (portalDomainOverride?: string | null) => {
+      try {
+        const domainParam =
+          portalDomainOverride !== undefined
+            ? portalDomainOverride
+            : new URLSearchParams(window.location.search).get('portalDomain');
+        const endpoint = domainParam
+          ? `/api/system/bootstrap?portalDomain=${encodeURIComponent(domainParam)}`
+          : '/api/system/bootstrap';
+        const data = await apiFetch<BootstrapData>(endpoint);
+        setBootstrap(data);
+        return data;
+      } catch (err: any) {
+        toast.error(err.message || 'Failed to reach server');
+        return null;
+      }
+    },
+    [toast]
+  );
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -205,6 +233,9 @@ function AppInner() {
     if (canManageOrgUsers) {
       items.push({ key: 'users', label: t('navUsers'), icon: <Users className="h-4 w-4 shrink-0" /> });
     }
+    if (isSuperAdmin || (Boolean(user.orgId) && hasPerm('orgs:manage'))) {
+      items.push({ key: 'portal', label: t('navPortal'), icon: <Globe className="h-4 w-4 shrink-0" /> });
+    }
     if (hasPerm('integrations:manage')) {
       items.push({ key: 'integrations', label: t('navIntegrations'), icon: <Webhook className="h-4 w-4 shrink-0" /> });
     }
@@ -264,11 +295,39 @@ function AppInner() {
     setUser(null);
     setSsoPending(null);
     setActiveNav('dashboard');
+    if (window.location.pathname === '/signin' || window.location.pathname === '/auth') {
+      window.history.replaceState({}, '', '/');
+    }
     toast.info(lang === 'zh-CN' ? '已安全退出登录' : 'Signed out');
     // Single Logout: terminate the IdP browser session as well, preventing
     // silent auto-relogin on the next /login visit.
     if (logoutUrl) window.location.assign(logoutUrl);
   };
+
+  const handlePreviewPortal = useCallback(
+    async (domain: string) => {
+      const clean = domain.trim();
+      if (!clean) return;
+      const url = new URL(window.location.href);
+      url.pathname = '/';
+      url.searchParams.set('portalDomain', clean);
+      window.history.pushState({}, '', `${url.pathname}${url.search}`);
+      setPreviewPortalDomain(clean);
+      await fetchBootstrap(clean);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [fetchBootstrap]
+  );
+
+  const handleExitPortalPreview = useCallback(async () => {
+    const url = new URL(window.location.href);
+    url.searchParams.delete('portalDomain');
+    if (url.pathname === '/signin') url.pathname = '/';
+    window.history.pushState({}, '', `${url.pathname}${url.search}`);
+    setPreviewPortalDomain(null);
+    await fetchBootstrap('');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [fetchBootstrap]);
 
   if (!bootstrap || authChecking) {
     return (
@@ -300,15 +359,21 @@ function AppInner() {
     );
   }
 
-  // Mode 2: Unauthenticated -> Public Anti-Counterfeit Verification & Enterprise Login Gateway
-  if (!user) {
+  // Mode 2: Unauthenticated OR Active Custom Domain Preview -> Public Gateway
+  if (!user || Boolean(previewPortalDomain && bootstrap.portalContext?.isCustomPortal)) {
+    const hasPreviewParam = Boolean(
+      previewPortalDomain || new URLSearchParams(window.location.search).get('portalDomain')
+    );
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-slate-950">
         <SimulationBar
           lang={lang}
-          currentUser={null}
+          currentUser={user}
           inWizard={false}
-          onAuthenticated={(u) => setUser(u)}
+          onAuthenticated={(u) => {
+            setUser(u);
+            setPreviewPortalDomain(null);
+          }}
           onToggleWizard={() => void fetchBootstrap()}
         />
         <PublicGateway
@@ -316,6 +381,13 @@ function AppInner() {
           setLang={setLang}
           theme={theme}
           setTheme={setTheme}
+          siteName={bootstrap.siteName}
+          portalContext={bootstrap.portalContext}
+          isPortalPreview={hasPreviewParam}
+          isAuthenticated={Boolean(user)}
+          onExitPortalPreview={hasPreviewParam ? () => void handleExitPortalPreview() : undefined}
+          simulationMode={bootstrap.simulationMode}
+          demoSamples={bootstrap.demoSamples}
           allowRegistration={bootstrap.allowRegistration}
           wimotekEnabled={bootstrap.wimotekEnabled}
           oauth={bootstrap.oauth}
@@ -324,10 +396,14 @@ function AppInner() {
             setAuthToken(token);
             setUser(u);
             setSsoPending(null);
+            setPreviewPortalDomain(null);
           }}
           onSsoCancel={() => setSsoPending(null)}
           initialVerifyCode={initialVerifyCode}
-          onAuthenticated={(u) => setUser(u)}
+          onAuthenticated={(u) => {
+            setUser(u);
+            setPreviewPortalDomain(null);
+          }}
         />
       </div>
     );
@@ -533,9 +609,22 @@ function AppInner() {
                   lang={lang}
                   currentUser={user}
                   onUserUpdated={(updated) => setUser(updated)}
+                  onOpenOrgPortal={(orgId) => {
+                    setSelectedPortalOrgId(orgId);
+                    setActiveNav('portal');
+                  }}
                   onRegistrationToggle={(val) =>
                     setBootstrap((prev) => (prev ? { ...prev, allowRegistration: val } : prev))
                   }
+                />
+              )}
+              {activeNav === 'portal' && (
+                <OrgPortalView
+                  lang={lang}
+                  currentUser={user}
+                  simulationMode={bootstrap.simulationMode}
+                  initialOrgId={selectedPortalOrgId}
+                  onPreviewPortal={(domain) => void handlePreviewPortal(domain)}
                 />
               )}
               {activeNav === 'integrations' && <IntegrationsView lang={lang} />}
