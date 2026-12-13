@@ -24,6 +24,7 @@ export async function apiFetch<T>(
   options: { method?: string; body?: unknown; headers?: Record<string, string> } = {}
 ): Promise<T> {
   const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
     ...(options.headers ?? {}),
   };
   if (options.body !== undefined) {
@@ -35,6 +36,7 @@ export async function apiFetch<T>(
 
   const res = await fetch(url, {
     method: options.method ?? 'GET',
+    credentials: 'include',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
@@ -61,7 +63,9 @@ export async function downloadBlob(
   filename: string,
   options: { method?: string; body?: unknown } = {}
 ): Promise<void> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = {
+    'X-Requested-With': 'XMLHttpRequest',
+  };
   if (options.body !== undefined) {
     headers['Content-Type'] = 'application/json';
   }
@@ -70,6 +74,7 @@ export async function downloadBlob(
   }
   const res = await fetch(url, {
     method: options.method ?? 'GET',
+    credentials: 'include',
     headers,
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });

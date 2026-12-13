@@ -85,12 +85,26 @@ export function CodesView({
   const [showSkuForm, setShowSkuForm] = useState(false);
   const [skuDraft, setSkuDraft] = useState({ skuCode: '', gtin: '', productName: '', brand: '' });
 
-  // Code formats available to this account (global + own group). Defined in
-  // Settings → 「码制档案」; the generate panel lets the operator pick one and
-  // blocks submission with a pointer when none is configured, instead of 409.
+  // Code formats available to this account (global + own organization/personal).
+  // Managed on the top-level 「码制管理」 page; the generate panel lets the
+  // operator pick one and blocks submission when none is configured.
   const [codeSchemes, setCodeSchemes] = useState<CodeScheme[]>([]);
+  const [schemeOrgs, setSchemeOrgs] = useState<Array<{ id: string; name: string }>>([]);
   const [selectedSchemeId, setSelectedSchemeId] = useState('');
   const selectedScheme = codeSchemes.find((s) => s.id === selectedSchemeId) ?? codeSchemes[0] ?? null;
+  const schemeScopeLabel = (sc: CodeScheme) => {
+    if (sc.ownerOrgId) {
+      const name = schemeOrgs.find((o) => o.id === sc.ownerOrgId)?.name ?? sc.ownerOrgId;
+      if (sc.ownerUserId) {
+        return lang === 'zh-CN' ? `${name} · 私有` : `${name} · Private`;
+      }
+      return name;
+    }
+    if (sc.ownerUserId) {
+      return lang === 'zh-CN' ? '个人专属' : 'Personal';
+    }
+    return lang === 'zh-CN' ? '平台公共' : 'Platform public';
+  };
   // Live search over the scheme dropdown: with dozens of formats an operator
   // cannot scroll a bare <select>, so a keyword filter (prefix / length /
   // owner) narrows the options. The current selection is never hidden.
@@ -102,16 +116,14 @@ export function CodesView({
       (sc) =>
         sc.prefix.toUpperCase().includes(schemeSearch) ||
         String(sc.totalLength).includes(schemeSearch) ||
-        (sc.ownerOrgId
-          ? 'ORG'
-          : 'GLOBAL').includes(schemeSearch) ||
+        schemeScopeLabel(sc).toUpperCase().includes(schemeSearch) ||
         (sc.createdBy ?? '').toUpperCase().includes(schemeSearch)
     );
     if (selectedScheme && !matched.some((sc) => sc.id === selectedScheme.id)) {
       matched.unshift(selectedScheme);
     }
     return matched;
-  }, [codeSchemes, schemeSearch, selectedScheme]);
+  }, [codeSchemes, schemeOrgs, schemeSearch, selectedScheme, lang]);
   const [skuSaving, setSkuSaving] = useState(false);
   const [batchNo, setBatchNo] = useState(`B202612-${Math.floor(10 + Math.random() * 89)}`);
   const [origin, setOrigin] = useState('Hangzhou, CN');
@@ -186,12 +198,18 @@ export function CodesView({
   useEffect(() => {
     void (async () => {
       try {
-        const res = await apiFetch<{ schemes?: CodeScheme[]; scheme?: CodeScheme | null }>('/api/code-schemes');
+        const res = await apiFetch<{
+          schemes?: CodeScheme[];
+          scheme?: CodeScheme | null;
+          organizations?: Array<{ id: string; name: string }>;
+        }>('/api/code-schemes');
         const list = res?.schemes ?? (res?.scheme ? [res.scheme] : []);
         setCodeSchemes(list);
+        setSchemeOrgs(res?.organizations ?? []);
         setSelectedSchemeId((prev) => (prev && list.some((s) => s.id === prev) ? prev : (list[0]?.id ?? '')));
       } catch {
         setCodeSchemes([]);
+        setSchemeOrgs([]);
       }
     })();
   }, []);
@@ -706,7 +724,7 @@ export function CodesView({
                 >
                   {filteredSchemes.map((sc) => (
                     <option key={sc.id} value={sc.id}>
-                      {sc.prefix} · {sc.totalLength} 位{sc.ownerOrgId ? ' · 本组织' : ' · 全局'}
+                      {sc.prefix} · {sc.totalLength} {lang === 'zh-CN' ? '位' : 'chars'} · {schemeScopeLabel(sc)}
                     </option>
                   ))}
                 </select>
@@ -732,7 +750,7 @@ export function CodesView({
                     type="text"
                     value={schemeQuery}
                     onChange={(e) => setSchemeQuery(e.target.value)}
-                    placeholder={lang === 'zh-CN' ? '搜索码制：前缀 / 长度 / 全局·本组织' : 'Search formats: prefix / length / global·organization'}
+                    placeholder={lang === 'zh-CN' ? '搜索码制：前缀 / 长度 / 归属组织' : 'Search formats: prefix / length / organization'}
                     className="w-64 rounded border border-emerald-300 bg-white py-0.5 pl-7 pr-2 text-xs text-emerald-900 placeholder:text-emerald-500/70 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200"
                   />
                 </div>

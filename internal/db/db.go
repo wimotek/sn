@@ -179,6 +179,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			authorized_region VARCHAR(128) NOT NULL DEFAULT '',
 			channel_type VARCHAR(32) NOT NULL DEFAULT 'distributor',
 			contract_status VARCHAR(32) NOT NULL DEFAULT 'active',
+			org_id VARCHAR(64) NOT NULL DEFAULT '',
 			created_at VARCHAR(64) NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS warranty_policies (
@@ -366,14 +367,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 			created_at VARCHAR(64) NOT NULL
 		)`,
 		// Organizations are company/team boundaries — deliberately separate
-		// from quota tiers. Every user belongs to exactly one organization
-		// (users.org_id); code schemes are scoped by organization, never by
-		// quota tier. The "default" organization is seeded so upgraded
-		// deployments keep every existing user (and its schemes) in scope.
+		// from quota tiers. Like GitHub organizations, users sign up without
+		// an organization (users.org_id = '') and may create an organization
+		// in the console (becoming its creator/admin) or join one by invite.
 		`CREATE TABLE IF NOT EXISTS organizations (
 			id VARCHAR(64) PRIMARY KEY,
 			name VARCHAR(128) NOT NULL UNIQUE,
 			description VARCHAR(255) NOT NULL DEFAULT '',
+			created_by VARCHAR(64) NOT NULL DEFAULT '',
 			created_at VARCHAR(64) NOT NULL,
 			open INT NOT NULL DEFAULT 0
 		)`,
@@ -418,6 +419,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 		{table: "master_data_changes", name: "idx_master_changes_entity", columns: []string{"entity_type", "entity_id", "created_at"}},
 		{table: "master_data_changes", name: "idx_master_changes_created", columns: []string{"created_at"}},
 		{table: "organization_invitations", name: "idx_org_invites_org", columns: []string{"org_id", "status"}},
+		// Hot-path performance indexes for code lookup, dashboard analytics, risk & audit queries
+		{table: "serial_codes", name: "idx_codes_batch_id", columns: []string{"batch_id"}},
+		{table: "serial_codes", name: "idx_codes_status", columns: []string{"status"}},
+		{table: "epcis_events", name: "idx_epcis_code_time", columns: []string{"code", "event_time"}},
+		{table: "scan_logs", name: "idx_scan_logs_code_time", columns: []string{"code", "scanned_at"}},
+		{table: "scan_logs", name: "idx_scan_logs_time", columns: []string{"scanned_at"}},
+		{table: "risk_alerts", name: "idx_risk_alerts_status_time", columns: []string{"status", "created_at"}},
+		{table: "audit_logs", name: "idx_audit_logs_time", columns: []string{"created_at"}},
 	}
 	for _, idx := range indexes {
 		if err := s.ensureIndex(ctx, idx); err != nil {
@@ -715,10 +724,33 @@ func (s *Store) migrateLegacySerialCodeColumns(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// batches.sku_id is added by ensureColumns above, so its index can only
-	// be created afterwards. Doing it in the startup index list would fail on
-	// legacy databases that predate the column.
-	return s.ensureIndex(ctx, migrationIndex{table: "batches", name: "idx_batches_sku", columns: []string{"sku_id"}})
+	// Ensure dealer org isolation column and legacy webhook created_at exist
+	if err := s.ensureColumns(ctx, "dealers", []migrationColumn{
+		{name: "org_id", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
+	}); err != nil {
+		return err
+	}
+	if err := s.ensureColumns(ctx, "webhooks", []migrationColumn{
+		{name: "created_at", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
+	}); err != nil {
+		return err
+	}
+
+	// batches.sku_id and dealer/serial_code columns are added by ensureColumns above,
+	// so their indexes must be created afterwards to remain compatible with legacy DBs.
+	postIndexes := []migrationIndex{
+		{table: "batches", name: "idx_batches_sku", columns: []string{"sku_id"}},
+		{table: "serial_codes", name: "idx_codes_batch_no", columns: []string{"batch_no"}},
+		{table: "serial_codes", name: "idx_codes_dealer_id", columns: []string{"dealer_id"}},
+		{table: "serial_codes", name: "idx_codes_policy_id", columns: []string{"policy_id"}},
+		{table: "dealers", name: "idx_dealers_org", columns: []string{"org_id"}},
+	}
+	for _, idx := range postIndexes {
+		if err := s.ensureIndex(ctx, idx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // migrateUserQuotaSchema adds the quota-tier columns to users/serial_codes and
@@ -766,43 +798,28 @@ func (s *Store) migrateUserQuotaSchema(ctx context.Context) error {
 }
 
 // migrateOrganizationsSchema adds the organization dimension. It is idempotent:
-// ensureColumns only issues ALTER for missing columns, and the default
-// organization is inserted only when absent. users.org_id defaults to
-// 'default', so every pre-existing user automatically lands in the default
-// organization — matching how legacy code schemes (stored under the old quota
-// tier) are re-scoped by the config layer at load time.
+// ensureColumns only issues ALTER for missing columns. Following a GitHub-style
+// model, users.org_id defaults to '' (personal account, no organization) and
+// no artificial "default" organization is seeded. Existing deployments that
+// already have custom organizations keep them untouched.
 func (s *Store) migrateOrganizationsSchema(ctx context.Context) error {
 	if err := s.ensureColumns(ctx, "users", []migrationColumn{
-		// org_id is the organization (company/team) the user belongs to.
-		// It is the isolation boundary for code schemes — NOT a quota tier.
-		{name: "org_id", definition: "VARCHAR(64) NOT NULL DEFAULT 'default'"},
+		// org_id is the organization (company/team) the user belongs to; '' means personal (no org).
+		{name: "org_id", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
 	}
 	// The legacy "open" flag is retained for schema compatibility but no
-	// longer grants self-service membership: invitations replaced it. Close
-	// every org on upgrade so an old deployment cannot keep a public-join
-	// surface after the binary is updated.
+	// longer grants self-service membership: invitations replaced it.
+	// created_by records the user who created the organization (its org admin).
 	if err := s.ensureColumns(ctx, "organizations", []migrationColumn{
 		{name: "open", definition: "INT NOT NULL DEFAULT 0"},
+		{name: "created_by", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
 	}
 	if _, err := s.DB.ExecContext(ctx, `UPDATE organizations SET open = 0 WHERE open <> 0`); err != nil {
 		return err
-	}
-	var orgCount int
-	if err := s.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM organizations WHERE id = 'default'`).Scan(&orgCount); err != nil {
-		return err
-	}
-	if orgCount == 0 {
-		_, err := s.DB.ExecContext(ctx,
-			`INSERT INTO organizations (id, name, description, created_at)
-			 VALUES ('default', '默认组织 / Default', 'Default organization for pre-existing users and schemes', ?)`,
-			time.Now().UTC().Format(time.RFC3339))
-		if err != nil {
-			return err
-		}
 	}
 	return nil
 }
@@ -835,7 +852,7 @@ func (s *Store) migrateUserPermissionBackfill(ctx context.Context) error {
 		},
 	}
 	rows, err := s.DB.QueryContext(ctx,
-		`SELECT id, role, permissions_json, COALESCE(group_id,'default'), COALESCE(org_id,'default')
+		`SELECT id, role, permissions_json, COALESCE(group_id,'default'), COALESCE(org_id,'')
 		 FROM users WHERE role IN ('super_admin', 'operator')`)
 	if err != nil {
 		return err
@@ -890,7 +907,7 @@ func (s *Store) migrateUserPermissionBackfill(ctx context.Context) error {
 		}
 		if _, err := s.DB.ExecContext(ctx,
 			`UPDATE users SET permissions_json = ? WHERE id = ? AND role = ?
-			 AND COALESCE(group_id,'default') = ? AND COALESCE(org_id,'default') = ?`,
+			 AND COALESCE(group_id,'default') = ? AND COALESCE(org_id,'') = ?`,
 			newJSON, p.id, p.role, p.groupID, p.orgID); err != nil {
 			return err
 		}

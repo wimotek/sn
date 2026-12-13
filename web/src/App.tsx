@@ -1,7 +1,9 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   BarChart3,
+  BookOpen,
   Boxes,
+  Building2,
   Clock,
   Layers,
   LogOut,
@@ -16,16 +18,18 @@ import {
   Webhook,
   X,
 } from 'lucide-react';
-import type { Language, SystemSettings, ThemeMode, UserAccount } from './core/types';
+import type { Language, Permission, SystemSettings, ThemeMode, UserAccount } from './core/types';
 import { useT } from './i18n/translations';
 import { apiFetch, setAuthToken } from './lib/api';
 import { AuditTasksView } from './components/AuditTasksView';
 import { CodesView } from './components/CodesView';
 import { CodeSchemesView } from './components/CodeSchemesView';
 import { DashboardView } from './components/DashboardView';
+import { HelpView } from './components/HelpView';
 import { IntegrationsView } from './components/IntegrationsView';
 import { LanguageSwitcher } from './components/LanguageSwitcher';
 import { MasterDataView } from './components/MasterDataView';
+import { OrgSetupView } from './components/OrgSetupView';
 import { PublicGateway } from './components/PublicGateway';
 import { RiskCenterView } from './components/RiskCenterView';
 import { SettingsView } from './components/SettingsView';
@@ -51,6 +55,7 @@ interface BootstrapData {
 
 type NavKey =
   | 'dashboard'
+  | 'org-setup'
   | 'codes'
   | 'masterdata'
   | 'schemes'
@@ -58,12 +63,14 @@ type NavKey =
   | 'users'
   | 'integrations'
   | 'audit'
-  | 'settings';
+  | 'settings'
+  | 'help';
 
 function AppInner() {
   const [lang, setLang] = useState<Language>('zh-CN');
   const [theme, setTheme] = useState<ThemeMode>('light');
   const [bootstrap, setBootstrap] = useState<BootstrapData | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
   const [user, setUser] = useState<UserAccount | null>(null);
   const [activeNav, setActiveNav] = useState<NavKey>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -112,41 +119,136 @@ function AppInner() {
     };
 
     void (async () => {
-      const data = await fetchBootstrap();
-      if (!data) return;
+      try {
+        const data = await fetchBootstrap();
+        if (!data) return;
 
-      // OIDC callback finished: exchange the one-time httpOnly cookie for a
-      // local session token. The token only ever lives in JS memory.
-      if (params.get('sso') === 'ok') {
-        try {
-          const res = await fetch('/api/auth/sso/exchange', {
-            method: 'POST',
-            credentials: 'include',
-          });
-          const payload = await res.json();
-          if (res.ok && payload.token) {
-            setAuthToken(payload.token);
-            setUser(payload.user);
-            toast.success('统一身份认证成功 / Signed in with Unified SSO');
-          } else {
-            toast.error(payload.error || 'SSO session exchange failed');
+        // OIDC callback finished: exchange the one-time httpOnly cookie for a
+        // local session token. The token only ever lives in JS memory.
+        if (params.get('sso') === 'ok') {
+          try {
+            const res = await fetch('/api/auth/sso/exchange', {
+              method: 'POST',
+              credentials: 'include',
+              headers: { 'X-Requested-With': 'XMLHttpRequest' },
+            });
+            const payload = await res.json();
+            if (res.ok && payload.token) {
+              setAuthToken(payload.token);
+              setUser(payload.user);
+              toast.success('统一身份认证成功 / Signed in with Unified SSO');
+            } else {
+              toast.error(payload.error || 'SSO session exchange failed');
+            }
+          } catch {
+            toast.error('SSO session exchange failed / 统一身份认证会话交换失败');
           }
-        } catch {
-          toast.error('SSO session exchange failed / 统一身份认证会话交换失败');
+          stripSsoParams();
+          return;
         }
-        stripSsoParams();
-        return;
-      }
 
-      // First-time OIDC identity: show bind / register UI on the local login page.
-      if (params.get('sso') === 'pending' && params.get('ticket')) {
-        setSsoPending({ ticket: params.get('ticket')!, returnTo: params.get('returnTo') || '/' });
-        stripSsoParams();
-        return;
-      }
+        // First-time OIDC identity: show bind / register UI on the local login page.
+        if (params.get('sso') === 'pending' && params.get('ticket')) {
+          setSsoPending({ ticket: params.get('ticket')!, returnTo: params.get('returnTo') || '/' });
+          stripSsoParams();
+          return;
+        }
 
+        // Restore an existing HttpOnly cookie session on page reload so refreshing
+        // the browser stays signed in without storing tokens in localStorage.
+        if (data.initialized) {
+          try {
+            const me = await apiFetch<{ user?: UserAccount; token?: string }>('/api/auth/me');
+            if (me?.user) {
+              if (me.token) setAuthToken(me.token);
+              setUser(me.user);
+            }
+          } catch {
+            // Unauthenticated visitor — continue to PublicGateway cleanly.
+          }
+        }
+      } finally {
+        setAuthChecking(false);
+      }
     })();
   }, [fetchBootstrap, toast]);
+
+  // Strict RBAC + organization-aware sidebar navigation.
+  // Personal accounts without an org NEVER see "Orgs & Users"; instead they see
+  // "Create / Join Org" to establish or join an organization first.
+  const navItems = useMemo<Array<{ key: NavKey; label: string; icon: React.ReactNode }>>(() => {
+    if (!user) return [];
+    const isSuperAdmin =
+      user.role === 'super_admin' || (user.permissions as string[]).includes('*');
+    const hasPerm = (p: Permission) => isSuperAdmin || user.permissions.includes(p);
+    const isPersonalNoOrg = !isSuperAdmin && !user.orgId;
+    const canManageOrgUsers =
+      isSuperAdmin || (Boolean(user.orgId) && (hasPerm('users:read') || hasPerm('orgs:manage')));
+
+    const items: Array<{ key: NavKey; label: string; icon: React.ReactNode }> = [];
+    if (hasPerm('dashboard:read')) {
+      items.push({ key: 'dashboard', label: t('navDashboard'), icon: <BarChart3 className="h-4 w-4 shrink-0" /> });
+    }
+    if (isPersonalNoOrg) {
+      items.push({ key: 'org-setup', label: t('navOrgSetup'), icon: <Building2 className="h-4 w-4 shrink-0" /> });
+    }
+    if (hasPerm('codes:read')) {
+      items.push({ key: 'codes', label: t('navCodes'), icon: <QrCode className="h-4 w-4 shrink-0" /> });
+      items.push({ key: 'masterdata', label: t('navMasterData'), icon: <Boxes className="h-4 w-4 shrink-0" /> });
+    }
+    if (hasPerm('codes:read') || hasPerm('schemes:write')) {
+      items.push({ key: 'schemes', label: t('navSchemes'), icon: <Layers className="h-4 w-4 shrink-0" /> });
+    }
+    if (hasPerm('risk:read')) {
+      items.push({ key: 'risk', label: t('navRisk'), icon: <ShieldAlert className="h-4 w-4 shrink-0" /> });
+    }
+    if (canManageOrgUsers) {
+      items.push({ key: 'users', label: t('navUsers'), icon: <Users className="h-4 w-4 shrink-0" /> });
+    }
+    if (hasPerm('integrations:manage')) {
+      items.push({ key: 'integrations', label: t('navIntegrations'), icon: <Webhook className="h-4 w-4 shrink-0" /> });
+    }
+    if (hasPerm('audit:read') || hasPerm('tasks:manage')) {
+      items.push({ key: 'audit', label: t('navAuditTasks'), icon: <Clock className="h-4 w-4 shrink-0" /> });
+    }
+    if (hasPerm('settings:write')) {
+      items.push({ key: 'settings', label: t('navSettings'), icon: <Settings className="h-4 w-4 shrink-0" /> });
+    }
+    items.push({ key: 'help', label: t('navHelp'), icon: <BookOpen className="h-4 w-4 shrink-0" /> });
+    return items;
+  }, [user, lang]);
+
+  // Keep activeNav strictly within the current user's allowed navigation items
+  // whenever the user switches roles or creates/leaves an organization.
+  useEffect(() => {
+    if (!user || navItems.length === 0) return;
+    if (!navItems.some((item) => item.key === activeNav)) {
+      setActiveNav(navItems[0].key);
+    }
+  }, [user, navItems, activeNav]);
+
+  const navigateSafe = useCallback(
+    (target: string) => {
+      if (target.startsWith('masterdata:')) {
+        if (!navItems.some((i) => i.key === 'masterdata')) return;
+        setDrillFocus(target === 'masterdata:skus' ? 'skus' : null);
+        setActiveNav('masterdata');
+        return;
+      }
+      if (target.startsWith('codes:')) {
+        if (!navItems.some((i) => i.key === 'codes')) return;
+        const f = target.slice('codes:'.length) as 'batch' | 'code' | 'epcis';
+        setDrillFocus(f === 'batch' || f === 'code' || f === 'epcis' ? f : null);
+        setActiveNav('codes');
+        return;
+      }
+      if (navItems.some((i) => i.key === target)) {
+        setDrillFocus(null);
+        setActiveNav(target as NavKey);
+      }
+    },
+    [navItems]
+  );
 
   const handleLogout = async () => {
     let logoutUrl: string | null = null;
@@ -168,25 +270,13 @@ function AppInner() {
     if (logoutUrl) window.location.assign(logoutUrl);
   };
 
-  if (!bootstrap) {
+  if (!bootstrap || authChecking) {
     return (
       <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500 dark:bg-slate-950 dark:text-slate-400">
         {t('loading')}
       </div>
     );
   }
-
-  const navItems: Array<{ key: NavKey; label: string; icon: React.ReactNode }> = [
-    { key: 'dashboard', label: t('navDashboard'), icon: <BarChart3 className="h-4 w-4 shrink-0" /> },
-    { key: 'codes', label: t('navCodes'), icon: <QrCode className="h-4 w-4 shrink-0" /> },
-    { key: 'masterdata', label: t('navMasterData'), icon: <Boxes className="h-4 w-4 shrink-0" /> },
-    { key: 'schemes', label: t('navSchemes'), icon: <Layers className="h-4 w-4 shrink-0" /> },
-    { key: 'risk', label: t('navRisk'), icon: <ShieldAlert className="h-4 w-4 shrink-0" /> },
-    { key: 'users', label: t('navUsers'), icon: <Users className="h-4 w-4 shrink-0" /> },
-    { key: 'integrations', label: t('navIntegrations'), icon: <Webhook className="h-4 w-4 shrink-0" /> },
-    { key: 'audit', label: t('navAuditTasks'), icon: <Clock className="h-4 w-4 shrink-0" /> },
-    { key: 'settings', label: t('navSettings'), icon: <Settings className="h-4 w-4 shrink-0" /> },
-  ];
 
   // Mode 1: Uninitialized -> First-Run Setup Wizard
   if (!bootstrap.initialized) {
@@ -294,6 +384,13 @@ function AppInner() {
             <div className="mt-0.5 truncate font-mono text-[11px] text-slate-500 dark:text-slate-400">
               {user.role} · @{user.username}
             </div>
+            <div className="mt-0.5 truncate text-[11px] text-slate-500 dark:text-slate-400">
+              {user.orgName
+                ? `${lang === 'zh-CN' ? '组织' : 'Org'}: ${user.orgName}`
+                : user.role === 'super_admin'
+                  ? (lang === 'zh-CN' ? '平台超管' : 'Platform Super Admin')
+                  : (lang === 'zh-CN' ? '个人账号（未加入组织）' : 'Personal account')}
+            </div>
             <button
               type="button"
               onClick={() => void handleLogout()}
@@ -400,32 +497,42 @@ function AppInner() {
           <main className="flex-1 overflow-y-auto px-4 py-6 sm:px-6 lg:px-8">
             <div className="mx-auto max-w-[1280px]">
               {activeNav === 'dashboard' && (
-                <DashboardView
+                <DashboardView lang={lang} onNavigate={navigateSafe} />
+              )}
+              {activeNav === 'org-setup' && (
+                <OrgSetupView
                   lang={lang}
-                  onNavigate={(k) => {
-                    if (k.startsWith('masterdata:')) {
-                      setDrillFocus(k === 'masterdata:skus' ? 'skus' : null);
-                      setActiveNav('masterdata');
-                    } else if (k.startsWith('codes:')) {
-                      const f = k.slice('codes:'.length) as 'batch' | 'code' | 'epcis';
-                      if (f === 'batch' || f === 'code' || f === 'epcis') setDrillFocus(f);
-                      else setDrillFocus(null);
-                      setActiveNav('codes');
-                    } else {
-                      setDrillFocus(null);
-                      setActiveNav(k as NavKey);
-                    }
+                  currentUser={user}
+                  onJoinedOrg={(updated) => {
+                    setUser(updated);
+                    setActiveNav('users');
                   }}
                 />
               )}
-              {activeNav === 'codes' && <CodesView lang={lang} initialFocus={drillFocus === 'skus' ? null : drillFocus} onFocusConsumed={() => setDrillFocus(null)} />}
-              {activeNav === 'masterdata' && <MasterDataView lang={lang} initialTab={drillFocus === 'skus' ? 'skus' : undefined} onInitialTabConsumed={() => { if (drillFocus === 'skus') setDrillFocus(null); }} />}
+              {activeNav === 'codes' && (
+                <CodesView
+                  lang={lang}
+                  initialFocus={drillFocus === 'skus' ? null : drillFocus}
+                  onFocusConsumed={() => setDrillFocus(null)}
+                />
+              )}
+              {activeNav === 'masterdata' && (
+                <MasterDataView
+                  lang={lang}
+                  currentUser={user}
+                  initialTab={drillFocus === 'skus' ? 'skus' : undefined}
+                  onInitialTabConsumed={() => {
+                    if (drillFocus === 'skus') setDrillFocus(null);
+                  }}
+                />
+              )}
               {activeNav === 'schemes' && <CodeSchemesView lang={lang} />}
               {activeNav === 'risk' && <RiskCenterView lang={lang} />}
               {activeNav === 'users' && (
                 <UsersView
                   lang={lang}
                   currentUser={user}
+                  onUserUpdated={(updated) => setUser(updated)}
                   onRegistrationToggle={(val) =>
                     setBootstrap((prev) => (prev ? { ...prev, allowRegistration: val } : prev))
                   }
@@ -449,8 +556,10 @@ function AppInner() {
                         : prev
                     )
                   }
-                  onNavigateToSchemes={() => setActiveNav('schemes')}
                 />
+              )}
+              {activeNav === 'help' && (
+                <HelpView lang={lang} currentUser={user} onNavigate={navigateSafe} />
               )}
             </div>
           </main>

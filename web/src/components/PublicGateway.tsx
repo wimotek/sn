@@ -367,10 +367,10 @@ export function PublicGateway({
                   )}
                   <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                     {lang === 'zh-CN'
-                      ? '未使用邀请链接时仅加入「默认组织」；其他组织必须由管理员邀请，不能自行选择或查看。'
+                      ? '注册个人账号无需填写组织；登录后可在控制台自由创建组织（自动成为组织管理员并邀请成员），或通过邀请链接直接加入已有组织。'
                       : lang === 'ja-JP'
-                        ? '招待リンクがない場合は「デフォルト組織」にのみ参加します。他の組織は管理者の招待が必要です。'
-                        : 'Without an invitation link you join the default organization only. Other organizations are invite-only and cannot be browsed or self-selected.'}
+                        ? '個人アカウントの登録に組織は不要です。ログイン後にコンソールで組織を作成（自動的に管理者となりメンバー招待可能）するか、招待リンクから参加できます。'
+                        : 'No organization is required to register. After signing in, create your own organization in the console (you automatically become its admin and can invite members) or join an existing organization via an invitation link.'}
                   </p>
                 </>
               )}

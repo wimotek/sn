@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -213,20 +214,27 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request, u *Authed
 	cfg := s.cfgMgr.Get()
 	switch taskKey {
 	case "db_backup":
-		ts := strings.NewReplacer("-", "", ":", "", "T", "").Replace(now)
-		if len(ts) > 15 {
-			ts = ts[:15]
-		}
-		filename := fmt.Sprintf("sn-backup-%s-%s.bak", cfg.DBDriver, ts)
+		s.mu.RLock()
+		st := s.store
+		s.mu.RUnlock()
+		var filename string
 		var size int64
-		_ = s.withStore(func(db *sql.DB) error {
-			return db.QueryRow(`SELECT COALESCE(SUM(size_bytes),0) FROM backups`).Scan(&size)
-		})
-		message = fmt.Sprintf("Snapshot %s written (%.1f KB, retention %dd)", filename, float64(size)/1024, retention)
-		_ = s.withStore(func(db *sql.DB) error {
-			_, err := db.ExecContext(r.Context(), `INSERT INTO backups (id, filename, db_driver, size_bytes, created_at, status) VALUES (?,?,?,?,?,'completed')`, newID("bak"), filename, cfg.DBDriver, size, now)
-			return err
-		})
+		if st != nil {
+			backupDir := filepath.Join(s.cfgMgr.DataDir(), "backups")
+			if f, sz, pruned, berr := st.RunBackup(backupDir, retention); berr == nil {
+				filename = f
+				size = sz
+				message = fmt.Sprintf("Snapshot %s written (%.1f KB, pruned %d, retention %dd)", filename, float64(size)/1024, pruned, retention)
+			} else {
+				message = fmt.Sprintf("Backup failed: %v", berr)
+			}
+		}
+		if filename != "" {
+			_ = s.withStore(func(db *sql.DB) error {
+				_, err := db.ExecContext(r.Context(), `INSERT INTO backups (id, filename, db_driver, size_bytes, created_at, status) VALUES (?,?,?,?,?,'completed')`, newID("bak"), filename, cfg.DBDriver, size, now)
+				return err
+			})
+		}
 	case "audit_rolling_prune":
 		pruned := 0
 		_ = s.withStore(func(db *sql.DB) error {
@@ -302,7 +310,6 @@ func (s *Server) handleIntegrations(w http.ResponseWriter, r *http.Request, u *A
 			return err
 		}
 		defer rows2.Close()
-		// note: webhooks table has no created_at column; query above ordering may fail silently on some DBs
 		for rows2.Next() {
 			var wh WebhookConfig
 			var eventsJSON, lastTriggered string

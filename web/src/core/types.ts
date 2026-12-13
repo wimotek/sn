@@ -111,8 +111,14 @@ export interface Dealer {
   channelType: string;
   contractStatus: string;
   createdAt: string;
+  /** Owning organization id; empty means platform-shared legacy dealer. */
+  orgId?: string;
+  /** Resolved organization display name (derived on read). */
+  orgName?: string;
   /** How many serial codes currently reference this dealer (derived on read). */
   codeCount?: number;
+  /** Caller-specific write permission on this dealer (derived on read). */
+  canManage?: boolean;
 }
 
 export interface WarrantyPolicy {
@@ -181,19 +187,26 @@ export interface CodeScheme {
 }
 
 /** An organization (company/team) — the code-scheme isolation boundary.
- *  Deliberately separate from a quota tier (UserGroup). */
+ *  Deliberately separate from a quota tier (UserGroup). Follows a GitHub-style
+ *  model: any user without an org can create one and automatically becomes its
+ *  owner/admin. */
 export interface Organization {
   id: string;
   name: string;
   description?: string;
+  createdBy?: string;
+  createdByName?: string;
   createdAt?: string;
   memberCount?: number;
-  /** Self-service joinable at public registration. The default org is always
-   *  joinable regardless of this flag; others require it to be on. */
+  /** Legacy compatibility flag (always false; membership is invite-only). */
   open?: boolean;
+  /** True when the current caller created this organization. */
+  isOwner?: boolean;
   /** Caller-specific write permission (API-derived): super admin for any org,
-   *  an orgs:manage holder only for their own org. */
+   *  an orgs:manage holder or creator for their own org. */
   canManage?: boolean;
+  /** Caller-specific delete permission (API-derived). */
+  canDelete?: boolean;
 }
 
 /** Public, token-gated preview shown on the registration form. */
@@ -507,7 +520,7 @@ export interface SystemSettings {
   allowRegistration: boolean;
   /** Global kill switch for ALL new-account entry points (local + OIDC). */
   allowAnyRegistration?: boolean;
-  /** OFF blocks uninvited signup into the default org; invitations still work. */
+  /** OFF blocks uninvited personal signup; organization invitations still work. */
   allowPublicDefaultOrgRegistration?: boolean;
   auditMaxRows: number;
   auditMaxDays: number;

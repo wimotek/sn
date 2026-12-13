@@ -130,17 +130,18 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/setup/test-redis", s.handleTestRedis)
 	mux.HandleFunc("POST /api/setup/complete", s.handleCompleteSetup)
 
-	// Public verification, GS1 Digital Link Resolver & MCP JSON-RPC 2.0
+	// Public verification & GS1 Digital Link Resolver; MCP requires integrations:manage
 	mux.HandleFunc("POST /api/verify", s.handleVerifyV2)
 	mux.HandleFunc("GET /01/{gtin}/21/{serial}", s.handleGS1Resolver)
 	mux.HandleFunc("GET /p/{skuCode}/{serial}", s.handleInternalResolver)
-	mux.HandleFunc("POST /api/mcp", s.handleMCP)
+	mux.HandleFunc("POST /api/mcp", s.chainPerm("integrations:manage", s.handleMCP))
 
 	// Authentication & session. Local credentials stay intact; Unified SSO
 	// (OIDC 1.0 Authorization Code + PKCE S256) is layered on top via /login.
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
 	mux.HandleFunc("GET /api/invitations/{token}", s.handleInvitationPreview)
+	mux.HandleFunc("POST /api/invitations/{token}/accept", s.requireAuth(s.handleAcceptInvitation))
 
 	// Unified SSO relying-party. Every handler emits no-store and bypasses CDN
 	// caching. The session token only ever lives in JS memory; the exchange
@@ -166,6 +167,7 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("GET /api/reference/skus", s.chainPerm("codes:read", s.handleListSkus))
 	mux.HandleFunc("POST /api/reference/skus", s.chainPerm("codes:manage", s.handleCreateSku))
 	mux.HandleFunc("PATCH /api/reference/skus/{id}", s.chainPerm("codes:manage", s.handleUpdateSku))
+	mux.HandleFunc("DELETE /api/reference/skus/{id}", s.chainPerm("codes:manage", s.handleDeleteSku))
 	mux.HandleFunc("GET /api/code-schemes", s.chainPerm("codes:read", s.handleGetCodeSchemes))
 	mux.HandleFunc("POST /api/code-schemes", s.chainPerm("schemes:write", s.handleCreateCodeScheme))
 	mux.HandleFunc("PATCH /api/code-schemes/{id}", s.chainPerm("schemes:write", s.handlePatchCodeScheme))
@@ -173,13 +175,15 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("GET /api/code-aliases", s.chainPerm("codes:read", s.handleListAliases))
 	mux.HandleFunc("POST /api/code-aliases/import", s.chainPerm("codes:import", s.handleImportAliases))
 	mux.HandleFunc("DELETE /api/code-aliases/{alias}", s.chainPerm("codes:manage", s.handleDeleteAlias))
-	mux.HandleFunc("POST /api/reference/dealers", s.chainPerm("codes:manage", s.handleCreateDealer))
-	mux.HandleFunc("PATCH /api/reference/dealers/{id}", s.chainPerm("codes:manage", s.handleUpdateDealer))
+	mux.HandleFunc("POST /api/reference/dealers", s.chainAnyPerm([]string{"codes:manage", "orgs:manage"}, s.handleCreateDealer))
+	mux.HandleFunc("PATCH /api/reference/dealers/{id}", s.chainAnyPerm([]string{"codes:manage", "orgs:manage"}, s.handleUpdateDealer))
+	mux.HandleFunc("DELETE /api/reference/dealers/{id}", s.chainAnyPerm([]string{"codes:manage", "orgs:manage"}, s.handleDeleteDealer))
 	mux.HandleFunc("GET /api/reference/warranty-policies", s.chainPerm("codes:read", s.handleListPolicies))
 	mux.HandleFunc("GET /api/reference/changes", s.chainPerm("codes:read", s.handleListMasterDataChanges))
 	mux.HandleFunc("GET /api/reference/changes/export", s.chainPerm("codes:read", s.handleExportMasterDataChanges))
 	mux.HandleFunc("POST /api/reference/warranty-policies", s.chainPerm("codes:manage", s.handleCreatePolicy))
 	mux.HandleFunc("PATCH /api/reference/warranty-policies/{id}", s.chainPerm("codes:manage", s.handleUpdatePolicy))
+	mux.HandleFunc("DELETE /api/reference/warranty-policies/{id}", s.chainPerm("codes:manage", s.handleDeletePolicy))
 	mux.HandleFunc("POST /api/codes/generate", s.chainPerm("codes:generate", s.handleGenerateCodes))
 	mux.HandleFunc("PATCH /api/codes/batch-status", s.chainPerm("codes:manage", s.handleBatchStatus))
 	mux.HandleFunc("PATCH /api/codes/{code}/fulfillment", s.chainPerm("codes:manage", s.handleCodeFulfillment))
@@ -208,13 +212,15 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/user-groups", s.chainPerm("users:manage", s.handleCreateGroup))
 	mux.HandleFunc("PATCH /api/user-groups/{id}", s.chainPerm("users:manage", s.handleUpdateGroup))
 	mux.HandleFunc("DELETE /api/user-groups/{id}", s.chainPerm("users:manage", s.handleDeleteGroup))
-	// Organizations (company/team boundaries) — a separate dimension from
-	// quota tiers and the code-scheme isolation boundary. Reading the list
-	// needs users:read; creating/updating/deleting is super-admin only.
-	mux.HandleFunc("GET /api/organizations", s.chainPerm("users:read", s.handleListOrganizations))
-	mux.HandleFunc("POST /api/organizations", s.orgOnly(s.handleCreateOrganization))
+	// Organizations (GitHub-style company/team boundaries) — separate from
+	// quota tiers and the code-scheme isolation boundary. Any authenticated
+	// user can list their own organization (super admin sees all) or create a
+	// new organization and become its admin; updating/deleting/inviting is
+	// scoped to super admin or that organization's admin/creator.
+	mux.HandleFunc("GET /api/organizations", s.requireAuth(s.handleListOrganizations))
+	mux.HandleFunc("POST /api/organizations", s.requireAuth(s.handleCreateOrganization))
 	mux.HandleFunc("PATCH /api/organizations/{id}", s.orgManageOnly(s.handleUpdateOrganization))
-	mux.HandleFunc("DELETE /api/organizations/{id}", s.orgOnly(s.handleDeleteOrganization))
+	mux.HandleFunc("DELETE /api/organizations/{id}", s.orgManageOnly(s.handleDeleteOrganization))
 	// Invite-only membership: create/list/revoke invitations for one org. The
 	// preview endpoint is public but token-gated, so orgs stay unenumerable.
 	mux.HandleFunc("POST /api/organizations/{id}/invitations", s.orgManageOnly(s.handleCreateInvitation))
@@ -224,20 +230,20 @@ func (s *Server) Router() http.Handler {
 	// Audit & scheduled tasks
 	mux.HandleFunc("GET /api/audit", s.chainPerm("audit:read", s.handleAuditLogs))
 	mux.HandleFunc("POST /api/audit/prune", s.chainPerm("tasks:manage", s.handleAuditPrune))
-	mux.HandleFunc("GET /api/tasks", s.chainPerm("dashboard:read", s.handleListTasks))
+	mux.HandleFunc("GET /api/tasks", s.chainAnyPerm([]string{"audit:read", "tasks:manage"}, s.handleListTasks))
 	mux.HandleFunc("PATCH /api/tasks/{id}", s.chainPerm("tasks:manage", s.handleUpdateTask))
 	mux.HandleFunc("POST /api/tasks/{id}/run", s.chainPerm("tasks:manage", s.handleRunTask))
 
-	// Integrations
-	mux.HandleFunc("GET /api/integrations", s.chainPerm("dashboard:read", s.handleIntegrations))
+	// Integrations (platform admin only)
+	mux.HandleFunc("GET /api/integrations", s.chainPerm("integrations:manage", s.handleIntegrations))
 	mux.HandleFunc("POST /api/integrations/api-keys", s.chainPerm("integrations:manage", s.handleCreateApiKey))
 	mux.HandleFunc("DELETE /api/integrations/api-keys/{id}", s.chainPerm("integrations:manage", s.handleDeleteApiKey))
 	mux.HandleFunc("POST /api/integrations/webhooks", s.chainPerm("integrations:manage", s.handleCreateWebhook))
 	mux.HandleFunc("DELETE /api/integrations/webhooks/{id}", s.chainPerm("integrations:manage", s.handleDeleteWebhook))
 	mux.HandleFunc("POST /api/integrations/webhooks/{id}/test", s.chainPerm("integrations:manage", s.handleTestWebhook))
 
-	// System settings
-	mux.HandleFunc("GET /api/settings", s.chainPerm("dashboard:read", s.handleGetSettings))
+	// System settings (platform admin only)
+	mux.HandleFunc("GET /api/settings", s.chainPerm("settings:write", s.handleGetSettings))
 	mux.HandleFunc("PUT /api/settings", s.chainPerm("settings:write", s.handleUpdateSettings))
 
 	// Outbound mail relay (SMTP): verify the configuration and deliver a test.
@@ -479,13 +485,14 @@ func (s *Server) handleCompleteSetup(w http.ResponseWriter, r *http.Request) {
 		Role:        "super_admin",
 		Permissions: []string{"*"},
 		Iat:         nowUnix,
-		Exp:         nowUnix + 24*60*60,
+		Exp:         nowUnix + int64(sessionTTL.Seconds()),
 		Iss:         cfg.IssuerURL,
 	}, cfg.SessionSecret)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue session token"})
 		return
 	}
+	setSessionCookie(w, r, token)
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"initialized": true,
@@ -555,7 +562,7 @@ func (s *Server) handleInternalResolver(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request, _ *AuthedRequest) {
 	var rpc struct {
 		JSONRPC string         `json:"jsonrpc"`
 		ID      any            `json:"id"`

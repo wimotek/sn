@@ -196,6 +196,34 @@ func TestAvailableCodeSchemesCreatorIsolation(t *testing.T) {
 	}
 }
 
+func TestAvailableCodeSchemesPersonalAndSuperAdmin(t *testing.T) {
+	cfg := Config{CodeSchemes: []CodeScheme{
+		{ID: "fmt-pub", Prefix: "GL", TotalLength: 12, Status: "active"},
+		{ID: "fmt-p1", Prefix: "P1", TotalLength: 10, Status: "active", OwnerUserID: "alice"},
+		{ID: "fmt-p2", Prefix: "P2", TotalLength: 10, Status: "active", OwnerUserID: "bob"},
+		{ID: "fmt-org", Prefix: "AC", TotalLength: 12, Status: "active", OwnerOrgID: "org-acme"},
+		{ID: "fmt-off", Prefix: "OF", TotalLength: 12, Status: "disabled", OwnerOrgID: "org-acme"},
+	}}
+
+	// Alice (personal account, no org) sees platform public + her own personal scheme only.
+	aliceGot := []string{}
+	for _, s := range cfg.AvailableCodeSchemesFor("", "alice", false) {
+		aliceGot = append(aliceGot, s.Prefix)
+	}
+	if len(aliceGot) != 2 || aliceGot[0] != "GL" || aliceGot[1] != "P1" {
+		t.Fatalf("alice got %v, want [GL P1]", aliceGot)
+	}
+
+	// Super admin sees every active scheme, with platform-public listed first.
+	superGot := []string{}
+	for _, s := range cfg.AvailableCodeSchemesFor("", "root", true) {
+		superGot = append(superGot, s.Prefix)
+	}
+	if len(superGot) != 4 || superGot[0] != "GL" {
+		t.Fatalf("super admin got %v, want 4 active schemes starting with GL", superGot)
+	}
+}
+
 // Restart regression: the old global "one active row" normalizer silently
 // retired every group scheme on reboot. Each owner must keep its own active
 // row, disabled rows must stay disabled, and a second pass must be a no-op.

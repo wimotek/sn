@@ -81,11 +81,14 @@ type Dealer struct {
 	AuthorizedRegion string `json:"authorizedRegion"`
 	ChannelType      string `json:"channelType"`
 	ContractStatus   string `json:"contractStatus"`
+	OrgID            string `json:"orgId"`
+	OrgName          string `json:"orgName,omitempty"`
 	CreatedAt        string `json:"createdAt"`
 	// CodeCount is how many serial codes currently reference this dealer.
 	// The console shows it before suspension so operators know the blast
 	// radius of deactivating a channel.
-	CodeCount int `json:"codeCount"`
+	CodeCount int  `json:"codeCount"`
+	CanManage bool `json:"canManage"`
 }
 
 // WarrantyPolicy is a versioned warranty master record. A code keeps both

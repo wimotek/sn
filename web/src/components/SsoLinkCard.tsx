@@ -137,7 +137,7 @@ export function SsoLinkCard({ lang, ticket, returnTo, onResolved, onCancel }: Ss
                 : 'border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-300'
             }`}>
               {pending.invitation.invalid ? (
-                isZh ? '邀请链接已失效，注册将按默认组织处理或被拒绝。' : 'Invitation is no longer valid.'
+                isZh ? '邀请链接已失效，将按个人账号注册处理或被拒绝。' : 'Invitation is no longer valid.'
               ) : (
                 <>
                   <div className="font-semibold">

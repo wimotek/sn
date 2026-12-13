@@ -35,9 +35,13 @@ const (
 	oauthScope            = "openid profile email"
 	ssoTTL                = 10 * time.Minute // login transactions & pending profiles
 	exchangeTTL           = 60 * time.Second // one-time code -> local session
+	sessionTTL            = 7 * 24 * time.Hour
 	exchangeCookie        = "sn_sso_exchange"
+	sessionCookie         = "sn_session"
 	viewerPermissionsJSON = `["dashboard:read","codes:read","risk:read"]`
 )
+
+var errCSRF = errors.New("csrf validation failed")
 
 func txnKey(state string) string       { return "sn:sso:txn:" + state }
 func pendingKey(ticket string) string  { return "sn:sso:pending:" + ticket }
@@ -186,6 +190,84 @@ func clearExchangeCookie(w http.ResponseWriter, secure bool) {
 	})
 }
 
+// setSessionCookie persists the signed session token in an HttpOnly cookie so
+// refreshing the page restores the authenticated session without exposing the
+// token to localStorage/sessionStorage.
+func setSessionCookie(w http.ResponseWriter, r *http.Request, token string) {
+	secure := isSecureRequest(r)
+	attrs := []string{
+		sessionCookie + "=" + url.QueryEscape(token),
+		"Path=/",
+		"HttpOnly",
+		fmt.Sprintf("Max-Age=%d", int(sessionTTL.Seconds())),
+	}
+	if secure {
+		attrs = append(attrs, "SameSite=None", "Secure", "Partitioned")
+	} else {
+		attrs = append(attrs, "SameSite=Lax")
+	}
+	w.Header().Add("Set-Cookie", strings.Join(attrs, "; "))
+}
+
+func clearSessionCookie(w http.ResponseWriter, secure bool) {
+	attrs := []string{
+		sessionCookie + "=",
+		"Path=/",
+		"HttpOnly",
+		"Max-Age=0",
+		"Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+	}
+	if secure {
+		attrs = append(attrs, "SameSite=None", "Secure", "Partitioned")
+	} else {
+		attrs = append(attrs, "SameSite=Lax")
+	}
+	w.Header().Add("Set-Cookie", strings.Join(attrs, "; "))
+}
+
+// extractAuthToken reads the session token from the Authorization Bearer header
+// first, falling back to the HttpOnly sn_session cookie. The second return
+// value reports whether the token came from the cookie (which triggers CSRF
+// verification on state-changing requests).
+func extractAuthToken(r *http.Request) (string, bool) {
+	h := r.Header.Get("Authorization")
+	if strings.HasPrefix(h, "Bearer ") {
+		if tok := strings.TrimSpace(strings.TrimPrefix(h, "Bearer ")); tok != "" {
+			return tok, false
+		}
+	}
+	if tok := strings.TrimSpace(readCookie(r, sessionCookie)); tok != "" {
+		return tok, true
+	}
+	return "", false
+}
+
+// verifyCookieCsrf protects cookie-authenticated mutations against cross-site
+// request forgery by requiring either a custom XMLHttpRequest header or a
+// same-host Origin header.
+func verifyCookieCsrf(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	if strings.TrimSpace(r.Header.Get("X-Requested-With")) != "" {
+		return true
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return false
+	}
+	parsed, err := url.Parse(origin)
+	if err != nil || parsed.Host == "" {
+		return false
+	}
+	expectedHost := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0])
+	if expectedHost == "" {
+		expectedHost = r.Host
+	}
+	return expectedHost != "" && strings.EqualFold(parsed.Host, expectedHost)
+}
+
 func ssoFailure(w http.ResponseWriter, err error) {
 	var oe *auth.OIDCError
 	if errors.As(err, &oe) {
@@ -300,8 +382,8 @@ func (s *Server) publicRPUser(ctx context.Context, u *rpUser) map[string]any {
 	}
 	q := s.resolveQuota(u.ID, u.Role, u.GroupID, u.QuotaOverride)
 	orgID := u.OrgID
-	if orgID == "" || orgID == "-" {
-		orgID = defaultOrgID
+	if orgID == "-" {
+		orgID = ""
 	}
 	return map[string]any{
 		"id":               u.ID,
@@ -336,7 +418,7 @@ func (s *Server) issueRPToken(u *rpUser) (string, error) {
 		Role:        u.Role,
 		Permissions: u.permissions(),
 		Iat:         now,
-		Exp:         now + 24*60*60,
+		Exp:         now + int64(sessionTTL.Seconds()),
 		Iss:         cfg.IssuerURL,
 	}, cfg.SessionSecret)
 }
@@ -347,6 +429,7 @@ func (s *Server) writeRPSession(w http.ResponseWriter, r *http.Request, status i
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Failed to issue session token", "code": "token_issue_failed"})
 		return
 	}
+	setSessionCookie(w, r, token)
 	payload := map[string]any{"token": token, "user": s.publicRPUser(r.Context(), u)}
 	for k, v := range extra {
 		payload[k] = v
@@ -354,13 +437,15 @@ func (s *Server) writeRPSession(w http.ResponseWriter, r *http.Request, status i
 	writeJSON(w, status, payload)
 }
 
-// rpAuth validates the Bearer session and checks the revocation list.
+// rpAuth validates the Bearer or HttpOnly cookie session and checks revocation.
 func (s *Server) rpAuth(r *http.Request) (*auth.Claims, string, error) {
-	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
+	token, fromCookie := extractAuthToken(r)
+	if token == "" {
 		return nil, "", errors.New("authentication required")
 	}
-	token := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	if fromCookie && !verifyCookieCsrf(r) {
+		return nil, "", errCSRF
+	}
 	claims, err := auth.VerifyToken(token, s.cfgMgr.Get().SessionSecret)
 	if err != nil {
 		return nil, "", err
@@ -375,6 +460,10 @@ func (s *Server) rpAuth(r *http.Request) (*auth.Claims, string, error) {
 
 func (s *Server) requireRPAuth(w http.ResponseWriter, r *http.Request) bool {
 	if _, _, err := s.rpAuth(r); err != nil {
+		if errors.Is(err, errCSRF) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Cross-site request rejected", "code": "csrf_failed"})
+			return false
+		}
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Authentication required", "code": "unauthorized"})
 		return false
 	}
@@ -782,7 +871,7 @@ func (s *Server) handleRPRegister(w http.ResponseWriter, r *http.Request) {
 	// cannot inject a different token in this request body.
 	role := "viewer"
 	perms := parseJSONArray(viewerPermissionsJSON)
-	orgID := defaultOrgID
+	orgID := ""
 	var inv *OrgInvitation
 	if strings.TrimSpace(pending.InviteToken) != "" {
 		loaded, ok := s.lookupInvitationByToken(pending.InviteToken)
@@ -867,7 +956,10 @@ func (s *Server) handleRPRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "register_failed"})
 		return
 	}
-	detail := fmt.Sprintf("Registered new %s account from %s identity (org %s)", role, profile.Provider, orgID)
+	detail := fmt.Sprintf("Registered new personal %s account from %s identity", role, profile.Provider)
+	if orgID != "" {
+		detail = fmt.Sprintf("Registered new %s account from %s identity (org %s)", role, profile.Provider, orgID)
+	}
 	if inv != nil {
 		detail += " via invitation " + inv.ID
 	}
@@ -920,31 +1012,38 @@ func (s *Server) handleRPLegacyLogin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRPAuthMe(w http.ResponseWriter, r *http.Request) {
 	auth.NoStore(w)
-	claims, _, err := s.rpAuth(r)
-	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Authentication required", "code": "unauthorized"})
-		return
-	}
-	u, err := s.loadRPUser(r.Context(), claims.Sub)
-	if err != nil {
-		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Account not found", "code": "unauthorized"})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"user": s.publicRPUser(r.Context(), u)})
-}
-
-func (s *Server) handleRPLogout(w http.ResponseWriter, r *http.Request) {
-	auth.NoStore(w)
 	claims, token, err := s.rpAuth(r)
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Authentication required", "code": "unauthorized"})
 		return
 	}
-	s.revokeRP(r.Context(), token, claims.Exp)
-	clearExchangeCookie(w, isSecureRequest(r))
+	u, err := s.loadRPUser(r.Context(), claims.Sub)
+	if err != nil || u.Status != "active" {
+		clearSessionCookie(w, isSecureRequest(r))
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Account not found or inactive", "code": "unauthorized"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"user": s.publicRPUser(r.Context(), u), "token": token})
+}
+
+func (s *Server) handleRPLogout(w http.ResponseWriter, r *http.Request) {
+	auth.NoStore(w)
+	claims, token, err := s.rpAuth(r)
+	if errors.Is(err, errCSRF) {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Cross-site request rejected", "code": "csrf_failed"})
+		return
+	}
+	secure := isSecureRequest(r)
+	clearSessionCookie(w, secure)
+	clearExchangeCookie(w, secure)
+	if err == nil {
+		s.revokeRP(r.Context(), token, claims.Exp)
+	}
 	var logoutURL any
-	if u := s.ssoLogoutURL(r.Context(), r, s.ssoConfig()); u != "" {
-		logoutURL = u
+	if err == nil {
+		if u := s.ssoLogoutURL(r.Context(), r, s.ssoConfig()); u != "" {
+			logoutURL = u
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "logoutUrl": logoutURL})
 }
@@ -954,7 +1053,9 @@ func (s *Server) handleRPSLO(w http.ResponseWriter, r *http.Request) {
 	if claims, token, err := s.rpAuth(r); err == nil {
 		s.revokeRP(r.Context(), token, claims.Exp)
 	}
-	clearExchangeCookie(w, isSecureRequest(r))
+	secure := isSecureRequest(r)
+	clearSessionCookie(w, secure)
+	clearExchangeCookie(w, secure)
 	if u := s.ssoLogoutURL(r.Context(), r, s.ssoConfig()); u != "" {
 		http.Redirect(w, r, u, http.StatusFound)
 		return
@@ -1018,17 +1119,17 @@ func (s *Server) handleRPUsers(w http.ResponseWriter, r *http.Request) {
 	// not a cross-tenant directory.
 	scopeAllOrgs := me.Role == "super_admin" || rpHasPerm(me.permissions(), "*")
 	callerOrg := me.OrgID
-	if callerOrg == "" {
-		callerOrg = defaultOrgID
+	if callerOrg == "-" {
+		callerOrg = ""
 	}
 	users := make([]map[string]any, 0, len(loaded))
 	for _, u := range loaded {
 		if !scopeAllOrgs {
-			org := u.OrgID
-			if org == "" {
-				org = defaultOrgID
-			}
-			if org != callerOrg {
+			if callerOrg == "" {
+				if u.ID != me.ID {
+					continue
+				}
+			} else if u.OrgID != callerOrg {
 				continue
 			}
 		}
@@ -1044,7 +1145,23 @@ func (s *Server) handleRPUsers(w http.ResponseWriter, r *http.Request) {
 // account (no local password and exactly one bound identity).
 func (s *Server) handleRPUnlink(w http.ResponseWriter, r *http.Request) {
 	auth.NoStore(w)
-	if !s.requireRPAuth(w, r) {
+	claims, _, authErr := s.rpAuth(r)
+	if authErr != nil {
+		if errors.Is(authErr, errCSRF) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "Cross-site request rejected", "code": "csrf_failed"})
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Authentication required", "code": "unauthorized"})
+		return
+	}
+	caller, callerErr := s.loadRPUser(r.Context(), claims.Sub)
+	if callerErr != nil || caller.Status != "active" {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Account is no longer active", "code": "unauthorized"})
+		return
+	}
+	callerSuper := caller.Role == "super_admin" || rpHasPerm(caller.permissions(), "*")
+	if !callerSuper && !rpHasPerm(caller.permissions(), "users:manage") {
+		writeJSON(w, http.StatusForbidden, map[string]any{"error": "Insufficient permissions", "code": "forbidden"})
 		return
 	}
 	userID := r.PathValue("id")
@@ -1065,6 +1182,12 @@ func (s *Server) handleRPUnlink(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"error": "Account not found", "code": "account_not_found"})
 		return
 	}
+	if !callerSuper {
+		if u.Role == "super_admin" || caller.OrgID == "" || u.OrgID == "" || caller.OrgID != u.OrgID {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "You may only manage users in your own organization", "code": "forbidden"})
+			return
+		}
+	}
 	var count int
 	if err := st.DB.QueryRowContext(r.Context(),
 		`SELECT COUNT(*) FROM user_oauth_identities WHERE user_id = ?`, userID).Scan(&count); err != nil {
@@ -1082,7 +1205,7 @@ func (s *Server) handleRPUnlink(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error(), "code": "unlink_failed"})
 		return
 	}
-	s.ssoAudit(r, u.Username, u.Role, "auth.sso.unlink", userID, "success",
+	s.ssoAudit(r, caller.Username, caller.Role, "auth.sso.unlink", userID, "success",
 		"Unlinked OIDC identity "+identityID)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

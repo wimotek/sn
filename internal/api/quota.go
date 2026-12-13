@@ -86,8 +86,8 @@ func (s *Server) enrichUser(u *UserAccount) {
 	u.CodesCreated = q.CodesCreated
 	u.Quota = q.Quota
 	u.QuotaLeft = q.QuotaLeft
-	if u.OrgID == "" || u.OrgID == "-" {
-		u.OrgID = defaultOrgID
+	if u.OrgID == "-" {
+		u.OrgID = ""
 	}
 	u.OrgName = s.orgName(u.OrgID)
 }
@@ -164,6 +164,10 @@ func checkQuota(q quotaSnapshot, qty int) error {
 // ---------- Group CRUD handlers (require users:manage) ----------
 
 func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	if !u.isPlatformSuper() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin may view or manage quota tiers"})
+		return
+	}
 	groups := []UserGroup{}
 	_ = s.withStore(func(db *sql.DB) error {
 		rows, err := db.Query(`SELECT g.id, g.name, g.quota, g.description, g.is_default, g.created_at,
@@ -187,6 +191,10 @@ func (s *Server) handleListGroups(w http.ResponseWriter, r *http.Request, u *Aut
 }
 
 func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	if !u.isPlatformSuper() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin may manage quota tiers"})
+		return
+	}
 	var req struct {
 		Name        string `json:"name"`
 		Quota       int    `json:"quota"`
@@ -224,6 +232,10 @@ func (s *Server) handleCreateGroup(w http.ResponseWriter, r *http.Request, u *Au
 }
 
 func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	if !u.isPlatformSuper() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin may manage quota tiers"})
+		return
+	}
 	id := r.PathValue("id")
 	var req struct {
 		Name        *string `json:"name"`
@@ -267,6 +279,10 @@ func (s *Server) handleUpdateGroup(w http.ResponseWriter, r *http.Request, u *Au
 }
 
 func (s *Server) handleDeleteGroup(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	if !u.isPlatformSuper() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin may manage quota tiers"})
+		return
+	}
 	id := r.PathValue("id")
 	if id == defaultGroupID {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "The default group cannot be deleted"})

@@ -163,18 +163,15 @@ type Config struct {
 	SMTP               SMTPConfig   `json:"smtp"`
 }
 
-// AvailableCodeSchemes returns the active schemes a caller may generate under:
-//   - global entries (OwnerOrgID == "") — visible to everyone;
-//   - entries owned by orgID with an empty OwnerUserID (org-public,
-//     including all legacy schemes re-scoped by the upgrade migration);
-//   - entries owned by orgID and created by userID (the caller's own).
+// AvailableCodeSchemes returns the active schemes a non-super caller may generate under:
+//   - platform-public entries (OwnerOrgID == "" && OwnerUserID == "") — visible to everyone;
+//   - caller's own personal entries (OwnerOrgID == "" && OwnerUserID == userID);
+//   - entries owned by orgID with an empty OwnerUserID (org-shared);
+//   - entries owned by orgID and created by userID (caller's private scheme in org).
 //
-// A non-super-admin caller NEVER sees schemes created by other members of
-// the same organization — that is the isolation boundary. A caller with no
-// organization sees only global schemes. Retired entries are deliberately
-// excluded — they remain verifiable via cryptoSchemes but cannot issue new
-// codes. Global entries come first so callers get a stable default across
-// organizations.
+// A non-super-admin caller NEVER sees schemes created by other users privately
+// or belonging to another organization. Retired and disabled entries are excluded
+// from generation while remaining in the registry for verification.
 func (c Config) AvailableCodeSchemes(orgID, userID string) []CodeScheme {
 	out := []CodeScheme{}
 	for _, s := range c.CodeSchemes {
@@ -182,24 +179,45 @@ func (c Config) AvailableCodeSchemes(orgID, userID string) []CodeScheme {
 			continue
 		}
 		if s.OwnerOrgID == "" {
-			out = append(out, s)
+			if s.OwnerUserID == "" || (userID != "" && s.OwnerUserID == userID) {
+				out = append(out, s)
+			}
 			continue
 		}
 		if orgID == "" || s.OwnerOrgID != orgID {
 			continue
 		}
-		if s.OwnerUserID == "" || s.OwnerUserID == userID {
+		if s.OwnerUserID == "" || (userID != "" && s.OwnerUserID == userID) {
 			out = append(out, s)
 		}
 	}
 	return out
 }
 
-// ActiveCodeScheme returns the first active scheme (global preferred). Kept for
-// legacy callers; new generation code should use AvailableCodeSchemes so a
-// group-owned scheme can be selected. The second return value is false when no
-// active scheme exists — callers MUST check it instead of inventing a format
-// that could never be verified.
+// AvailableCodeSchemesFor returns active schemes available to a caller. Platform
+// super admins may generate under any active scheme (platform-public first, then
+// org-shared and personal schemes); everyone else is scoped by AvailableCodeSchemes.
+func (c Config) AvailableCodeSchemesFor(orgID, userID string, isSuper bool) []CodeScheme {
+	if !isSuper {
+		return c.AvailableCodeSchemes(orgID, userID)
+	}
+	public := []CodeScheme{}
+	scoped := []CodeScheme{}
+	for _, s := range c.CodeSchemes {
+		if s.Status != "active" {
+			continue
+		}
+		if s.OwnerOrgID == "" && s.OwnerUserID == "" {
+			public = append(public, s)
+		} else {
+			scoped = append(scoped, s)
+		}
+	}
+	return append(public, scoped...)
+}
+
+// ActiveCodeScheme returns the first active scheme (platform-public preferred).
+// Kept for legacy callers; new generation code should use AvailableCodeSchemesFor.
 func (c Config) ActiveCodeScheme() (CodeScheme, bool) {
 	var firstActive *CodeScheme
 	for i := range c.CodeSchemes {
@@ -207,7 +225,7 @@ func (c Config) ActiveCodeScheme() (CodeScheme, bool) {
 		if s.Status != "active" {
 			continue
 		}
-		if s.OwnerOrgID == "" {
+		if s.OwnerOrgID == "" && s.OwnerUserID == "" {
 			return s, true
 		}
 		if firstActive == nil {

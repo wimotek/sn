@@ -18,7 +18,7 @@ func (s *Server) issueToken(u UserAccount) (string, error) {
 		Role:        u.Role,
 		Permissions: u.Permissions,
 		Iat:         now,
-		Exp:         now + 24*60*60,
+		Exp:         now + int64(sessionTTL.Seconds()),
 		Iss:         cfg.IssuerURL,
 	}, cfg.SessionSecret)
 }
@@ -39,14 +39,15 @@ func (s *Server) findUserByUsername(username string) (UserAccount, string, error
 	var u UserAccount
 	var permsJSON, lastLogin, hash string
 	err := s.withStore(func(db *sql.DB) error {
-		return db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,''), password_hash FROM users WHERE LOWER(username) = LOWER(?)`, username).
-			Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &permsJSON, &u.Role, &u.Status, &u.Provider, &u.CreatedAt, &lastLogin, &hash)
+		return db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,''), COALESCE(group_id,'default'), COALESCE(org_id,''), quota_override, codes_created, password_hash FROM users WHERE LOWER(username) = LOWER(?)`, username).
+			Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &permsJSON, &u.Role, &u.Status, &u.Provider, &u.CreatedAt, &lastLogin, &u.GroupID, &u.OrgID, &u.QuotaOverride, &u.CodesCreated, &hash)
 	})
 	if err != nil {
 		return u, "", err
 	}
 	u.Permissions = parseJSONArray(permsJSON)
 	u.LastLoginAt = nullIfEmpty(lastLogin)
+	s.enrichUser(&u)
 	return u, hash, nil
 }
 
@@ -99,6 +100,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue session token"})
 		return
 	}
+	setSessionCookie(w, r, token)
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
 }
 
@@ -137,10 +139,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Password must be at least 8 characters"})
 		return
 	}
-	// Invite-only organization membership. Without a valid token a registrant
-	// always lands in the default org; direct orgId selection is retired so
-	// organization names can no longer be discovered and joined at will.
-	orgID := defaultOrgID
+	// GitHub-style registration: without an invitation token a registrant
+	// creates a personal account (org_id = "") and can later create their own
+	// organization in the console or accept an invitation link.
+	orgID := ""
 	role := "viewer"
 	perms := rolePermissions[role]
 	var inv *OrgInvitation
@@ -156,8 +158,8 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		}
 		inv = &loaded
 		orgID, role, perms = loaded.OrgID, loaded.Role, loaded.Permissions
-	} else if t := strings.TrimSpace(req.OrgID); t != "" && t != defaultOrgID {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Direct organization selection is disabled; use an invitation link"})
+	} else if t := strings.TrimSpace(req.OrgID); t != "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Direct organization selection is disabled; use an invitation link or create an organization after signing in"})
 		return
 	}
 	// An invitation is an explicit authorization to create an account, so it
@@ -219,12 +221,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.enrichUser(&u)
-	detail := "Registered new user account (org " + orgID + ")"
+	detail := "Registered new personal user account"
+	if orgID != "" {
+		detail = "Registered new user account (org " + orgID + ")"
+	}
 	if inv != nil {
 		detail += " via invitation " + inv.ID
 	}
 	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, OrgID: u.OrgID, Permissions: u.Permissions}, "auth.register", u.ID, "success", detail)
 	token, _ := s.issueToken(u)
+	if token != "" {
+		setSessionCookie(w, r, token)
+	}
 	writeJSON(w, http.StatusCreated, map[string]any{"token": token, "user": u})
 }
 
@@ -238,12 +246,13 @@ func (s *Server) handleWimotekLogin(w http.ResponseWriter, r *http.Request) {
 		var u UserAccount
 		var permsJSON, lastLogin string
 		err := s.withStore(func(db *sql.DB) error {
-			return db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,'') FROM users WHERE `+where+` ORDER BY created_at LIMIT 1`).
-				Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &permsJSON, &u.Role, &u.Status, &u.Provider, &u.CreatedAt, &lastLogin)
+			return db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,''), COALESCE(group_id,'default'), COALESCE(org_id,''), quota_override, codes_created FROM users WHERE `+where+` ORDER BY created_at LIMIT 1`).
+				Scan(&u.ID, &u.Username, &u.Email, &u.DisplayName, &permsJSON, &u.Role, &u.Status, &u.Provider, &u.CreatedAt, &lastLogin, &u.GroupID, &u.OrgID, &u.QuotaOverride, &u.CodesCreated)
 		})
 		if err == nil {
 			u.Permissions = parseJSONArray(permsJSON)
 			u.LastLoginAt = nullIfEmpty(lastLogin)
+			s.enrichUser(&u)
 		}
 		return u, err
 	}
@@ -261,8 +270,11 @@ func (s *Server) handleWimotekLogin(w http.ResponseWriter, r *http.Request) {
 		return err
 	})
 	u.LastLoginAt = &now
-	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, Permissions: u.Permissions}, "auth.wimotek_oauth", cfg.OAuth.IssuerURL, "success", "Signed in via Wimotek OIDC")
+	s.writeAudit(r, &AuthedRequest{UserID: u.ID, Username: u.Username, Role: u.Role, GroupID: u.GroupID, OrgID: u.OrgID, Permissions: u.Permissions}, "auth.wimotek_oauth", cfg.OAuth.IssuerURL, "success", "Signed in via Wimotek OIDC")
 	token, _ := s.issueToken(u)
+	if token != "" {
+		setSessionCookie(w, r, token)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"token": token, "user": u})
 }
 
@@ -270,11 +282,12 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, u *AuthedReque
 	var account UserAccount
 	err := s.withStore(func(db *sql.DB) error {
 		var permsJSON, lastLogin string
-		err := db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,'') FROM users WHERE id = ?`, u.UserID).
-			Scan(&account.ID, &account.Username, &account.Email, &account.DisplayName, &permsJSON, &account.Role, &account.Status, &account.Provider, &account.CreatedAt, &lastLogin)
+		err := db.QueryRow(`SELECT id, username, email, display_name, permissions_json, role, status, provider, created_at, COALESCE(last_login_at,''), COALESCE(group_id,'default'), COALESCE(org_id,''), quota_override, codes_created FROM users WHERE id = ?`, u.UserID).
+			Scan(&account.ID, &account.Username, &account.Email, &account.DisplayName, &permsJSON, &account.Role, &account.Status, &account.Provider, &account.CreatedAt, &lastLogin, &account.GroupID, &account.OrgID, &account.QuotaOverride, &account.CodesCreated)
 		if err == nil {
 			account.Permissions = parseJSONArray(permsJSON)
 			account.LastLoginAt = nullIfEmpty(lastLogin)
+			s.enrichUser(&account)
 		}
 		return err
 	})
@@ -286,5 +299,6 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request, u *AuthedReque
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	clearSessionCookie(w, isSecureRequest(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

@@ -36,7 +36,7 @@ type fulfillmentTarget struct {
 // resolveFulfillmentTarget validates the dealer (must be under active contract)
 // and the warranty policy (must not be retired). fallbackPolicyID is the batch
 // binding used when the caller did not pick a policy explicitly.
-func resolveFulfillmentTarget(q rowQueryer, dealerID, policyID, fallbackPolicyID, outboundDate, status string) (fulfillmentTarget, error) {
+func (s *Server) resolveFulfillmentTarget(q rowQueryer, u *AuthedRequest, dealerID, policyID, fallbackPolicyID, outboundDate, status string) (fulfillmentTarget, error) {
 	target := fulfillmentTarget{
 		DealerID: dealerID, PolicyID: policyID,
 		Outbound: strings.TrimSpace(outboundDate), Status: status,
@@ -44,10 +44,13 @@ func resolveFulfillmentTarget(q rowQueryer, dealerID, policyID, fallbackPolicyID
 	if target.Outbound == "" {
 		target.Outbound = nowISO()[:10]
 	}
-	var contract string
-	if err := q.QueryRow(`SELECT name, authorized_region, contract_status FROM dealers WHERE id = ?`, dealerID).
-		Scan(&target.DealerName, &target.Region, &contract); err != nil {
+	var contract, dealerOrgID string
+	if err := q.QueryRow(`SELECT name, authorized_region, contract_status, COALESCE(org_id,'') FROM dealers WHERE id = ?`, dealerID).
+		Scan(&target.DealerName, &target.Region, &contract, &dealerOrgID); err != nil {
 		return target, errDealerNotFound
+	}
+	if u != nil && !s.canSeeDealer(u, dealerOrgID) {
+		return target, errDealerForbidden
 	}
 	if contract != "active" {
 		return target, errDealerInactive
@@ -129,6 +132,8 @@ func writeFulfillmentError(w http.ResponseWriter, err error, code string) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Code not found"})
 	case errDealerNotFound:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "dealerId does not match an active dealer"})
+	case errDealerForbidden:
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "dealer belongs to another organization"})
 	case errDealerInactive:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "dealer is not under active contract"})
 	case errPolicyNotFound:
@@ -252,7 +257,7 @@ func (s *Server) handleBatchFulfillment(w http.ResponseWriter, r *http.Request, 
 		if pending[0].batchNo != "" {
 			_ = db.QueryRow(`SELECT COALESCE(policy_id,'') FROM batches WHERE batch_no = ?`, pending[0].batchNo).Scan(&fallback)
 		}
-		resolved, err := resolveFulfillmentTarget(db, dealerID, req.PolicyID, fallback, req.OutboundDate, status)
+		resolved, err := s.resolveFulfillmentTarget(db, u, dealerID, req.PolicyID, fallback, req.OutboundDate, status)
 		if err != nil {
 			return err
 		}
@@ -514,7 +519,7 @@ func (s *Server) fulfillOutboundRow(r *http.Request, u *AuthedRequest, row outbo
 		if pending[0].batchNo != "" {
 			_ = db.QueryRow(`SELECT COALESCE(policy_id,'') FROM batches WHERE batch_no = ?`, pending[0].batchNo).Scan(&fallback)
 		}
-		target, err := resolveFulfillmentTarget(db, row.DealerID, row.PolicyID, fallback, row.OutboundDate, status)
+		target, err := s.resolveFulfillmentTarget(db, u, row.DealerID, row.PolicyID, fallback, row.OutboundDate, status)
 		if err != nil {
 			failure = err
 			return nil

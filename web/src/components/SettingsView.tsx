@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Boxes, Link2, Mail, Save, Send, Trash2, Upload } from 'lucide-react';
-import type { CodeAlias, CodeScheme, Language, SMTPSettings, SystemSettings } from '../core/types';
+import { Link2, Mail, Save, Send, Trash2, Upload } from 'lucide-react';
+import type { CodeAlias, Language, SMTPSettings, SystemSettings } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch } from '../lib/api';
 import { useToast } from './ToastProvider';
@@ -20,11 +20,9 @@ const DEFAULT_SMTP: SMTPSettings = {
 export function SettingsView({
   lang,
   onSettingsUpdated,
-  onNavigateToSchemes,
 }: {
   lang: Language;
   onSettingsUpdated: (s: SystemSettings) => void;
-  onNavigateToSchemes: () => void;
 }) {
   const t = useT(lang);
   const toast = useToast();
@@ -32,8 +30,6 @@ export function SettingsView({
   const [clientSecretDraft, setClientSecretDraft] = useState('');
   const [saving, setSaving] = useState(false);
 
-  // Registry summary only; full management lives on the Code Schemes page.
-  const [schemes, setSchemes] = useState<CodeScheme[]>([]);
   const [aliases, setAliases] = useState<CodeAlias[]>([]);
   const [aliasCsv, setAliasCsv] = useState('');
   const [aliasSource, setAliasSource] = useState('legacy_import');
@@ -66,17 +62,13 @@ export function SettingsView({
     } catch (err: any) {
       toast.error(err.message);
     }
-    // Registries are additive; a failure here must not break the settings page.
+    // Legacy alias registry is additive; a failure here must not break settings.
     void (async () => {
       try {
-        const [sRes, aRes] = await Promise.all([
-          apiFetch<{ schemes: CodeScheme[]; allSchemes?: CodeScheme[] }>('/api/code-schemes'),
-          apiFetch<{ aliases: CodeAlias[] }>('/api/code-aliases'),
-        ]);
-        setSchemes(sRes.allSchemes ?? sRes.schemes ?? []);
+        const aRes = await apiFetch<{ aliases: CodeAlias[] }>('/api/code-aliases');
         setAliases(aRes.aliases ?? []);
       } catch {
-        // Older backends without these endpoints still render the page.
+        // Older backends without this endpoint still render the page.
       }
     })();
   }, [toast]);
@@ -307,10 +299,10 @@ export function SettingsView({
         </p>
       </section>
 
-      {/* Default-org self-service registration (separate from the global kill switch) */}
+      {/* Uninvited personal self-service registration (separate from the global kill switch) */}
       <section className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-3">
         <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-          {lang === 'zh-CN' ? '默认组织自助注册' : 'Default Organization Signup'}
+          {lang === 'zh-CN' ? '无邀请自助注册（个人账号）' : 'Uninvited Personal Signup'}
         </h2>
         <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
           <input
@@ -323,8 +315,8 @@ export function SettingsView({
           />
           <span>
             {lang === 'zh-CN'
-              ? '允许无邀请用户注册到默认组织'
-              : 'Allow uninvited signup into the default organization'}
+              ? '允许无邀请用户直接注册个人账号（登录后可自行创建组织）'
+              : 'Allow uninvited users to register personal accounts (can create an organization after sign-in)'}
           </span>
         </label>
         <p className="text-[11px] leading-relaxed text-slate-400 dark:text-slate-500">
@@ -849,54 +841,6 @@ export function SettingsView({
             )}
           </div>
         </div>
-      </section>
-
-      {/* Code schemes have their own page: hundreds of rows, filters, status
-          changes and deletion do not belong on a settings form. */}
-      <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <Boxes className="h-4 w-4 shrink-0 text-blue-600 dark:text-blue-400" />
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              {L('码制档案', 'Code Schemes', 'コード形式')}
-            </h2>
-          </div>
-          <button
-            type="button"
-            onClick={onNavigateToSchemes}
-            className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500"
-          >
-            {L('前往码制管理', 'Open code scheme manager', 'コード形式管理へ')}
-          </button>
-        </div>
-        <p className="text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-          {L(
-            '码制的新建、禁用 / 启用、删除、搜索与分页已迁移到独立的「码制管理」页。已发码的码制只能禁用、不能删除，以保证历史防伪码始终可验。',
-            'Creating, disabling, deleting, searching and paginating code schemes now live on the dedicated Code Schemes page. A scheme that issued codes can only be disabled, never deleted, so every issued code stays verifiable.',
-            'コード形式の作成・無効化・削除・検索・ページングは専用の「コード形式管理」ページに移行しました。発行済みの形式は削除できず無効化のみ可能です。'
-          )}
-        </p>
-        <div className="grid gap-3 sm:grid-cols-3">
-          {[
-            { label: L('已登记码制', 'Registered', '登録済み'), value: String(schemes.length) },
-            { label: L('生效中', 'Active', '有効'), value: String(schemes.filter((s) => s.status === 'active').length) },
-            { label: L('已禁用', 'Disabled', '無効'), value: String(schemes.filter((s) => s.status === 'disabled').length) },
-          ].map((x) => (
-            <div key={x.label} className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 dark:border-slate-700 dark:bg-slate-800/50">
-              <div className="text-[11px] text-slate-500 dark:text-slate-400">{x.label}</div>
-              <div className="mt-1 font-mono text-lg font-semibold text-slate-900 dark:text-slate-100">{x.value}</div>
-            </div>
-          ))}
-        </div>
-        {schemes.filter((s) => s.status === 'active').length === 0 && (
-          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs leading-relaxed text-amber-800 dark:border-amber-900/60 dark:bg-amber-950/40 dark:text-amber-300">
-            {L(
-              '当前没有生效中的码制：生成防伪码与批量导入会被拒绝（409）。请到「码制管理」创建或启用一条。',
-              'No active code format: generation and batch import are rejected (409). Create or enable one in Code Schemes.',
-              '有効な形式がありません。コード生成と一括インポートは拒否されます。「コード形式管理」で作成または有効化してください。'
-            )}
-          </div>
-        )}
       </section>
 
       {/* Legacy unsigned code -> official signed code mapping */}

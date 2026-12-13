@@ -43,29 +43,39 @@ func (u *AuthedRequest) isPlatformSuper() bool {
 	return u.Role == "super_admin" || u.hasPermission("*")
 }
 
-// requireAuth wraps a handler and enforces a valid Bearer JWT.
+// requireAuth wraps a handler and enforces a valid Bearer or HttpOnly cookie session.
 func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *AuthedRequest)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cfg := s.cfgMgr.Get()
-		header := r.Header.Get("Authorization")
-		if !strings.HasPrefix(header, "Bearer ") {
+		token, fromCookie := extractAuthToken(r)
+		if token == "" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Authentication required"})
 			return
 		}
-		token := strings.TrimSpace(strings.TrimPrefix(header, "Bearer "))
+		if fromCookie && !verifyCookieCsrf(r) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Cross-site request rejected"})
+			return
+		}
 		claims, err := auth.VerifyToken(token, cfg.SessionSecret)
 		if err != nil {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Invalid or expired session"})
 			return
 		}
-		// Verify the account still exists and is active (revoked users cannot continue).
-		var status string
+		if _, c := s.ssoDeps(); c != nil {
+			if _, ok := c.Get(r.Context(), revokedKey(token)); ok {
+				writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Session has been revoked"})
+				return
+			}
+		}
+		// Verify the account still exists and is active (revoked users cannot continue),
+		// and read live role/org/permissions from DB so org creation or admin changes take effect immediately.
+		var status, role string
 		var permsJSON string
 		var groupID, orgID string
 		err = s.withStore(func(store *sql.DB) error {
 			return store.QueryRowContext(r.Context(),
-				`SELECT status, permissions_json, COALESCE(group_id,''), COALESCE(org_id,'') FROM users WHERE id = ?`, claims.Sub).
-				Scan(&status, &permsJSON, &groupID, &orgID)
+				`SELECT status, role, permissions_json, COALESCE(group_id,''), COALESCE(org_id,'') FROM users WHERE id = ?`, claims.Sub).
+				Scan(&status, &role, &permsJSON, &groupID, &orgID)
 		})
 		if err != nil || status != "active" {
 			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "Account is no longer active"})
@@ -73,14 +83,14 @@ func (s *Server) requireAuth(next func(http.ResponseWriter, *http.Request, *Auth
 		}
 		var perms []string
 		_ = json.Unmarshal([]byte(permsJSON), &perms)
-		if orgID == "" {
-			orgID = defaultGroupID // orgs seed 'default' too; keeps legacy rows in scope
+		if orgID == "-" {
+			orgID = ""
 		}
 
 		u := &AuthedRequest{
 			UserID:      claims.Sub,
 			Username:    claims.Username,
-			Role:        claims.Role,
+			Role:        role,
 			GroupID:     groupID,
 			OrgID:       orgID,
 			Permissions: perms,
@@ -115,4 +125,38 @@ func (s *Server) withStore(fn func(*sql.DB) error) error {
 // chainPerm is a convenience helper for registering requireAuth + requirePerm handlers.
 func (s *Server) chainPerm(perm string, next func(http.ResponseWriter, *http.Request, *AuthedRequest)) http.HandlerFunc {
 	return s.requireAuth(s.requirePerm(perm, next))
+}
+
+// chainAnyPerm authorizes a caller holding any one of the specified permissions.
+func (s *Server) chainAnyPerm(perms []string, next func(http.ResponseWriter, *http.Request, *AuthedRequest)) http.HandlerFunc {
+	return s.requireAuth(func(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+		for _, p := range perms {
+			if u.hasPermission(p) {
+				next(w, r, u)
+				return
+			}
+		}
+		s.writeAudit(r, u, "access.denied", strings.Join(perms, "|"), "denied", "Insufficient permissions")
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Insufficient permissions"})
+	})
+}
+
+func (s *Server) canSeeDealer(u *AuthedRequest, dealerOrgID string) bool {
+	if u.isPlatformSuper() {
+		return true
+	}
+	if dealerOrgID == "" {
+		return true
+	}
+	return u.OrgID != "" && u.OrgID == dealerOrgID
+}
+
+func (s *Server) canManageDealer(u *AuthedRequest, dealerOrgID string) bool {
+	if u.isPlatformSuper() {
+		return true
+	}
+	if dealerOrgID == "" || u.OrgID == "" || u.OrgID != dealerOrgID {
+		return false
+	}
+	return s.canManageOrg(u, dealerOrgID) || u.hasPermission("codes:manage")
 }

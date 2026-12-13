@@ -120,8 +120,8 @@ func consumeInvitationTx(ctx context.Context, tx *sql.Tx, inv OrgInvitation, now
 
 func (s *Server) handleCreateInvitation(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	orgID := r.PathValue("id")
-	if !u.isPlatformSuper() && !u.hasPermission("users:manage") {
-		writeJSON(w, http.StatusForbidden, map[string]string{"error": "users:manage is required to invite members"})
+	if !u.isPlatformSuper() && !u.hasPermission("users:manage") && !s.canManageOrg(u, orgID) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Organization admin or users:manage permission is required to invite members"})
 		return
 	}
 	var req struct {
@@ -295,4 +295,86 @@ func (s *Server) handleInvitationPreview(w http.ResponseWriter, r *http.Request)
 			"usedCount": inv.UsedCount,
 		},
 	})
+}
+
+// handleAcceptInvitation lets an already-registered authenticated user without
+// an organization accept a valid invitation link (GitHub-style).
+func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	if u.isPlatformSuper() {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Super admin already has platform-wide access to all organizations"})
+		return
+	}
+	if u.OrgID != "" {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Your account already belongs to an organization"})
+		return
+	}
+	inv, ok := s.lookupInvitationByToken(r.PathValue("token"))
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invitation is invalid, expired or already used"})
+		return
+	}
+	if !s.orgExists(inv.OrgID) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Target organization no longer exists"})
+		return
+	}
+	var userEmail string
+	if err := s.withStore(func(db *sql.DB) error {
+		return db.QueryRowContext(r.Context(), `SELECT COALESCE(email,'') FROM users WHERE id = ?`, u.UserID).Scan(&userEmail)
+	}); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Account not found"})
+		return
+	}
+	if inv.Email != "" && !strings.EqualFold(inv.Email, strings.TrimSpace(userEmail)) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "This invitation is bound to a different email address"})
+		return
+	}
+	now := nowISO()
+	err := s.withStore(func(db *sql.DB) error {
+		tx, err := db.BeginTx(r.Context(), nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := consumeInvitationTx(r.Context(), tx, inv, now); err != nil {
+			return err
+		}
+		res, err := tx.ExecContext(r.Context(),
+			`UPDATE users SET org_id = ?, role = ?, permissions_json = ? WHERE id = ? AND COALESCE(org_id,'') = ''`,
+			inv.OrgID, inv.Role, marshalJSON(inv.Permissions), u.UserID)
+		if err != nil {
+			return err
+		}
+		if n, rErr := res.RowsAffected(); rErr != nil || n != 1 {
+			return errAlreadyInOrg
+		}
+		return tx.Commit()
+	})
+	if err == errInvitationUnavailable {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invitation is invalid, expired or already used"})
+		return
+	}
+	if err == errAlreadyInOrg {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Your account already belongs to an organization"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to accept invitation"})
+		return
+	}
+	orgName := s.orgName(inv.OrgID)
+	s.writeAudit(r, u, "orgs.invite.accept", inv.ID, "success",
+		fmt.Sprintf("Accepted invitation to org %s (%s) with role %s", orgName, inv.OrgID, inv.Role))
+	resp := map[string]any{
+		"ok":      true,
+		"orgId":   inv.OrgID,
+		"orgName": orgName,
+	}
+	if refreshed, loadErr := s.loadRPUser(r.Context(), u.UserID); loadErr == nil {
+		if tok, tokErr := s.issueRPToken(refreshed); tokErr == nil {
+			setSessionCookie(w, r, tok)
+			resp["token"] = tok
+		}
+		resp["user"] = s.publicRPUser(r.Context(), refreshed)
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

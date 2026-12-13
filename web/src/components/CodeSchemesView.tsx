@@ -11,6 +11,7 @@ interface RegistryResponse {
   organizations?: Organization[];
   orgID?: string;
   canManageAll?: boolean;
+  canManageOwnOrg?: boolean;
   canCreate?: boolean;
   minLength?: number;
   maxLength?: number;
@@ -33,6 +34,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
   const [orgs, setOrgs] = useState<Organization[]>([]);
   const [orgID, setOrgID] = useState('');
   const [canManageAll, setCanManageAll] = useState(false);
+  const [canManageOwnOrg, setCanManageOwnOrg] = useState(false);
   const [canCreate, setCanCreate] = useState(false);
   const [minLength, setMinLength] = useState(8);
   const [maxLength, setMaxLength] = useState(20);
@@ -46,7 +48,12 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
   const [pageSize, setPageSize] = useState(20);
   const [page, setPage] = useState(1);
 
-  const [draft, setDraft] = useState({ prefix: '', totalLength: 16 });
+  const [draft, setDraft] = useState({
+    prefix: '',
+    totalLength: 16,
+    ownerOrgId: '',
+    privateToSelf: false,
+  });
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -56,6 +63,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
       setOrgs(res.organizations ?? []);
       setOrgID(res.orgID ?? '');
       setCanManageAll(res.canManageAll ?? false);
+      setCanManageOwnOrg(res.canManageOwnOrg ?? false);
       setCanCreate(res.canCreate ?? (res.canManageAll ?? false));
       setMinLength(res.minLength ?? 8);
       setMaxLength(res.maxLength ?? 20);
@@ -70,17 +78,23 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
     void load();
   }, [load]);
 
-  // The new scheme's destination is decided by the server from the caller's
-  // role: a super admin creates GLOBAL schemes only, an operator creates for
-  // their own organization and the row is bound to their account. So the
-  // create form has no owner picker — it just states where the new scheme
-  // will land.
-  const ownerLabel = canManageAll
-    ? L('全局（对所有人生效）', 'Global (applies to everyone)', 'グローバル（全員に適用）')
-    : L('本组织 · 自动绑定到你的账号', 'Own organization · bound to your account', '自社組織・あなたのアカウントに紐付け');
+  const myOrgName = orgID ? (orgs.find((o) => o.id === orgID)?.name ?? orgID) : '';
 
-  const ownerName = (id?: string) =>
-    id ? orgs.find((o) => o.id === id)?.name ?? id : L('全局', 'Global', 'グローバル');
+  const ownerLabel = !orgID
+    ? L('个人专属（仅自己可用）', 'Personal (creator only)', '個人専用（作成者のみ）')
+    : canManageOwnOrg
+      ? L(`组织共享 · ${myOrgName}`, `Org shared · ${myOrgName}`, `組織共有・${myOrgName}`)
+      : L(`组织内私有 · ${myOrgName}`, `Org private · ${myOrgName}`, `組織内プライベート・${myOrgName}`);
+
+  const ownerName = (s: CodeScheme) => {
+    if (s.ownerOrgId) {
+      return orgs.find((o) => o.id === s.ownerOrgId)?.name ?? s.ownerOrgId;
+    }
+    if (s.ownerUserId) {
+      return L('个人专属', 'Personal', '個人専用');
+    }
+    return L('平台公共', 'Platform public', 'プラットフォーム共通');
+  };
 
   const stats = useMemo(
     () => ({
@@ -96,8 +110,8 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
     const q = query.trim().toUpperCase();
     return rows.filter((s) => {
       if (statusFilter !== 'all' && s.status !== statusFilter) return false;
-      if (ownerFilter === 'global' && s.ownerOrgId) return false;
-      if (ownerFilter === 'org' && !s.ownerOrgId) return false;
+      if (ownerFilter === 'global' && (s.ownerOrgId || s.ownerUserId)) return false;
+      if (ownerFilter === 'personal' && (s.ownerOrgId || !s.ownerUserId)) return false;
       if (ownerFilter.startsWith('id:') && s.ownerOrgId !== ownerFilter.slice(3)) return false;
       if (!q) return true;
       return (
@@ -121,9 +135,11 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
         body: {
           prefix: draft.prefix.trim(),
           totalLength: Number(draft.totalLength),
+          ...(canManageAll ? { ownerOrgId: draft.ownerOrgId } : {}),
+          ...(!canManageAll && canManageOwnOrg ? { private: draft.privateToSelf } : {}),
         },
       });
-      setDraft({ prefix: '', totalLength: 16 });
+      setDraft((prev) => ({ ...prev, prefix: '', totalLength: 16 }));
       toast.success(L('码制已创建', 'Code scheme created', 'コード形式を作成しました'));
       await load();
     } catch (err: any) {
@@ -268,16 +284,48 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                 />
               </div>
               <div className="space-y-1">
-                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  {L('归属', 'Owner', '所有者')}
-                </span>
-                <span
-                  id="scheme-owner"
-                  className="block w-56 truncate rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-500 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-400"
-                  title={ownerLabel}
-                >
-                  {ownerLabel}
-                </span>
+                <label htmlFor="scheme-owner" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                  {L('归属范围', 'Scope / Owner', '帰属')}
+                </label>
+                {canManageAll ? (
+                  <select
+                    id="scheme-owner"
+                    value={draft.ownerOrgId}
+                    onChange={(e) => setDraft({ ...draft, ownerOrgId: e.target.value })}
+                    className="ergo-input block w-60 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    <option value="">
+                      {L('平台公共（全员可用）', 'Platform public (all users)', 'プラットフォーム共通（全員利用可）')}
+                    </option>
+                    {orgs.map((o) => (
+                      <option key={o.id} value={o.id}>
+                        {L(`组织：${o.name}`, `Org: ${o.name}`, `組織：${o.name}`)}
+                      </option>
+                    ))}
+                  </select>
+                ) : canManageOwnOrg ? (
+                  <select
+                    id="scheme-owner"
+                    value={draft.privateToSelf ? 'private' : 'org'}
+                    onChange={(e) => setDraft({ ...draft, privateToSelf: e.target.value === 'private' })}
+                    className="ergo-input block w-60 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  >
+                    <option value="org">
+                      {L(`组织共享 · ${myOrgName}`, `Org shared · ${myOrgName}`, `組織共有・${myOrgName}`)}
+                    </option>
+                    <option value="private">
+                      {L(`组织内私有 · 仅自己可用`, `Org private · only me`, `組織内プライベート・自分のみ`)}
+                    </option>
+                  </select>
+                ) : (
+                  <span
+                    id="scheme-owner"
+                    className="block w-60 truncate rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-300"
+                    title={ownerLabel}
+                  >
+                    {ownerLabel}
+                  </span>
+                )}
               </div>
               <button
                 id="scheme-create"
@@ -295,15 +343,27 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
             <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
               {canManageAll
                 ? L(
-                    '你作为超级管理员只创建全局码制（对所有人生效）；各组织的私有码制由该组织成员自行创建，但你可管理全部。',
-                    'As a super admin you create GLOBAL schemes (they apply to everyone); organization members create their own organization schemes, but you can manage all of them.',
-                    'スーパー管理者として作成できるのはグローバル形式（全員に適用）のみ。各組織の形式は該当メンバーが作成しますが、すべて管理できます。'
+                    '超级管理员既可创建「平台公共」码制（所有账号均可用），也可直接为指定组织创建组织共享码制，并统一管理全部码制。',
+                    'As a super admin you can create Platform Public schemes (available to everyone) or org-shared schemes for any organization, and manage all schemes.',
+                    'スーパー管理者はプラットフォーム共通形式（全員利用可）または任意の組織向け共有形式を作成し、すべてを管理できます。'
                   )
-                : L(
-                    '你只能为本组织创建码制，新码制会自动绑定到你的账号：同组织其它成员看不到也用它生码，只有你能管理。全局码制由超级管理员创建。',
-                    'You can only create schemes for your own organization, and each new one is bound to your account: other members of the organization cannot see it or generate under it — only you can manage it. Global schemes are created by a super admin.',
-                    '作成できるのは自組織の形式のみで、新規形式はあなたのアカウントに自動紐付けられます。同組織の他のメンバーは閲覧・生成できず、管理もあなたのみ可能です。グローバル形式はスーパー管理者が作成します。'
-                  )}
+                : canManageOwnOrg
+                  ? L(
+                      '作为组织管理员，你创建的码制默认对本组织全体成员共享，也可选择设为仅自己可用的组织内私有码制。',
+                      'As an organization admin, new schemes are shared with your entire organization by default, or you can mark one private to your own account.',
+                      '組織管理者として作成する形式はデフォルトで組織内共有されます。自分専用のプライベート形式も選択可能です。'
+                    )
+                  : orgID
+                    ? L(
+                        '你创建的码制归属本组织并绑定到你的账号，仅自己与组织管理员可见可管理；如需组织共享码制，请联系组织管理员创建。',
+                        'Schemes you create belong to your organization and are private to your account (manageable by you and your org admin).',
+                        '作成した形式は自組織のプライベート形式となり、あなたと組織管理者のみ管理できます。'
+                      )
+                    : L(
+                        '当前为个人账号（未加入组织），新建码制为个人专属，仅自己可见可用；在「组织与用户」创建组织后即可为组织创建共享码制。',
+                        'You are using a personal account (no organization). New schemes are private to you; create an organization in Orgs & Users to share schemes with a team.',
+                        '現在は個人アカウントです。新しい形式は個人専用となります。チームで共有するには組織を作成してください。'
+                      )}
             </p>
           </>
         ) : (
@@ -359,7 +419,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
           </div>
           <div className="space-y-1">
             <label htmlFor="scheme-filter-owner" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-              {L('归属', 'Owner', '所有者')}
+              {L('归属范围', 'Scope', '帰属')}
             </label>
             <select
               id="scheme-filter-owner"
@@ -368,14 +428,14 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                 setOwnerFilter(e.target.value);
                 setPage(1);
               }}
-              className="ergo-input block w-44 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              className="ergo-input block w-48 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             >
-              <option value="all">{L('全部', 'All', 'すべて')}</option>
-              <option value="global">{L('全局', 'Global', 'グローバル')}</option>
-              <option value="org">{L('任意组织', 'Any organization', '任意の組織')}</option>
+              <option value="all">{L('全部归属', 'All scopes', 'すべて')}</option>
+              <option value="global">{L('平台公共（全员可用）', 'Platform public', 'プラットフォーム共通')}</option>
+              <option value="personal">{L('个人专属', 'Personal', '個人専用')}</option>
               {orgs.map((o) => (
                 <option key={o.id} value={`id:${o.id}`}>
-                  {o.name}
+                  {L(`组织：${o.name}`, `Org: ${o.name}`, `組織：${o.name}`)}
                 </option>
               ))}
             </select>
@@ -469,7 +529,10 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                   const canManage = s.canManage ?? canManageAll;
                   const issued = s.issuedCount ?? 0;
                   const canDelete = canManage && issued === 0;
-                  const isPrivate = !!s.ownerOrgId && !!s.ownerUserId;
+                  const isPlatformPublic = !s.ownerOrgId && !s.ownerUserId;
+                  const isPersonal = !s.ownerOrgId && !!s.ownerUserId;
+                  const isOrgShared = !!s.ownerOrgId && !s.ownerUserId;
+                  const isOrgPrivate = !!s.ownerOrgId && !!s.ownerUserId;
                   return (
                     <tr key={s.id} data-scheme-id={s.id}>
                       <td className="px-3 py-2 font-mono text-slate-500 dark:text-slate-400">{s.id}</td>
@@ -483,24 +546,32 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                       <td className="px-3 py-2">
                         <span className="inline-flex flex-col gap-0.5">
                           <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                            {ownerName(s.ownerOrgId)}
+                            {ownerName(s)}
                           </span>
-                          {isPrivate && (
+                          {isPlatformPublic && (
+                            <span className="rounded bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
+                              {L('全员可用', 'All users', '全員利用可')}
+                            </span>
+                          )}
+                          {isPersonal && (
+                            <span
+                              className="rounded bg-violet-50 px-2 py-0.5 text-[10px] font-medium text-violet-700 dark:bg-violet-950/50 dark:text-violet-300"
+                              title={L('个人专属：仅创建者可见可用', 'Personal: visible to creator only', '個人専用：作成者のみ')}
+                            >
+                              {L(`仅创建者 · ${s.createdBy || s.ownerUserId}`, `Creator only · ${s.createdBy || s.ownerUserId}`, `作成者のみ・${s.createdBy || s.ownerUserId}`)}
+                            </span>
+                          )}
+                          {isOrgShared && (
+                            <span className="rounded bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
+                              {L('组织共享', 'Org shared', '組織共有')}
+                            </span>
+                          )}
+                          {isOrgPrivate && (
                             <span
                               className="rounded bg-indigo-50 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-950/50 dark:text-indigo-300"
-                              title={L('私有：仅创建者可见可用', 'Private: visible to creator only', 'プライベート：作成者のみ')}
+                              title={L('组织内私有：仅创建者与组织管理员可管理', 'Org private: creator and org admin', '組織内プライベート')}
                             >
-                              {L(`私有 · ${s.ownerUserId}`, `Private · ${s.ownerUserId}`, `プライベート · ${s.ownerUserId}`)}
-                            </span>
-                          )}
-                          {!isPrivate && !s.ownerOrgId && (
-                            <span className="rounded bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
-                              {L('全员可用', 'Everyone', '全員利用可')}
-                            </span>
-                          )}
-                          {!isPrivate && s.ownerOrgId && (
-                            <span className="rounded bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-950/40 dark:text-sky-300">
-                              {L('组织内公共', 'Org shared', '組織共有')}
+                              {L(`私有 · ${s.createdBy || s.ownerUserId}`, `Private · ${s.createdBy || s.ownerUserId}`, `プライベート・${s.createdBy || s.ownerUserId}`)}
                             </span>
                           )}
                         </span>

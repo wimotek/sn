@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Boxes, CirclePause, CirclePlay, Download, History, Plus, ShieldCheck, X } from 'lucide-react';
-import type { Dealer, Language, MasterDataChange, WarrantyPolicy } from '../core/types';
+import { Boxes, CirclePause, CirclePlay, Download, History, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
+import { canDeleteDealer, canDeletePolicy } from '../core/masterDataRules';
+import type { Dealer, Language, MasterDataChange, Organization, UserAccount, WarrantyPolicy } from '../core/types';
 import { apiFetch, ApiError, downloadBlob } from '../lib/api';
 import { SkusView } from './SkusView';
 import { useToast } from './ToastProvider';
@@ -8,6 +9,7 @@ import { useToast } from './ToastProvider';
 type Tab = 'dealers' | 'policies' | 'skus' | 'changes';
 
 const CHANNEL_OPTIONS = [
+  { value: 'headquarters', zh: '总部 / 直营', en: 'Headquarters / Direct', ja: '本社・直営' },
   { value: 'distributor', zh: '经销商', en: 'Distributor', ja: '販売代理店' },
   { value: 'retailer', zh: '零售商', en: 'Retailer', ja: '小売店' },
   { value: 'service_center', zh: '服务中心', en: 'Service center', ja: 'サービスセンター' },
@@ -93,6 +95,11 @@ interface Copy {
   actionReactivate: string;
   actionRetire: string;
   actionRetireBlocked: string;
+  actionDelete: string;
+  deleteBtn: string;
+  confirmDeleteBtn: string;
+  dealerDeleted: string;
+  policyDeleted: string;
   fieldLabels: Record<string, string>;
 }
 
@@ -169,6 +176,11 @@ const COPY: Record<Language, Copy> = {
     actionReactivate: '启用',
     actionRetire: '停用政策',
     actionRetireBlocked: '停用被拦截',
+    actionDelete: '删除',
+    deleteBtn: '删除',
+    confirmDeleteBtn: '确认删除',
+    dealerDeleted: '空经销商记录已删除',
+    policyDeleted: '空保修政策已删除',
     fieldLabels: {
       name: '名称',
       authorizedRegion: '授权区域',
@@ -260,6 +272,11 @@ const COPY: Record<Language, Copy> = {
     actionReactivate: 'Reactivated',
     actionRetire: 'Policy retired',
     actionRetireBlocked: 'Retire blocked',
+    actionDelete: 'Deleted',
+    deleteBtn: 'Delete',
+    confirmDeleteBtn: 'Confirm',
+    dealerDeleted: 'Unused dealer deleted',
+    policyDeleted: 'Unused warranty policy deleted',
     fieldLabels: {
       name: 'Name',
       authorizedRegion: 'Authorized region',
@@ -351,6 +368,11 @@ const COPY: Record<Language, Copy> = {
     actionReactivate: '有効化',
     actionRetire: 'ポリシー停止',
     actionRetireBlocked: '停止を拒否',
+    actionDelete: '削除',
+    deleteBtn: '削除',
+    confirmDeleteBtn: '削除確定',
+    dealerDeleted: '未使用の代理店を削除しました',
+    policyDeleted: '未使用の保証ポリシーを削除しました',
     fieldLabels: {
       name: '名称',
       authorizedRegion: '認可地域',
@@ -384,21 +406,36 @@ function optionLabel(
 
 export function MasterDataView({
   lang,
+  currentUser,
   initialTab,
   onInitialTabConsumed,
 }: {
   lang: Language;
+  currentUser?: UserAccount;
   initialTab?: Tab;
   onInitialTabConsumed?: () => void;
 }) {
   const toast = useToast();
   const c = COPY[lang] ?? COPY['zh-CN'];
 
+  const isSuperAdmin =
+    !currentUser ||
+    currentUser.role === 'super_admin' ||
+    (currentUser.permissions as string[]).includes('*');
+  const canManageDealers =
+    isSuperAdmin ||
+    (Boolean(currentUser?.orgId) &&
+      (currentUser?.permissions.includes('codes:manage') || currentUser?.permissions.includes('orgs:manage')));
+  const canManagePolicies =
+    isSuperAdmin || Boolean(currentUser?.permissions.includes('codes:manage'));
+
   const [tab, setTab] = useState<Tab>(initialTab ?? 'dealers');
   const [dealers, setDealers] = useState<Dealer[]>([]);
   const [policies, setPolicies] = useState<WarrantyPolicy[]>([]);
+  const [orgs, setOrgs] = useState<Organization[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   // Master-data change log. entityFilter narrows the list to one record when the
   // operator arrived here through a row's "history" action.
@@ -415,6 +452,7 @@ export function MasterDataView({
   const [dealerName, setDealerName] = useState('');
   const [dealerRegion, setDealerRegion] = useState('CN / Shanghai');
   const [dealerChannel, setDealerChannel] = useState('distributor');
+  const [dealerOrgId, setDealerOrgId] = useState('');
   const [dealerSubmitting, setDealerSubmitting] = useState(false);
 
   // Drill-down from the Dashboard four-layer model: the SKU tab is selected
@@ -443,13 +481,21 @@ export function MasterDataView({
       ]);
       setDealers(dealerRes.dealers ?? []);
       setPolicies(policyRes.policies ?? []);
+      if (isSuperAdmin) {
+        try {
+          const oRes = await apiFetch<{ organizations: Organization[] }>('/api/organizations');
+          setOrgs(oRes.organizations ?? []);
+        } catch {
+          setOrgs([]);
+        }
+      }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : c.loadFailed);
     } finally {
       setLoading(false);
     }
     // c is derived from lang; toast is referentially stable.
-  }, [toast, c.loadFailed]);
+  }, [toast, c.loadFailed, isSuperAdmin]);
 
   useEffect(() => {
     void load();
@@ -524,10 +570,16 @@ export function MasterDataView({
     try {
       await apiFetch('/api/reference/dealers', {
         method: 'POST',
-        body: { name, authorizedRegion: dealerRegion.trim(), channelType: dealerChannel },
+        body: {
+          name,
+          authorizedRegion: dealerRegion.trim(),
+          channelType: dealerChannel,
+          ...(isSuperAdmin && dealerOrgId ? { orgId: dealerOrgId } : {}),
+        },
       });
       toast.success(c.dealerCreated);
       setDealerName('');
+      setDealerOrgId('');
       setShowDealerForm(false);
       await load();
     } catch (err) {
@@ -547,6 +599,22 @@ export function MasterDataView({
         body: { contractStatus: next },
       });
       toast.success(c.dealerUpdated);
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : c.saveFailed);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const deleteDealer = async (dealer: Dealer) => {
+    setBusyId(dealer.id);
+    try {
+      await apiFetch(`/api/reference/dealers/${encodeURIComponent(dealer.id)}`, {
+        method: 'DELETE',
+      });
+      setConfirmDeleteId(null);
+      toast.success(c.dealerDeleted);
       await load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : c.saveFailed);
@@ -623,6 +691,22 @@ export function MasterDataView({
     }
   };
 
+  const deletePolicy = async (policy: WarrantyPolicy) => {
+    setBusyId(policy.id);
+    try {
+      await apiFetch(`/api/reference/warranty-policies/${encodeURIComponent(policy.id)}`, {
+        method: 'DELETE',
+      });
+      setConfirmDeleteId(null);
+      toast.success(c.policyDeleted);
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : c.saveFailed);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const dealerStatusLabel = (status: string) =>
     status === 'active' ? c.active : status === 'terminated' ? c.terminated : c.suspended;
   const policyStatusLabel = (status: string) => (status === 'active' ? c.active : c.retired);
@@ -639,6 +723,8 @@ export function MasterDataView({
         return c.actionRetire;
       case 'retire_blocked':
         return c.actionRetireBlocked;
+      case 'delete':
+        return c.actionDelete;
       default:
         return c.actionUpdate;
     }
@@ -657,22 +743,26 @@ export function MasterDataView({
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">{c.subtitle}</p>
         </div>
         <div className="flex gap-2">
-          <button
-            type="button"
-            onClick={() => setShowDealerForm((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            {c.addDealer}
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowPolicyForm((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
-          >
-            <ShieldCheck className="h-3.5 w-3.5" />
-            {c.addPolicy}
-          </button>
+          {canManageDealers && (
+            <button
+              type="button"
+              onClick={() => setShowDealerForm((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900 dark:hover:bg-white"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {c.addDealer}
+            </button>
+          )}
+          {canManagePolicies && (
+            <button
+              type="button"
+              onClick={() => setShowPolicyForm((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              {c.addPolicy}
+            </button>
+          )}
         </div>
       </header>
 
@@ -718,7 +808,7 @@ export function MasterDataView({
               <X className="h-3.5 w-3.5" />
             </button>
           </div>
-          <div className="grid gap-3 sm:grid-cols-3">
+          <div className={`grid gap-3 ${isSuperAdmin ? 'sm:grid-cols-4' : 'sm:grid-cols-3'}`}>
             <div>
               <label className={labelClass} htmlFor="dealer-name">
                 {c.name}
@@ -763,6 +853,24 @@ export function MasterDataView({
                 ))}
               </select>
             </div>
+            {isSuperAdmin && (
+              <div>
+                <label className={labelClass} htmlFor="dealer-org">
+                  {lang === 'zh-CN' ? '所属组织' : 'Organization'}
+                </label>
+                <select
+                  id="dealer-org"
+                  value={dealerOrgId}
+                  onChange={(e) => setDealerOrgId(e.target.value)}
+                  className={inputClass}
+                >
+                  <option value="">{lang === 'zh-CN' ? '平台共享渠道' : 'Platform shared'}</option>
+                  {orgs.map((o) => (
+                    <option key={o.id} value={o.id}>{o.name}</option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
           <div className="mt-3 flex items-center justify-between gap-3">
             <p className="text-[11px] text-slate-500 dark:text-slate-400">{c.dealerHint}</p>
@@ -900,7 +1008,7 @@ export function MasterDataView({
 
       {/* Tables */}
       {tab === 'skus' ? (
-        <SkusView lang={lang} onOpenHistory={openHistory} />
+        <SkusView lang={lang} canManage={canManagePolicies} onOpenHistory={openHistory} />
       ) : (
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         {loading ? (
@@ -911,6 +1019,9 @@ export function MasterDataView({
               <thead>
                 <tr className="border-b border-slate-100 bg-slate-50/70 text-slate-500 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-400">
                   <th className="px-5 py-2.5 font-medium">{c.name}</th>
+                  {isSuperAdmin && (
+                    <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '所属组织' : 'Organization'}</th>
+                  )}
                   <th className="px-3 py-2.5 font-medium">{c.region}</th>
                   <th className="px-3 py-2.5 font-medium">{c.channel}</th>
                   <th className="px-3 py-2.5 font-medium text-right">{c.boundCodes}</th>
@@ -921,68 +1032,109 @@ export function MasterDataView({
               <tbody>
                 {dealers.length === 0 && (
                   <tr>
-                    <td colSpan={6} className="px-5 py-10 text-center text-slate-500 dark:text-slate-400">
+                    <td colSpan={isSuperAdmin ? 7 : 6} className="px-5 py-10 text-center text-slate-500 dark:text-slate-400">
                       {c.empty}
                     </td>
                   </tr>
                 )}
-                {dealers.map((d) => (
-                  <tr
-                    key={d.id}
-                    className="border-b border-slate-50 align-middle last:border-0 hover:bg-slate-50/60 dark:border-slate-800 dark:hover:bg-slate-800/40"
-                  >
-                    <td className="px-5 py-3">
-                      <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-slate-100">
-                        <Boxes className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                        <span className="truncate">{d.name}</span>
-                      </div>
-                      <div className="mt-0.5 font-mono text-[10px] text-slate-400">{d.id}</div>
-                    </td>
-                    <td className="px-3 py-3 text-slate-600 dark:text-slate-300">{d.authorizedRegion || '-'}</td>
-                    <td className="px-3 py-3 text-slate-600 dark:text-slate-300">
-                      {optionLabel(CHANNEL_OPTIONS, d.channelType, lang)}
-                    </td>
-                    <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                      {d.codeCount ?? 0}
-                    </td>
-                    <td className="px-3 py-3">
-                      <StatusBadge
-                        active={d.contractStatus === 'active'}
-                        label={dealerStatusLabel(d.contractStatus)}
-                      />
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      <div className="flex items-center justify-end gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => openHistory('dealer', d.id, d.name)}
-                          title={c.history}
-                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-700 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"
-                        >
-                          <History className="h-3.5 w-3.5" />
-                          {c.history}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyId === d.id}
-                          onClick={() => void toggleDealer(d)}
-                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                            d.contractStatus === 'active'
-                              ? 'border-amber-200 text-amber-700 hover:bg-amber-50 dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-950/40'
-                              : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/40'
-                          }`}
-                        >
-                          {d.contractStatus === 'active' ? (
-                            <CirclePause className="h-3.5 w-3.5" />
-                          ) : (
-                            <CirclePlay className="h-3.5 w-3.5" />
+                {dealers.map((d) => {
+                  const canEditRow = d.canManage !== undefined ? d.canManage : canManageDealers;
+                  return (
+                    <tr
+                      key={d.id}
+                      className="border-b border-slate-50 align-middle last:border-0 hover:bg-slate-50/60 dark:border-slate-800 dark:hover:bg-slate-800/40"
+                    >
+                      <td className="px-5 py-3">
+                        <div className="flex items-center gap-2 font-medium text-slate-900 dark:text-slate-100">
+                          <Boxes className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                          <span className="truncate">{d.name}</span>
+                        </div>
+                        <div className="mt-0.5 font-mono text-[10px] text-slate-400">{d.id}</div>
+                      </td>
+                      {isSuperAdmin && (
+                        <td className="px-3 py-3 text-slate-600 dark:text-slate-300">
+                          {d.orgName || (lang === 'zh-CN' ? '平台共享' : 'Platform')}
+                        </td>
+                      )}
+                      <td className="px-3 py-3 text-slate-600 dark:text-slate-300">{d.authorizedRegion || '-'}</td>
+                      <td className="px-3 py-3 text-slate-600 dark:text-slate-300">
+                        {optionLabel(CHANNEL_OPTIONS, d.channelType, lang)}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                        {d.codeCount ?? 0}
+                      </td>
+                      <td className="px-3 py-3">
+                        <StatusBadge
+                          active={d.contractStatus === 'active'}
+                          label={dealerStatusLabel(d.contractStatus)}
+                        />
+                      </td>
+                      <td className="px-5 py-3 text-right">
+                        <div className="flex items-center justify-end gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => openHistory('dealer', d.id, d.name)}
+                            title={c.history}
+                            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-1 text-[11px] font-medium text-slate-500 transition-colors hover:bg-slate-50 hover:text-slate-700 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800"
+                          >
+                            <History className="h-3.5 w-3.5" />
+                            {c.history}
+                          </button>
+                          {canEditRow && (
+                            <button
+                              type="button"
+                              disabled={busyId === d.id}
+                              onClick={() => void toggleDealer(d)}
+                              className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                                d.contractStatus === 'active'
+                                  ? 'border-amber-200 text-amber-700 hover:bg-amber-50 dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-950/40'
+                                  : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/40'
+                              }`}
+                            >
+                              {d.contractStatus === 'active' ? (
+                                <CirclePause className="h-3.5 w-3.5" />
+                              ) : (
+                                <CirclePlay className="h-3.5 w-3.5" />
+                              )}
+                              {d.contractStatus === 'active' ? c.suspend : c.activate}
+                            </button>
                           )}
-                          {d.contractStatus === 'active' ? c.suspend : c.activate}
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                          {canDeleteDealer(d, canEditRow) && (
+                            confirmDeleteId === d.id ? (
+                              <div className="inline-flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  disabled={busyId === d.id}
+                                  onClick={() => void deleteDealer(d)}
+                                  className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                                >
+                                  {c.confirmDeleteBtn}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteId(null)}
+                                  className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+                                >
+                                  {c.cancel}
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                disabled={busyId === d.id}
+                                onClick={() => setConfirmDeleteId(d.id)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-50 disabled:opacity-50 dark:border-rose-900 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                {c.deleteBtn}
+                              </button>
+                            )
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1052,23 +1204,56 @@ export function MasterDataView({
                           <History className="h-3.5 w-3.5" />
                           {c.history}
                         </button>
-                        <button
-                          type="button"
-                          disabled={busyId === p.id}
-                          onClick={() => void togglePolicy(p)}
-                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                            p.status === 'active'
-                              ? 'border-amber-200 text-amber-700 hover:bg-amber-50 dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-950/40'
-                              : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/40'
-                          }`}
-                        >
-                          {p.status === 'active' ? (
-                            <CirclePause className="h-3.5 w-3.5" />
+                        {canManagePolicies && (
+                          <button
+                            type="button"
+                            disabled={busyId === p.id}
+                            onClick={() => void togglePolicy(p)}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                              p.status === 'active'
+                                ? 'border-amber-200 text-amber-700 hover:bg-amber-50 dark:border-amber-800 dark:text-amber-300 dark:hover:bg-amber-950/40'
+                                : 'border-emerald-200 text-emerald-700 hover:bg-emerald-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/40'
+                            }`}
+                          >
+                            {p.status === 'active' ? (
+                              <CirclePause className="h-3.5 w-3.5" />
+                            ) : (
+                              <CirclePlay className="h-3.5 w-3.5" />
+                            )}
+                            {p.status === 'active' ? c.retire : c.activate}
+                          </button>
+                        )}
+                        {canDeletePolicy(p, canManagePolicies) && (
+                          confirmDeleteId === p.id ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={busyId === p.id}
+                                onClick={() => void deletePolicy(p)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                              >
+                                {c.confirmDeleteBtn}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(null)}
+                                className="rounded-lg border border-slate-200 px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+                              >
+                                {c.cancel}
+                              </button>
+                            </div>
                           ) : (
-                            <CirclePlay className="h-3.5 w-3.5" />
-                          )}
-                          {p.status === 'active' ? c.retire : c.activate}
-                        </button>
+                            <button
+                              type="button"
+                              disabled={busyId === p.id}
+                              onClick={() => setConfirmDeleteId(p.id)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-600 transition-colors hover:bg-rose-50 disabled:opacity-50 dark:border-rose-900 dark:text-rose-400 dark:hover:bg-rose-950/40"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                              {c.deleteBtn}
+                            </button>
+                          )
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -1187,7 +1372,7 @@ export function MasterDataView({
                         <td className="px-3 py-3">
                           <span
                             className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-medium ${
-                              entry.action === 'retire_blocked'
+                              entry.action === 'retire_blocked' || entry.action === 'delete'
                                 ? 'bg-rose-50 text-rose-700 dark:bg-rose-950/50 dark:text-rose-300'
                                 : entry.action === 'create' || entry.action === 'reactivate'
                                   ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300'

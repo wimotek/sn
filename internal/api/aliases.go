@@ -276,46 +276,49 @@ func (s *Server) withStoreResult(ctx context.Context, query string, args ...any)
 
 func (s *Server) handleGetCodeSchemes(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	available, allViews := s.codeSchemeViews(u)
-	isAdmin := u.Role == "super_admin" || u.hasPermission("*")
+	isAdmin := u.isPlatformSuper()
 	var defaultOut any
 	if len(available) > 0 {
 		defaultOut = available[0].CodeScheme
 	}
-	// Organization list — schemes are scoped by organization (company/team),
-	// a separate dimension from quota tiers.
-	orgs := s.listOrganizations()
+	// Organization list scoped to what the caller may see (super admin: all;
+	// non-super: only their own organization, preventing cross-tenant enumeration).
+	orgs := s.listOrganizationsFor(u)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"scheme":        defaultOut, // legacy field: first scheme available to caller
-		"schemes":       available,  // active schemes the caller may generate under
-		"allSchemes":    allViews,   // registry the caller is allowed to see (admin: full)
-		"groupID":       u.GroupID,
-		"orgID":         u.OrgID,
-		"organizations": orgs,
-		"canManageAll":  isAdmin,
-		"canCreate":     u.hasPermission("schemes:write"),
-		"minLength":     sncrypto.MinTotalLength,
-		"maxLength":     sncrypto.MaxTotalLength,
-		"serialMaxNote": "GS1 AI(21) serial stays within 1..20 CSET 82 characters.",
+		"scheme":          defaultOut, // legacy field: first scheme available to caller
+		"schemes":         available,  // active schemes the caller may generate under
+		"allSchemes":      allViews,   // registry the caller is allowed to see (admin: full)
+		"groupID":         u.GroupID,
+		"orgID":           u.OrgID,
+		"organizations":   orgs,
+		"canManageAll":    isAdmin,
+		"canManageOwnOrg": u.OrgID != "" && s.canManageOrg(u, u.OrgID),
+		"canCreate":       u.hasPermission("schemes:write"),
+		"minLength":       sncrypto.MinTotalLength,
+		"maxLength":       sncrypto.MaxTotalLength,
+		"serialMaxNote":   "GS1 AI(21) serial stays within 1..20 CSET 82 characters.",
 	})
 }
 
 // handleCreateCodeScheme appends a new active format instead of editing in
 // place, so codes already issued under any prefix/length stay verifiable.
-// A super admin creates GLOBAL schemes only; a member creates for their own
-// ORGANIZATION (u.OrgID — never the quota tier), and the new scheme is bound
-// to the creator (OwnerUserID) so other members of the organization never
-// see it. Within one (org, creator) bucket only the latest scheme is active:
-// creating a new one retires that bucket's previous active entry, leaving
-// every other bucket untouched — this is what lets schemes coexist across
-// organizations and members.
+// Ownership buckets:
+//   - Platform super admin: may create a platform-public scheme (ownerOrgId == "")
+//     OR an org-shared scheme for any existing organization (ownerOrgId != "").
+//   - Organization admin: creates an org-shared scheme for their own org by
+//     default (or a personal private scheme inside the org if private=true).
+//   - Regular org member with schemes:write: creates a member-private scheme
+//     bound to (u.OrgID, u.UserID).
+//   - Personal user (no org) with schemes:write: creates a personal scheme
+//     bound to ("", u.UserID).
+// Within one (org, creator) bucket only the latest scheme is active.
 func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	var req struct {
-		Prefix      string `json:"prefix"`
-		TotalLength int    `json:"totalLength"`
-		// Legacy field name kept for backwards compatibility; the value is
-		// IGNORED — ownership always follows the caller's organization/role.
-		OwnerGroupID string `json:"ownerGroupId"`
+		Prefix       string `json:"prefix"`
+		TotalLength  int    `json:"totalLength"`
+		OwnerGroupID string `json:"ownerGroupId"` // legacy field, ignored
 		OwnerOrgID   string `json:"ownerOrgId"`
+		Private      bool   `json:"private"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -328,23 +331,41 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	isAdmin := u.Role == "super_admin" || u.hasPermission("*")
+	isAdmin := u.isPlatformSuper()
+	targetOrg := strings.TrimSpace(req.OwnerOrgID)
 	var owner, ownerUser string
 	if isAdmin {
-		// A global scheme affects everyone: only a super admin may create one.
-		// Super admins create GLOBAL schemes only — per-organization schemes
-		// belong to the organization's own members.
-		owner = ""
-		ownerUser = ""
+		if targetOrg == "" {
+			// Platform-public scheme available to all accounts.
+			owner = ""
+			ownerUser = ""
+		} else {
+			if !s.orgExists(targetOrg) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown organization"})
+				return
+			}
+			// Org-shared scheme created by super admin for a specific organization.
+			owner = targetOrg
+			ownerUser = ""
+		}
 	} else {
-		// Members create for their own organization only, bound to themselves,
-		// so other members of the organization never see the scheme.
-		if u.OrgID == "" {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Your account has no organization"})
+		if targetOrg != "" && targetOrg != u.OrgID {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "You may only create code schemes for your own organization"})
 			return
 		}
-		owner = u.OrgID
-		ownerUser = u.UserID
+		if u.OrgID == "" {
+			// Personal account (no organization): personal scheme only visible to creator.
+			owner = ""
+			ownerUser = u.UserID
+		} else if s.canManageOrg(u, u.OrgID) && !req.Private {
+			// Organization admin creates an org-shared scheme by default.
+			owner = u.OrgID
+			ownerUser = ""
+		} else {
+			// Regular member (or org admin opting for private) creates a member-private scheme.
+			owner = u.OrgID
+			ownerUser = u.UserID
+		}
 	}
 
 	cfg := s.cfgMgr.Get()
@@ -398,9 +419,13 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist code scheme"})
 		return
 	}
-	ownerLabel := "global"
-	if owner != "" {
-		ownerLabel = "org " + s.orgName(owner)
+	ownerLabel := "platform public"
+	if owner == "" && ownerUser != "" {
+		ownerLabel = "personal (" + u.Username + ")"
+	} else if owner != "" && ownerUser == "" {
+		ownerLabel = "org " + s.orgName(owner) + " (shared)"
+	} else if owner != "" && ownerUser != "" {
+		ownerLabel = "org " + s.orgName(owner) + " (private: " + u.Username + ")"
 	}
 	s.writeAudit(r, u, "code_schemes.create", newEntry.ID, "success",
 		fmt.Sprintf("Active format for %s -> prefix %s / %d chars (previous formats remain verifiable)", ownerLabel, prefix, req.TotalLength))
@@ -457,23 +482,29 @@ func (s *Server) schemeIssuedCount(id, prefix string) (int, error) {
 }
 
 // canManageScheme enforces ownership on every write:
-//   - a super admin manages everything (they govern every organization);
-//   - otherwise the caller must belong to the owning ORGANIZATION AND hold
-//     schemes:write AND be either the scheme's creator (creator-bound rows)
-//     or any member (org-public rows, including legacy entries).
-//
-// Global schemes (ownerOrgID == "") are therefore super-admin only.
+//   - a platform super admin manages everything;
+//   - otherwise the caller must hold schemes:write:
+//     * platform-public (ownerOrgID == "" && ownerUserID == ""): super admin only;
+//     * personal (ownerOrgID == "" && ownerUserID != ""): creator only;
+//     * org-shared (ownerOrgID != "" && ownerUserID == ""): that org's admin;
+//     * org-private (ownerOrgID != "" && ownerUserID != ""): creator or that org's admin.
 func (s *Server) canManageScheme(u *AuthedRequest, ownerOrgID, ownerUserID string) bool {
-	if u.Role == "super_admin" || u.hasPermission("*") {
+	if u.isPlatformSuper() {
 		return true
-	}
-	if ownerOrgID == "" || ownerOrgID != u.OrgID {
-		return false
 	}
 	if !u.hasPermission("schemes:write") {
 		return false
 	}
-	return ownerUserID == "" || ownerUserID == u.UserID
+	if ownerOrgID == "" {
+		return ownerUserID != "" && ownerUserID == u.UserID
+	}
+	if u.OrgID != ownerOrgID {
+		return false
+	}
+	if s.canManageOrg(u, ownerOrgID) {
+		return true
+	}
+	return ownerUserID != "" && ownerUserID == u.UserID
 }
 
 func (s *Server) findCodeScheme(id string) (config.CodeScheme, bool) {
@@ -489,15 +520,14 @@ func (s *Server) findCodeScheme(id string) (config.CodeScheme, bool) {
 //   - available: the active schemes the caller is allowed to GENERATE under;
 //   - all: the full registry the caller is allowed to SEE (management list).
 //
-// A super admin sees everything; everyone else sees global schemes plus their
-// own organization's schemes, but NEVER schemes created by other members of
-// the same organization. Counts and per-row canManage are derived here so
-// every mutation endpoint (create/patch/delete) returns exactly the same shape
-// the list endpoint does — no raw-registry leak.
+// A platform super admin sees everything. Non-super users see platform-public
+// schemes, their own personal schemes, their own organization's shared schemes,
+// and their own private schemes (plus org admins see all schemes in their org).
 func (s *Server) codeSchemeViews(u *AuthedRequest) (available, all []codeSchemeView) {
 	cfg := s.cfgMgr.Get()
-	avail := cfg.AvailableCodeSchemes(u.OrgID, u.UserID)
-	isAdmin := u.Role == "super_admin" || u.hasPermission("*")
+	isAdmin := u.isPlatformSuper()
+	avail := cfg.AvailableCodeSchemesFor(u.OrgID, u.UserID, isAdmin)
+	canManageOwnOrg := u.OrgID != "" && s.canManageOrg(u, u.OrgID)
 	counts := s.schemeIssuedCounts()
 	var legacyRows int
 	_ = s.withStore(func(db *sql.DB) error {
@@ -506,11 +536,17 @@ func (s *Server) codeSchemeViews(u *AuthedRequest) (available, all []codeSchemeV
 	all = make([]codeSchemeView, 0, len(cfg.CodeSchemes))
 	for _, sc := range cfg.CodeSchemes {
 		if !isAdmin {
-			if sc.OwnerOrgID != "" && sc.OwnerOrgID != u.OrgID {
-				continue
-			}
-			if sc.OwnerUserID != "" && sc.OwnerUserID != u.UserID && sc.OwnerOrgID != "" {
-				continue
+			if sc.OwnerOrgID == "" {
+				if sc.OwnerUserID != "" && sc.OwnerUserID != u.UserID {
+					continue
+				}
+			} else {
+				if u.OrgID == "" || sc.OwnerOrgID != u.OrgID {
+					continue
+				}
+				if sc.OwnerUserID != "" && sc.OwnerUserID != u.UserID && !canManageOwnOrg {
+					continue
+				}
 			}
 		}
 		n := counts[sc.ID]
