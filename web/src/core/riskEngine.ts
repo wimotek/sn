@@ -80,6 +80,8 @@ export interface VerificationEvaluationInput {
   nowIso: string;
   /** All registered code formats, including retired ones (defaults to V1). */
   formats?: CodeFormat[];
+  /** True for headquarters / unrestricted-region channels that legitimately sell nationwide/globally. */
+  skipRegionRisk?: boolean;
 }
 
 export interface VerificationEvaluationResult {
@@ -96,7 +98,7 @@ export interface VerificationEvaluationResult {
  * Distinguishes:
  *   FIRST_GENUINE | REPEAT_SCAN | UNACTIVATED | FORGED | REVOKED | RATE_LIMITED
  * Triggers High-Risk Alerts automatically when:
- *   - Distinct GeoIP regions >= regionThreshold (default 2)
+ *   - Distinct GeoIP regions >= regionThreshold (default 2) — skipped for HQ/unrestricted channels
  *   - Distinct devices >= deviceThreshold (default 4)
  *   - Rate limit exceeded
  */
@@ -176,7 +178,7 @@ export function evaluateVerification(input: VerificationEvaluationInput): Verifi
 
   let riskFlagged = input.record.riskFlagged;
 
-  if (nextRegions.length >= input.regionThreshold) {
+  if (!input.skipRegionRisk && nextRegions.length >= input.regionThreshold) {
     riskFlagged = true;
     riskReasons.push('MULTI_REGION');
     if (nextRegions.length > input.record.distinctRegions.length || !input.record.riskFlagged) {

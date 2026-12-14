@@ -110,7 +110,22 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 				outcome = "FIRST_GENUINE"
 			}
 		}
-		// Risk rules: multi-region >= threshold, multi-device >= threshold.
+		// Look up dealer channel_type if a dealer is bound so headquarters /
+		// unrestricted channels skip cross-region diversion alerts while still
+		// enforcing multi-device and rate-limit anti-counterfeit checks.
+		dealerChannelType := ""
+		if rec.DealerID != nil && *rec.DealerID != "" {
+			_ = s.withStore(func(db *sql.DB) error {
+				return db.QueryRow(`SELECT COALESCE(channel_type,'') FROM dealers WHERE id=?`, *rec.DealerID).Scan(&dealerChannelType)
+			})
+		}
+		authRegion := ""
+		if rec.AuthorizedRegion != nil {
+			authRegion = *rec.AuthorizedRegion
+		}
+		skipRegionRisk := isUnrestrictedRegion(authRegion, dealerChannelType)
+
+		// Risk rules: multi-region >= threshold (unless unrestricted), multi-device >= threshold.
 		hasRegion := containsString(rec.DistinctRegions, geo.Label)
 		if !hasRegion {
 			rec.DistinctRegions = append(rec.DistinctRegions, geo.Label)
@@ -119,7 +134,7 @@ func (s *Server) handleVerifyV2(w http.ResponseWriter, r *http.Request) {
 		if !hasDevice {
 			rec.DistinctDevices = append(rec.DistinctDevices, device)
 		}
-		if len(rec.DistinctRegions) >= cfg.RiskRegionThreshold {
+		if !skipRegionRisk && len(rec.DistinctRegions) >= cfg.RiskRegionThreshold {
 			riskReasons = append(riskReasons, "MULTI_REGION")
 			rec.RiskFlagged = true
 		}
@@ -241,6 +256,25 @@ func containsString(arr []string, s string) bool {
 		if a == s {
 			return true
 		}
+	}
+	return false
+}
+
+// isUnrestrictedRegion returns true when a channel has no territorial sales
+// restriction (headquarters direct-sales, empty authorized region, or global
+// tokens such as GLOBAL / ALL / CN / ALL / 全国 / 全域).
+func isUnrestrictedRegion(authorizedRegion, channelType string) bool {
+	if strings.EqualFold(strings.TrimSpace(channelType), "headquarters") {
+		return true
+	}
+	trimmed := strings.TrimSpace(authorizedRegion)
+	if trimmed == "" {
+		return true
+	}
+	upper := strings.ToUpper(trimmed)
+	switch upper {
+	case "GLOBAL", "ALL", "UNRESTRICTED", "CN / ALL", "CN/ALL", "*", "全国", "全域", "不限", "不限区域", "全球":
+		return true
 	}
 	return false
 }

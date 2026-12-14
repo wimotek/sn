@@ -76,19 +76,43 @@ type ProductBatch struct {
 // region this dealer may sell into; fulfillment resolves it by dealerId
 // instead of trusting a free-text value from the client.
 type Dealer struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	AuthorizedRegion string `json:"authorizedRegion"`
-	ChannelType      string `json:"channelType"`
-	ContractStatus   string `json:"contractStatus"`
-	OrgID            string `json:"orgId"`
-	OrgName          string `json:"orgName,omitempty"`
-	CreatedAt        string `json:"createdAt"`
+	ID                  string `json:"id"`
+	Name                string `json:"name"`
+	AuthorizedRegion    string `json:"authorizedRegion"`
+	ChannelType         string `json:"channelType"`
+	ContractStatus      string `json:"contractStatus"`
+	OrgID               string `json:"orgId"`
+	OrgName             string `json:"orgName,omitempty"`
+	ArchivedFromOrgID   string `json:"archivedFromOrgId,omitempty"`
+	ArchivedFromOrgName string `json:"archivedFromOrgName,omitempty"`
+	ArchivedAt          string `json:"archivedAt,omitempty"`
+	CreatedAt           string `json:"createdAt"`
 	// CodeCount is how many serial codes currently reference this dealer.
 	// The console shows it before suspension so operators know the blast
 	// radius of deactivating a channel.
 	CodeCount int  `json:"codeCount"`
 	CanManage bool `json:"canManage"`
+}
+
+type CleanupBatchSummary struct {
+	BatchID       string `json:"batchId"`
+	BatchNo       string `json:"batchNo"`
+	ProductName   string `json:"productName"`
+	Brand         string `json:"brand"`
+	EligibleCount int    `json:"eligibleCount"`
+	TotalCount    int    `json:"totalCount"`
+	OldestCreated string `json:"oldestCreated"`
+}
+
+type CleanupPreview struct {
+	OlderThanDays    int                   `json:"olderThanDays"`
+	CutoffISO        string                `json:"cutoffIso"`
+	EligibleCodes    int                   `json:"eligibleCodes"`
+	ProtectedCodes   int                   `json:"protectedCodes"`
+	EligibleBatches  []CleanupBatchSummary `json:"eligibleBatches"`
+	ArchivedOrgs     int                   `json:"archivedOrgs"`
+	ArchivedDealers  int                   `json:"archivedDealers"`
+	ArchivedSchemes  int                   `json:"archivedSchemes"`
 }
 
 // WarrantyPolicy is a versioned warranty master record. A code keeps both

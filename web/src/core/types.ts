@@ -109,12 +109,18 @@ export interface Dealer {
   name: string;
   authorizedRegion: string;
   channelType: string;
-  contractStatus: string;
+  contractStatus: string; // 'active' | 'suspended' | 'terminated' | 'archived'
   createdAt: string;
-  /** Owning organization id; empty means platform-shared legacy dealer. */
+  /** Owning organization id; empty only when archived into super-admin custody. */
   orgId?: string;
   /** Resolved organization display name (derived on read). */
   orgName?: string;
+  /** Original organization id when archived after organization closure. */
+  archivedFromOrgId?: string;
+  /** Snapshot of original organization name when archived. */
+  archivedFromOrgName?: string;
+  /** Timestamp when this dealer entered the super-admin archive vault. */
+  archivedAt?: string;
   /** How many serial codes currently reference this dealer (derived on read). */
   codeCount?: number;
   /** Caller-specific write permission on this dealer (derived on read). */
@@ -158,24 +164,25 @@ export interface SKU {
   codeRefs?: number;
 }
 
-/** An append-only entry in the code-format registry. Retired entries stay
- *  verifiable forever. Several active schemes may coexist: one global plus one
- *  per (organization, creator). `ownerOrgId` empty means global. `ownerUserId`
- *  empty means the scheme is shared by its whole organization (or global); set
- *  means it is private to its creator — other members of the organization never
- *  see it. Generation lets a caller pick from the schemes available to them.
- *  NOTE: scoping is by ORGANIZATION (company/team), a separate dimension from
- *  the quota tier (user group). */
+/** An append-only entry in the code-format registry. Retired & archived entries
+ *  stay verifiable forever. `archived` entries are held in super-admin custody
+ *  and never exposed to other organizations. */
 export interface CodeScheme {
   id: string;
   prefix: string;
   totalLength: number;
-  /** active: issues codes; disabled: admin-frozen, re-enableable; retired: terminal. */
-  status: 'active' | 'disabled' | 'retired';
-  /** Organization (company/team) scope; empty = global. Never a quota tier. */
+  /** active: issues codes; disabled: admin-frozen; retired: terminal; archived: super-admin vault. */
+  status: 'active' | 'disabled' | 'retired' | 'archived';
+  /** Organization (company/team) scope; empty = platform public (when not archived/personal). */
   ownerOrgId?: string;
   /** Creator-bound row: empty = org-public (or global), set = private to creator. */
   ownerUserId?: string;
+  /** Original organization id when archived after org closure. */
+  archivedFromOrgId?: string;
+  /** Original organization name snapshot when archived. */
+  archivedFromOrgName?: string;
+  /** Archive timestamp when placed in super-admin custody. */
+  archivedAt?: string;
   createdBy?: string;
   createdAt: string;
   updatedAt?: string;
@@ -186,18 +193,73 @@ export interface CodeScheme {
   canManage?: boolean;
 }
 
-/** An organization (company/team) — the code-scheme isolation boundary.
- *  Deliberately separate from a quota tier (UserGroup). Follows a GitHub-style
- *  model: any user without an org can create one and automatically becomes its
- *  owner/admin. */
+export type DomainVerifyStatus = 'unconfigured' | 'pending' | 'verified';
+
+export type PortalThemePreset =
+  | 'cobalt-trust'
+  | 'emerald-medical'
+  | 'obsidian-luxury'
+  | 'slate-industrial';
+
+export interface OrgPortalTemplate {
+  brandTitle: string;
+  tagline: string;
+  heroTitle: string;
+  heroSubtitle: string;
+  searchPlaceholder: string;
+  accentPreset: PortalThemePreset;
+  logoUrl?: string;
+  bannerNotice?: string;
+  supportEmail?: string;
+  supportPhone?: string;
+  officialWebsite?: string;
+  footerCopyright?: string;
+  showGuideSection: boolean;
+  showStandardsSection: boolean;
+  showFaqSection: boolean;
+  customFaq?: Array<{ q: string; a: string }>;
+}
+
+export interface OrgCustomPortal {
+  /** Gated strictly by Super Admin. */
+  enabled: boolean;
+  customDomain: string;
+  dnsRecordType: 'TXT' | 'CNAME';
+  dnsRecordHost: string;
+  dnsRecordValue: string;
+  cnameTarget: string;
+  domainStatus: DomainVerifyStatus;
+  verifiedAt: string | null;
+  lastCheckedAt: string | null;
+  lastCheckMessage?: string;
+  template: OrgPortalTemplate;
+}
+
+export interface PublicPortalContext {
+  isCustomPortal: boolean;
+  orgId: string;
+  orgName: string;
+  domain: string;
+  template: OrgPortalTemplate;
+}
+
+/** An organization (company/team) — the isolation boundary for dealers and org schemes.
+ *  Closing an organization archives it with a retention window instead of exposing its
+ *  assets to other tenants. */
 export interface Organization {
   id: string;
   name: string;
   description?: string;
+  status?: 'active' | 'archived';
+  archivedAt?: string;
+  archivedBy?: string;
+  purgeAfter?: string;
   createdBy?: string;
   createdByName?: string;
   createdAt?: string;
   memberCount?: number;
+  dealerCount?: number;
+  schemeCount?: number;
   /** Legacy compatibility flag (always false; membership is invite-only). */
   open?: boolean;
   /** True when the current caller created this organization. */
@@ -205,8 +267,30 @@ export interface Organization {
   /** Caller-specific write permission (API-derived): super admin for any org,
    *  an orgs:manage holder or creator for their own org. */
   canManage?: boolean;
-  /** Caller-specific delete permission (API-derived). */
+  /** Caller-specific delete/archive permission (API-derived). */
   canDelete?: boolean;
+  /** Organization custom domain & branded homepage portal configuration. */
+  customPortal?: OrgCustomPortal;
+}
+
+export interface CleanupBatchSummary {
+  batchId: string;
+  batchNo: string;
+  productName: string;
+  eligibleCount: number;
+  totalCount: number;
+}
+
+export interface CleanupPreview {
+  olderThanDays: number;
+  cutoffIso: string;
+  eligibleDraftCodes: number;
+  protectedCodes: number;
+  eligibleBatches: CleanupBatchSummary[];
+  archivedOrgsCount: number;
+  expiredArchivedOrgsCount: number;
+  archivedDealersCount: number;
+  archivedSchemesCount: number;
 }
 
 /** Public, token-gated preview shown on the registration form. */

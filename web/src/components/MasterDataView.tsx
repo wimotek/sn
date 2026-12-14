@@ -1,12 +1,13 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Boxes, CirclePause, CirclePlay, Download, History, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
-import { canDeleteDealer, canDeletePolicy } from '../core/masterDataRules';
+import { canDeleteDealer, canDeletePolicy, isUnrestrictedRegion } from '../core/masterDataRules';
 import type { Dealer, Language, MasterDataChange, Organization, UserAccount, WarrantyPolicy } from '../core/types';
 import { apiFetch, ApiError, downloadBlob } from '../lib/api';
+import { ArchiveVaultView } from './ArchiveVaultView';
 import { SkusView } from './SkusView';
 import { useToast } from './ToastProvider';
 
-type Tab = 'dealers' | 'policies' | 'skus' | 'changes';
+type Tab = 'dealers' | 'policies' | 'skus' | 'changes' | 'archive';
 
 const CHANNEL_OPTIONS = [
   { value: 'headquarters', zh: '总部 / 直营', en: 'Headquarters / Direct', ja: '本社・直営' },
@@ -455,6 +456,10 @@ export function MasterDataView({
   const [dealerOrgId, setDealerOrgId] = useState('');
   const [dealerSubmitting, setDealerSubmitting] = useState(false);
 
+  const activeOrgs = orgs.filter((o) => o.status !== 'archived');
+  const activeDealers = dealers.filter((d) => d.contractStatus !== 'archived');
+  const archivedDealers = dealers.filter((d) => d.contractStatus === 'archived');
+
   // Drill-down from the Dashboard four-layer model: the SKU tab is selected
   // on mount; clear the focus so later re-mounts don't stick to it.
   useEffect(() => {
@@ -484,7 +489,14 @@ export function MasterDataView({
       if (isSuperAdmin) {
         try {
           const oRes = await apiFetch<{ organizations: Organization[] }>('/api/organizations');
-          setOrgs(oRes.organizations ?? []);
+          const fetchedOrgs = oRes.organizations ?? [];
+          setOrgs(fetchedOrgs);
+          const firstActive = fetchedOrgs.find((o) => o.status !== 'archived');
+          setDealerOrgId((prev) =>
+            prev && fetchedOrgs.some((o) => o.id === prev && o.status !== 'archived')
+              ? prev
+              : (firstActive?.id ?? '')
+          );
         } catch {
           setOrgs([]);
         }
@@ -566,6 +578,15 @@ export function MasterDataView({
       toast.error(c.nameRequired);
       return;
     }
+    const targetOrgId = dealerOrgId || activeOrgs[0]?.id || '';
+    if (isSuperAdmin && !targetOrgId) {
+      toast.error(
+        lang === 'zh-CN'
+          ? '请先选择一个活跃组织（经销商按组织严格隔离，不支持无归属共享渠道）'
+          : 'Select an active organization first (dealers are strictly tenant-scoped)'
+      );
+      return;
+    }
     setDealerSubmitting(true);
     try {
       await apiFetch('/api/reference/dealers', {
@@ -574,12 +595,11 @@ export function MasterDataView({
           name,
           authorizedRegion: dealerRegion.trim(),
           channelType: dealerChannel,
-          ...(isSuperAdmin && dealerOrgId ? { orgId: dealerOrgId } : {}),
+          ...(isSuperAdmin ? { orgId: targetOrgId } : {}),
         },
       });
       toast.success(c.dealerCreated);
       setDealerName('');
-      setDealerOrgId('');
       setShowDealerForm(false);
       await load();
     } catch (err) {
@@ -767,13 +787,32 @@ export function MasterDataView({
       </header>
 
       {/* Tabs */}
-      <div className="flex gap-1 border-b border-slate-200 dark:border-slate-800">
+      <div className="flex flex-wrap gap-1 border-b border-slate-200 dark:border-slate-800">
         {(
           [
-            { key: 'dealers' as Tab, label: `${c.dealers} (${dealers.length})` },
+            { key: 'dealers' as Tab, label: `${c.dealers} (${activeDealers.length})` },
             { key: 'policies' as Tab, label: `${c.policies} (${policies.length})` },
             { key: 'skus' as Tab, label: c.skus },
             { key: 'changes' as Tab, label: c.changes },
+            ...(isSuperAdmin
+              ? [
+                  {
+                    key: 'archive' as Tab,
+                    label:
+                      lang === 'zh-CN'
+                        ? archivedDealers.length > 0
+                          ? `归档托管与清理 (${archivedDealers.length})`
+                          : '归档托管与清理'
+                        : lang === 'ja-JP'
+                          ? archivedDealers.length > 0
+                            ? `アーカイブ保管 (${archivedDealers.length})`
+                            : 'アーカイブ保管'
+                          : archivedDealers.length > 0
+                            ? `Archive & Cleanup (${archivedDealers.length})`
+                            : 'Archive & Cleanup',
+                  },
+                ]
+              : []),
           ]
         ).map((item) => (
           <button
@@ -818,7 +857,7 @@ export function MasterDataView({
                 type="text"
                 value={dealerName}
                 onChange={(e) => setDealerName(e.target.value)}
-                placeholder={lang === 'zh-CN' ? '例如：华东区总代理' : 'e.g. East China Distributor'}
+                placeholder={lang === 'zh-CN' ? '例如：华东区总代理 / 总部直营' : 'e.g. East China Distributor'}
                 className={inputClass}
                 required
               />
@@ -826,13 +865,28 @@ export function MasterDataView({
             <div>
               <label className={labelClass} htmlFor="dealer-region">
                 {c.region}
+                <span className="ml-1 font-normal text-slate-400">
+                  {dealerChannel === 'headquarters'
+                    ? lang === 'zh-CN'
+                      ? '（可留空 = 全域）'
+                      : ' (optional = global)'
+                    : lang === 'zh-CN'
+                      ? '（选填）'
+                      : ' (optional)'}
+                </span>
               </label>
               <input
                 id="dealer-region"
                 type="text"
                 value={dealerRegion}
                 onChange={(e) => setDealerRegion(e.target.value)}
-                placeholder="CN / Shanghai"
+                placeholder={
+                  dealerChannel === 'headquarters'
+                    ? lang === 'zh-CN'
+                      ? '留空表示全域（不限区域），或填 GLOBAL / CN / ALL'
+                      : 'Leave blank for global/all regions, or GLOBAL'
+                    : 'CN / Shanghai'
+                }
                 className={inputClass}
               />
             </div>
@@ -843,7 +897,15 @@ export function MasterDataView({
               <select
                 id="dealer-channel"
                 value={dealerChannel}
-                onChange={(e) => setDealerChannel(e.target.value)}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setDealerChannel(next);
+                  if (next === 'headquarters' && dealerRegion === 'CN / Shanghai') {
+                    setDealerRegion('');
+                  } else if (next !== 'headquarters' && !dealerRegion) {
+                    setDealerRegion('CN / Shanghai');
+                  }
+                }}
                 className={inputClass}
               >
                 {CHANNEL_OPTIONS.map((o) => (
@@ -856,24 +918,36 @@ export function MasterDataView({
             {isSuperAdmin && (
               <div>
                 <label className={labelClass} htmlFor="dealer-org">
-                  {lang === 'zh-CN' ? '所属组织' : 'Organization'}
+                  {lang === 'zh-CN' ? '所属组织（必选）' : 'Organization (required)'}
                 </label>
                 <select
                   id="dealer-org"
                   value={dealerOrgId}
                   onChange={(e) => setDealerOrgId(e.target.value)}
                   className={inputClass}
+                  required
                 >
-                  <option value="">{lang === 'zh-CN' ? '平台共享渠道' : 'Platform shared'}</option>
-                  {orgs.map((o) => (
-                    <option key={o.id} value={o.id}>{o.name}</option>
-                  ))}
+                  {activeOrgs.length === 0 ? (
+                    <option value="">
+                      {lang === 'zh-CN' ? '请先在「组织与用户」创建组织' : 'Create an organization first'}
+                    </option>
+                  ) : (
+                    activeOrgs.map((o) => (
+                      <option key={o.id} value={o.id}>{o.name}</option>
+                    ))
+                  )}
                 </select>
               </div>
             )}
           </div>
           <div className="mt-3 flex items-center justify-between gap-3">
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">{c.dealerHint}</p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              {dealerChannel === 'headquarters'
+                ? lang === 'zh-CN'
+                  ? '总部 / 直营渠道留空或填 GLOBAL 时表示全域不限销售区域，风控自动跳过跨区串货告警（仍保留多设备防伪风控）。'
+                  : 'Headquarters/direct channels with blank or GLOBAL region are unrestricted and skip cross-region diversion alerts.'
+                : c.dealerHint}
+            </p>
             <div className="flex shrink-0 gap-2">
               <button
                 type="button"
@@ -884,7 +958,7 @@ export function MasterDataView({
               </button>
               <button
                 type="submit"
-                disabled={dealerSubmitting}
+                disabled={dealerSubmitting || (isSuperAdmin && activeOrgs.length === 0)}
                 className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
               >
                 {dealerSubmitting ? c.saving : c.create}
@@ -1009,6 +1083,13 @@ export function MasterDataView({
       {/* Tables */}
       {tab === 'skus' ? (
         <SkusView lang={lang} canManage={canManagePolicies} onOpenHistory={openHistory} />
+      ) : tab === 'archive' && isSuperAdmin ? (
+        <ArchiveVaultView
+          lang={lang}
+          archivedDealers={archivedDealers}
+          activeOrgs={activeOrgs}
+          onChanged={load}
+        />
       ) : (
       <div className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
         {loading ? (
@@ -1030,15 +1111,16 @@ export function MasterDataView({
                 </tr>
               </thead>
               <tbody>
-                {dealers.length === 0 && (
+                {activeDealers.length === 0 && (
                   <tr>
                     <td colSpan={isSuperAdmin ? 7 : 6} className="px-5 py-10 text-center text-slate-500 dark:text-slate-400">
                       {c.empty}
                     </td>
                   </tr>
                 )}
-                {dealers.map((d) => {
+                {activeDealers.map((d) => {
                   const canEditRow = d.canManage !== undefined ? d.canManage : canManageDealers;
+                  const unrestricted = isUnrestrictedRegion(d.authorizedRegion, d.channelType);
                   return (
                     <tr
                       key={d.id}
@@ -1053,10 +1135,20 @@ export function MasterDataView({
                       </td>
                       {isSuperAdmin && (
                         <td className="px-3 py-3 text-slate-600 dark:text-slate-300">
-                          {d.orgName || (lang === 'zh-CN' ? '平台共享' : 'Platform')}
+                          {d.orgName || d.orgId || '—'}
                         </td>
                       )}
-                      <td className="px-3 py-3 text-slate-600 dark:text-slate-300">{d.authorizedRegion || '-'}</td>
+                      <td className="px-3 py-3 text-slate-600 dark:text-slate-300">
+                        {d.authorizedRegion ? (
+                          <span>{d.authorizedRegion}</span>
+                        ) : unrestricted ? (
+                          <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:bg-sky-950/50 dark:text-sky-300">
+                            {lang === 'zh-CN' ? '全域（不限区域）' : 'Global / Unrestricted'}
+                          </span>
+                        ) : (
+                          '-'
+                        )}
+                      </td>
                       <td className="px-3 py-3 text-slate-600 dark:text-slate-300">
                         {optionLabel(CHANNEL_OPTIONS, d.channelType, lang)}
                       </td>

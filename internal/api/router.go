@@ -171,12 +171,14 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("GET /api/code-schemes", s.chainPerm("codes:read", s.handleGetCodeSchemes))
 	mux.HandleFunc("POST /api/code-schemes", s.chainPerm("schemes:write", s.handleCreateCodeScheme))
 	mux.HandleFunc("PATCH /api/code-schemes/{id}", s.chainPerm("schemes:write", s.handlePatchCodeScheme))
+	mux.HandleFunc("POST /api/code-schemes/{id}/reassign", s.requireAuth(s.handleReassignCodeScheme))
 	mux.HandleFunc("DELETE /api/code-schemes/{id}", s.chainPerm("schemes:write", s.handleDeleteCodeScheme))
 	mux.HandleFunc("GET /api/code-aliases", s.chainPerm("codes:read", s.handleListAliases))
 	mux.HandleFunc("POST /api/code-aliases/import", s.chainPerm("codes:import", s.handleImportAliases))
 	mux.HandleFunc("DELETE /api/code-aliases/{alias}", s.chainPerm("codes:manage", s.handleDeleteAlias))
 	mux.HandleFunc("POST /api/reference/dealers", s.chainAnyPerm([]string{"codes:manage", "orgs:manage"}, s.handleCreateDealer))
 	mux.HandleFunc("PATCH /api/reference/dealers/{id}", s.chainAnyPerm([]string{"codes:manage", "orgs:manage"}, s.handleUpdateDealer))
+	mux.HandleFunc("POST /api/reference/dealers/{id}/reassign", s.requireAuth(s.handleReassignDealer))
 	mux.HandleFunc("DELETE /api/reference/dealers/{id}", s.chainAnyPerm([]string{"codes:manage", "orgs:manage"}, s.handleDeleteDealer))
 	mux.HandleFunc("GET /api/reference/warranty-policies", s.chainPerm("codes:read", s.handleListPolicies))
 	mux.HandleFunc("GET /api/reference/changes", s.chainPerm("codes:read", s.handleListMasterDataChanges))
@@ -221,6 +223,12 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/organizations", s.requireAuth(s.handleCreateOrganization))
 	mux.HandleFunc("PATCH /api/organizations/{id}", s.orgManageOnly(s.handleUpdateOrganization))
 	mux.HandleFunc("DELETE /api/organizations/{id}", s.orgManageOnly(s.handleDeleteOrganization))
+	mux.HandleFunc("POST /api/organizations/{id}/transfer-owner", s.orgManageOnly(s.handleTransferOrgOwner))
+	mux.HandleFunc("POST /api/organizations/{id}/restore", s.requireAuth(s.handleRestoreOrganization))
+	mux.HandleFunc("DELETE /api/organizations/{id}/purge", s.requireAuth(s.handlePurgeOrganization))
+	// Super-admin safe draft code cleanup & archive vault summary
+	mux.HandleFunc("GET /api/admin/cleanup/preview", s.requireAuth(s.handleCleanupPreview))
+	mux.HandleFunc("POST /api/admin/cleanup/draft-codes", s.requireAuth(s.handleCleanupDraftCodes))
 	// Invite-only membership: create/list/revoke invitations for one org. The
 	// preview endpoint is public but token-gated, so orgs stay unenumerable.
 	mux.HandleFunc("POST /api/organizations/{id}/invitations", s.orgManageOnly(s.handleCreateInvitation))

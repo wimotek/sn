@@ -42,32 +42,46 @@ func buildProductLink(issuer, gtin, skuCode, serial string) string {
 func (s *Server) handleListDealers(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	dealers := []Dealer{}
 	err := s.withStore(func(db *sql.DB) error {
-		// The correlated subquery keeps the console honest: operators see how
-		// many codes a channel already carries before they suspend it.
-		rows, err := db.Query(`SELECT d.id, d.name, d.authorized_region, d.channel_type, d.contract_status, COALESCE(d.org_id,''), d.created_at,
+		// Use LEFT JOIN instead of calling s.orgName / s.canManageDealer inside
+		// rows.Next(): SQLite runs with SetMaxOpenConns(1), so issuing a nested
+		// QueryRow while rows is still open permanently deadlocks the connection.
+		rows, err := db.Query(`SELECT d.id, d.name, d.authorized_region, d.channel_type, d.contract_status,
+			COALESCE(d.org_id,''), COALESCE(o.name,''),
+			COALESCE(d.archived_from_org_id,''), COALESCE(NULLIF(d.archived_from_org_name,''), ao.name, ''),
+			COALESCE(d.archived_at,''), d.created_at,
 			(SELECT COUNT(*) FROM serial_codes sc WHERE sc.dealer_id = d.id)
-			FROM dealers d ORDER BY d.name`)
+			FROM dealers d
+			LEFT JOIN organizations o ON o.id = d.org_id
+			LEFT JOIN organizations ao ON ao.id = d.archived_from_org_id
+			ORDER BY d.name`)
 		if err != nil {
 			return err
 		}
-		defer rows.Close()
 		for rows.Next() {
 			var d Dealer
-			if err := rows.Scan(&d.ID, &d.Name, &d.AuthorizedRegion, &d.ChannelType, &d.ContractStatus, &d.OrgID, &d.CreatedAt, &d.CodeCount); err == nil {
-				if !s.canSeeDealer(u, d.OrgID) {
+			if err := rows.Scan(
+				&d.ID, &d.Name, &d.AuthorizedRegion, &d.ChannelType, &d.ContractStatus,
+				&d.OrgID, &d.OrgName, &d.ArchivedFromOrgID, &d.ArchivedFromOrgName, &d.ArchivedAt,
+				&d.CreatedAt, &d.CodeCount,
+			); err == nil {
+				if !s.canSeeDealer(u, d.OrgID, d.ContractStatus) {
 					continue
 				}
-				d.OrgName = s.orgName(d.OrgID)
-				d.CanManage = s.canManageDealer(u, d.OrgID)
 				dealers = append(dealers, d)
 			}
 		}
-		return rows.Err()
+		err = rows.Err()
+		_ = rows.Close()
+		return err
 	})
 	if err != nil {
 		log.Printf("[sn] failed to load dealers: %v", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to load dealers"})
 		return
+	}
+	// Compute CanManage strictly AFTER rows are closed so SQLite never deadlocks.
+	for i := range dealers {
+		dealers[i].CanManage = s.canManageDealer(u, dealers[i].OrgID, dealers[i].ContractStatus)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"dealers": dealers})
 }
@@ -105,13 +119,17 @@ func (s *Server) handleCreateDealer(w http.ResponseWriter, r *http.Request, u *A
 	orgID := ""
 	if u.isPlatformSuper() {
 		orgID = strings.TrimSpace(req.OrgID)
-		if orgID != "" && !s.orgExists(orgID) {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown orgId"})
+		if orgID == "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Please select an active organization for this dealer (shared platform dealers are not permitted)"})
+			return
+		}
+		if !s.activeOrgExists(orgID) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Target organization does not exist or is archived"})
 			return
 		}
 	} else {
-		if u.OrgID == "" {
-			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Create or join an organization before managing dealers"})
+		if u.OrgID == "" || !s.activeOrgExists(u.OrgID) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "Create or join an active organization before managing dealers"})
 			return
 		}
 		orgID = u.OrgID
@@ -125,7 +143,7 @@ func (s *Server) handleCreateDealer(w http.ResponseWriter, r *http.Request, u *A
 	duplicate := false
 	err := s.withStore(func(db *sql.DB) error {
 		var existing string
-		err := db.QueryRow(`SELECT id FROM dealers WHERE COALESCE(org_id,'') = ? AND LOWER(name) = LOWER(?)`, orgID, name).Scan(&existing)
+		err := db.QueryRow(`SELECT id FROM dealers WHERE COALESCE(org_id,'') = ? AND contract_status <> 'archived' AND LOWER(name) = LOWER(?)`, orgID, name).Scan(&existing)
 		if err == nil {
 			duplicate = true
 			return nil
@@ -134,7 +152,7 @@ func (s *Server) handleCreateDealer(w http.ResponseWriter, r *http.Request, u *A
 			return err
 		}
 		_, err = db.ExecContext(r.Context(),
-			`INSERT INTO dealers (id, name, authorized_region, channel_type, contract_status, org_id, created_at) VALUES (?,?,?,?,?,?,?)`,
+			`INSERT INTO dealers (id, name, authorized_region, channel_type, contract_status, org_id, archived_from_org_id, archived_from_org_name, archived_at, created_at) VALUES (?,?,?,?,?,?,'','','',?)`,
 			dealer.ID, dealer.Name, dealer.AuthorizedRegion, dealer.ChannelType, dealer.ContractStatus, dealer.OrgID, dealer.CreatedAt)
 		return err
 	})
@@ -164,10 +182,10 @@ func (s *Server) handleCreateDealer(w http.ResponseWriter, r *http.Request, u *A
 func (s *Server) handleUpdateDealer(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
 	id := r.PathValue("id")
 	var req struct {
-		Name             string `json:"name"`
-		AuthorizedRegion string `json:"authorizedRegion"`
-		ChannelType      string `json:"channelType"`
-		ContractStatus   string `json:"contractStatus"`
+		Name             string  `json:"name"`
+		AuthorizedRegion *string `json:"authorizedRegion"`
+		ChannelType      string  `json:"channelType"`
+		ContractStatus   string  `json:"contractStatus"`
 	}
 	if decodeJSON(r, &req) != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
@@ -179,6 +197,7 @@ func (s *Server) handleUpdateDealer(w http.ResponseWriter, r *http.Request, u *A
 	var before Dealer
 	notFound := false
 	forbidden := false
+	archivedBlocked := false
 	err := s.withStore(func(db *sql.DB) error {
 		err := db.QueryRow(`SELECT name, authorized_region, channel_type, contract_status, COALESCE(org_id,''), created_at FROM dealers WHERE id = ?`, id).
 			Scan(&dealer.Name, &dealer.AuthorizedRegion, &dealer.ChannelType, &dealer.ContractStatus, &dealer.OrgID, &dealer.CreatedAt)
@@ -189,8 +208,12 @@ func (s *Server) handleUpdateDealer(w http.ResponseWriter, r *http.Request, u *A
 		if err != nil {
 			return err
 		}
-		if !s.canManageDealer(u, dealer.OrgID) {
+		if !s.canManageDealer(u, dealer.OrgID, dealer.ContractStatus) {
 			forbidden = true
+			return nil
+		}
+		if dealer.ContractStatus == "archived" {
+			archivedBlocked = true
 			return nil
 		}
 		before = dealer // snapshot for the change log
@@ -200,7 +223,8 @@ func (s *Server) handleUpdateDealer(w http.ResponseWriter, r *http.Request, u *A
 			}
 			dealer.Name = v
 		}
-		if v := strings.TrimSpace(req.AuthorizedRegion); v != "" {
+		if req.AuthorizedRegion != nil {
+			v := strings.TrimSpace(*req.AuthorizedRegion)
 			if len([]rune(v)) > 128 {
 				return errBadRequest
 			}
@@ -240,6 +264,10 @@ func (s *Server) handleUpdateDealer(w http.ResponseWriter, r *http.Request, u *A
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You can only manage dealers belonging to your own organization"})
 		return
 	}
+	if archivedBlocked {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Archived dealers must be reassigned to an active organization before editing or reactivating"})
+		return
+	}
 	dealer.OrgName = s.orgName(dealer.OrgID)
 	dealer.CanManage = true
 	_ = s.withStore(func(db *sql.DB) error {
@@ -265,6 +293,96 @@ func (s *Server) handleUpdateDealer(w http.ResponseWriter, r *http.Request, u *A
 	writeJSON(w, http.StatusOK, map[string]any{"dealer": dealer})
 }
 
+// handleReassignDealer lets a super admin reassign an archived (or custody)
+// dealer to another active organization and reactivate it.
+func (s *Server) handleReassignDealer(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	if !u.isPlatformSuper() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin may reassign archived dealers"})
+		return
+	}
+	id := r.PathValue("id")
+	var req struct {
+		OrgID          string `json:"orgId"`
+		ContractStatus string `json:"contractStatus"`
+	}
+	if decodeJSON(r, &req) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	targetOrgID := strings.TrimSpace(req.OrgID)
+	if targetOrgID == "" || !s.activeOrgExists(targetOrgID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Please select an active target organization"})
+		return
+	}
+	nextStatus := strings.ToLower(strings.TrimSpace(req.ContractStatus))
+	if nextStatus == "" {
+		nextStatus = "active"
+	}
+	if nextStatus != "active" && nextStatus != "suspended" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "contractStatus must be active or suspended"})
+		return
+	}
+
+	var dealer Dealer
+	dealer.ID = id
+	var before Dealer
+	notFound, duplicate := false, false
+	err := s.withStore(func(db *sql.DB) error {
+		err := db.QueryRow(`SELECT name, authorized_region, channel_type, contract_status, COALESCE(org_id,''), COALESCE(archived_from_org_id,''), COALESCE(archived_from_org_name,''), created_at FROM dealers WHERE id = ?`, id).
+			Scan(&dealer.Name, &dealer.AuthorizedRegion, &dealer.ChannelType, &dealer.ContractStatus, &dealer.OrgID, &dealer.ArchivedFromOrgID, &dealer.ArchivedFromOrgName, &dealer.CreatedAt)
+		if err == sql.ErrNoRows {
+			notFound = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var dupID string
+		err = db.QueryRow(`SELECT id FROM dealers WHERE COALESCE(org_id,'') = ? AND contract_status <> 'archived' AND LOWER(name) = LOWER(?) AND id <> ?`, targetOrgID, dealer.Name, id).Scan(&dupID)
+		if err == nil {
+			duplicate = true
+			return nil
+		}
+		if err != sql.ErrNoRows {
+			return err
+		}
+		before = dealer
+		dealer.OrgID = targetOrgID
+		dealer.ContractStatus = nextStatus
+		dealer.ArchivedFromOrgID = ""
+		dealer.ArchivedFromOrgName = ""
+		dealer.ArchivedAt = ""
+		_, err = db.ExecContext(r.Context(),
+			`UPDATE dealers SET org_id=?, contract_status=?, archived_from_org_id='', archived_from_org_name='', archived_at='' WHERE id=?`,
+			dealer.OrgID, dealer.ContractStatus, id)
+		return err
+	})
+	if err != nil {
+		log.Printf("[sn] failed to reassign dealer %s: %v", id, err)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to reassign dealer"})
+		return
+	}
+	if notFound {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Dealer not found"})
+		return
+	}
+	if duplicate {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Target organization already has a dealer with the same name"})
+		return
+	}
+	dealer.OrgName = s.orgName(dealer.OrgID)
+	dealer.CanManage = true
+	_ = s.withStore(func(db *sql.DB) error {
+		return db.QueryRow(`SELECT COUNT(*) FROM serial_codes WHERE dealer_id = ?`, id).Scan(&dealer.CodeCount)
+	})
+	s.writeAudit(r, u, "dealers.reassign", id, "success", fmt.Sprintf("Reassigned dealer %s -> org %s (%s)", dealer.Name, dealer.OrgName, dealer.ContractStatus))
+	s.recordMasterChange(r, u, masterChange(masterEntityDealer, id, dealer.Name, 0, "reactivate",
+		FieldChange{Field: "orgId", From: before.OrgID, To: dealer.OrgID},
+		FieldChange{Field: "contractStatus", From: before.ContractStatus, To: dealer.ContractStatus},
+	))
+	writeJSON(w, http.StatusOK, map[string]any{"dealer": dealer})
+}
+
 // handleDeleteDealer removes an unused dealer record. Any dealer referenced by
 // at least one serial code cannot be deleted (suspend or terminate instead).
 func (s *Server) handleDeleteDealer(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
@@ -283,7 +401,7 @@ func (s *Server) handleDeleteDealer(w http.ResponseWriter, r *http.Request, u *A
 		if e != nil {
 			return e
 		}
-		if !s.canManageDealer(u, dealer.OrgID) {
+		if !s.canManageDealer(u, dealer.OrgID, dealer.ContractStatus) {
 			forbidden = true
 			return nil
 		}

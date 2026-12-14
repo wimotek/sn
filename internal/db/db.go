@@ -180,6 +180,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 			channel_type VARCHAR(32) NOT NULL DEFAULT 'distributor',
 			contract_status VARCHAR(32) NOT NULL DEFAULT 'active',
 			org_id VARCHAR(64) NOT NULL DEFAULT '',
+			archived_from_org_id VARCHAR(64) NOT NULL DEFAULT '',
+			archived_from_org_name VARCHAR(128) NOT NULL DEFAULT '',
+			archived_at VARCHAR(64) NOT NULL DEFAULT '',
 			created_at VARCHAR(64) NOT NULL
 		)`,
 		`CREATE TABLE IF NOT EXISTS warranty_policies (
@@ -376,7 +379,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 			description VARCHAR(255) NOT NULL DEFAULT '',
 			created_by VARCHAR(64) NOT NULL DEFAULT '',
 			created_at VARCHAR(64) NOT NULL,
-			open INT NOT NULL DEFAULT 0
+			open INT NOT NULL DEFAULT 0,
+			status VARCHAR(16) NOT NULL DEFAULT 'active',
+			archived_at VARCHAR(64) NOT NULL DEFAULT '',
+			archived_by VARCHAR(64) NOT NULL DEFAULT '',
+			purge_after VARCHAR(64) NOT NULL DEFAULT ''
 		)`,
 		// Organization invitations are the ONLY way for a non-default org to
 		// gain a self-service member. The raw token is never stored — only its
@@ -724,10 +731,20 @@ func (s *Store) migrateLegacySerialCodeColumns(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Ensure dealer org isolation column and legacy webhook created_at exist
+	// Ensure dealer org isolation + archive custody columns and legacy webhook created_at exist
 	if err := s.ensureColumns(ctx, "dealers", []migrationColumn{
 		{name: "org_id", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
+		{name: "archived_from_org_id", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
+		{name: "archived_from_org_name", definition: "VARCHAR(128) NOT NULL DEFAULT ''"},
+		{name: "archived_at", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
 	}); err != nil {
+		return err
+	}
+	// Legacy unowned ("platform shared") dealers must not be exposed across tenants.
+	// Move them into super-admin archived custody so super admins can reassign them.
+	if _, err := s.DB.ExecContext(ctx,
+		`UPDATE dealers SET contract_status = 'archived', archived_at = COALESCE(NULLIF(archived_at,''), ?) WHERE COALESCE(org_id,'') = '' AND contract_status <> 'archived'`,
+		time.Now().UTC().Format(time.RFC3339)); err != nil {
 		return err
 	}
 	if err := s.ensureColumns(ctx, "webhooks", []migrationColumn{
@@ -815,10 +832,17 @@ func (s *Store) migrateOrganizationsSchema(ctx context.Context) error {
 	if err := s.ensureColumns(ctx, "organizations", []migrationColumn{
 		{name: "open", definition: "INT NOT NULL DEFAULT 0"},
 		{name: "created_by", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
+		{name: "status", definition: "VARCHAR(16) NOT NULL DEFAULT 'active'"},
+		{name: "archived_at", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
+		{name: "archived_by", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
+		{name: "purge_after", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
 	}); err != nil {
 		return err
 	}
 	if _, err := s.DB.ExecContext(ctx, `UPDATE organizations SET open = 0 WHERE open <> 0`); err != nil {
+		return err
+	}
+	if _, err := s.DB.ExecContext(ctx, `UPDATE organizations SET status = 'active' WHERE COALESCE(status,'') = ''`); err != nil {
 		return err
 	}
 	return nil

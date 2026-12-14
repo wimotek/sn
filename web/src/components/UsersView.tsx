@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Building2, KeyRound, Layers, Lock, Plus, Shield, Trash2, Unlink, Unlock, UserCheck, X } from 'lucide-react';
+import { Building2, Globe, KeyRound, Layers, Lock, Plus, Shield, Trash2, Unlink, Unlock, UserCheck, X } from 'lucide-react';
 import { ROLE_PERMISSIONS, type Language, type Organization, type OrganizationInvitation, type Permission, type RoleName, type UserAccount, type UserGroup } from '../core/types';
 import { useT } from '../i18n/translations';
 import { apiFetch, setAuthToken } from '../lib/api';
@@ -44,11 +44,13 @@ export function UsersView({
   currentUser,
   onRegistrationToggle,
   onUserUpdated,
+  onOpenOrgPortal,
 }: {
   lang: Language;
   currentUser: UserAccount;
   onRegistrationToggle: (val: boolean) => void;
   onUserUpdated?: (user: UserAccount) => void;
+  onOpenOrgPortal?: (orgId: string) => void;
 }) {
   const t = useT(lang);
   const toast = useToast();
@@ -67,7 +69,7 @@ export function UsersView({
   const canCreateOrg = isSuperAdmin || !currentUser.orgId;
   const canAcceptInvite = !isSuperAdmin && !currentUser.orgId;
 
-  const manageableOrgs = orgs.filter((o) => o.canManage === true);
+  const manageableOrgs = orgs.filter((o) => o.canManage === true && o.status !== 'archived');
   const canAssignOrg = isSuperAdmin;
   const availableRoles: RoleName[] = isSuperAdmin
     ? ['super_admin', 'operator', 'auditor', 'viewer']
@@ -105,6 +107,7 @@ export function UsersView({
     canReadUsers ? 'users' : 'orgs'
   );
   const [confirmDeleteOrgId, setConfirmDeleteOrgId] = useState<string | null>(null);
+  const [confirmPurgeOrgId, setConfirmPurgeOrgId] = useState<string | null>(null);
 
   // Organization management form
   const [orgName, setOrgName] = useState('');
@@ -388,10 +391,14 @@ export function UsersView({
   const handleDeleteOrganization = async (o: Organization) => {
     setOrgBusy(true);
     try {
-      const res = await apiFetch<{ ok: boolean; token?: string; user?: UserAccount }>(
-        `/api/organizations/${encodeURIComponent(o.id)}`,
-        { method: 'DELETE' }
-      );
+      const res = await apiFetch<{
+        ok: boolean;
+        archivedDealers?: number;
+        archivedSchemes?: number;
+        purgeAfter?: string;
+        token?: string;
+        user?: UserAccount;
+      }>(`/api/organizations/${encodeURIComponent(o.id)}`, { method: 'DELETE' });
       setConfirmDeleteOrgId(null);
       if (res.token) setAuthToken(res.token);
       if (res.user) onUserUpdated?.(res.user);
@@ -400,7 +407,88 @@ export function UsersView({
         setCreatedInviteUrl('');
         setInvites([]);
       }
-      toast.success(lang === 'zh-CN' ? '组织已删除（成员已恢复为个人账号，已发码的旧码制已自动归档以保障查验）' : 'Organization deleted (members detached; used schemes archived)');
+      toast.success(
+        lang === 'zh-CN'
+          ? `组织「${o.name}」已归档（关联经销商与私有码制已移入超管归档托管池，对其他组织不可见，冷却保留 30 天）`
+          : `Organization "${o.name}" archived (dealers & private schemes moved to super-admin custody for 30-day retention)`
+      );
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setOrgBusy(false);
+    }
+  };
+
+  const handleRestoreOrganization = async (o: Organization) => {
+    setOrgBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        restoredDealers?: number;
+        restoredSchemes?: number;
+      }>(`/api/organizations/${encodeURIComponent(o.id)}/restore`, {
+        method: 'POST',
+        body: { restoreAssets: true },
+      });
+      toast.success(
+        lang === 'zh-CN'
+          ? `组织「${o.name}」已恢复（同步恢复 ${res.restoredDealers ?? 0} 个经销商、${res.restoredSchemes ?? 0} 条码制）`
+          : `Restored "${o.name}" (${res.restoredDealers ?? 0} dealers, ${res.restoredSchemes ?? 0} schemes)`
+      );
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setOrgBusy(false);
+    }
+  };
+
+  const handlePurgeOrganization = async (o: Organization) => {
+    setOrgBusy(true);
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        purgedDealers?: number;
+        retainedDealers?: number;
+        purgedSchemes?: number;
+        retainedSchemes?: number;
+      }>(`/api/organizations/${encodeURIComponent(o.id)}/purge`, {
+        method: 'DELETE',
+        body: { force: true },
+      });
+      setConfirmPurgeOrgId(null);
+      toast.success(
+        lang === 'zh-CN'
+          ? `已彻底清理组织「${o.name}」（清除 ${res.purgedDealers ?? 0} 个空经销商、${res.purgedSchemes ?? 0} 条空码制；已绑定历史码的资产保留在托管池保障验真）`
+          : `Purged "${o.name}" (removed ${res.purgedDealers ?? 0} empty dealers, ${res.purgedSchemes ?? 0} unused schemes; referenced history preserved)`
+      );
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setOrgBusy(false);
+    }
+  };
+
+  const handleToggleOrgPortalAccess = async (o: Organization) => {
+    if (!isSuperAdmin || o.status === 'archived') return;
+    const nextEnabled = !o.customPortal?.enabled;
+    setOrgBusy(true);
+    try {
+      await apiFetch(`/api/organizations/${encodeURIComponent(o.id)}/portal-access`, {
+        method: 'PATCH',
+        body: { enabled: nextEnabled },
+      });
+      toast.success(
+        nextEnabled
+          ? lang === 'zh-CN'
+            ? `已为「${o.name}」开通专属域名与首页权限`
+            : `Enabled custom portal for ${o.name}`
+          : lang === 'zh-CN'
+            ? `已关闭「${o.name}」的专属域名权限`
+            : `Disabled custom portal for ${o.name}`
+      );
       await load();
     } catch (err: any) {
       toast.error(err.message);
@@ -886,9 +974,10 @@ export function UsersView({
             <thead>
               <tr className="border-b border-slate-100 text-slate-500 dark:border-slate-800 dark:text-slate-400">
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '组织' : 'Organization'}</th>
-                <th className="py-2 font-medium">{lang === 'zh-CN' ? '描述' : 'Description'}</th>
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '状态 / 留存期' : 'Status / Retention'}</th>
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '创建者' : 'Owner'}</th>
-                <th className="py-2 font-medium">{lang === 'zh-CN' ? '成员数' : 'Members'}</th>
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '成员 / 资产' : 'Members / Assets'}</th>
+                <th className="py-2 font-medium">{lang === 'zh-CN' ? '专属官网 / 域名' : 'Custom Portal'}</th>
                 <th className="py-2 font-medium">{lang === 'zh-CN' ? '成员邀请' : 'Member invites'}</th>
                 <th className="py-2 text-right font-medium">{lang === 'zh-CN' ? '操作' : 'Actions'}</th>
               </tr>
@@ -896,7 +985,7 @@ export function UsersView({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {orgs.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="py-6 text-center text-slate-400 dark:text-slate-500">
+                  <td colSpan={7} className="py-6 text-center text-slate-400 dark:text-slate-500">
                     {isSuperAdmin
                       ? lang === 'zh-CN'
                         ? '尚未创建任何组织，可在上方新建。'
@@ -907,21 +996,129 @@ export function UsersView({
                   </td>
                 </tr>
               ) : (
-                orgs.map((o) => (
-                  <tr key={o.id}>
+                orgs.map((o) => {
+                  const isArchived = o.status === 'archived';
+                  return (
+                  <tr key={o.id} className={isArchived ? 'bg-violet-50/30 dark:bg-violet-950/10' : undefined}>
                     <td className="py-2 font-medium text-slate-800 dark:text-slate-200">
-                      {o.name}
-                      {o.isOwner && (
-                        <span className="ml-2 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                          {lang === 'zh-CN' ? '创建者' : 'Owner'}
+                      <div>
+                        {o.name}
+                        {o.isOwner && !isArchived && (
+                          <span className="ml-2 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                            {lang === 'zh-CN' ? '创建者' : 'Owner'}
+                          </span>
+                        )}
+                      </div>
+                      {o.description && (
+                        <div className="mt-0.5 text-[10px] font-normal text-slate-400 dark:text-slate-500">{o.description}</div>
+                      )}
+                    </td>
+                    <td className="py-2">
+                      {isArchived ? (
+                        <div className="space-y-0.5">
+                          <span className="inline-block rounded bg-violet-100 px-1.5 py-0.5 text-[10px] font-medium text-violet-800 dark:bg-violet-950/60 dark:text-violet-300">
+                            {lang === 'zh-CN' ? '已归档（超管托管）' : 'Archived (Custody)'}
+                          </span>
+                          {o.purgeAfter && (
+                            <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                              {lang === 'zh-CN' ? '冷却至 ' : 'Retain until '}
+                              {new Date(o.purgeAfter).toLocaleDateString()}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="inline-block rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                          {lang === 'zh-CN' ? '活跃' : 'Active'}
                         </span>
                       )}
                     </td>
-                    <td className="py-2 text-slate-500 dark:text-slate-400">{o.description || '—'}</td>
                     <td className="py-2 text-slate-500 dark:text-slate-400">{o.createdByName || '—'}</td>
-                    <td className="py-2 tabular-nums text-slate-600 dark:text-slate-400">{o.memberCount ?? 0}</td>
+                    <td className="py-2 tabular-nums text-slate-600 dark:text-slate-400">
+                      <div>
+                        {o.memberCount ?? 0} {lang === 'zh-CN' ? '人' : 'members'}
+                      </div>
+                      <div className="text-[10px] text-slate-400 dark:text-slate-500">
+                        {lang === 'zh-CN'
+                          ? `${o.dealerCount ?? 0} 经销商 · ${o.schemeCount ?? 0} 码制`
+                          : `${o.dealerCount ?? 0} dealers · ${o.schemeCount ?? 0} schemes`}
+                      </div>
+                    </td>
                     <td className="py-2">
-                      {o.canManage ? (
+                      {isArchived ? (
+                        <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                          {lang === 'zh-CN' ? '已冻结' : 'Frozen'}
+                        </span>
+                      ) : (
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {isSuperAdmin ? (
+                              <button
+                                type="button"
+                                disabled={orgBusy}
+                                onClick={() => void handleToggleOrgPortalAccess(o)}
+                                className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                                  o.customPortal?.enabled
+                                    ? 'border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300'
+                                    : 'border-slate-300 bg-white text-slate-600 hover:border-blue-400 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                                }`}
+                              >
+                                {o.customPortal?.enabled
+                                  ? lang === 'zh-CN'
+                                    ? '已开通'
+                                    : 'Enabled'
+                                  : lang === 'zh-CN'
+                                    ? '开通权限'
+                                    : 'Enable'}
+                              </button>
+                            ) : (
+                              <span
+                                className={`text-[11px] font-medium ${
+                                  o.customPortal?.enabled
+                                    ? 'text-emerald-700 dark:text-emerald-400'
+                                    : 'text-slate-400 dark:text-slate-500'
+                                }`}
+                              >
+                                {o.customPortal?.enabled
+                                  ? lang === 'zh-CN'
+                                    ? '已开通'
+                                    : 'Enabled'
+                                  : lang === 'zh-CN'
+                                    ? '未开通（需超管开启）'
+                                    : 'Locked (Super Admin)'}
+                              </span>
+                            )}
+                            {o.customPortal?.enabled && o.canManage && onOpenOrgPortal && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenOrgPortal(o.id)}
+                                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:border-blue-400 hover:text-blue-700 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                              >
+                                <Globe className="h-3 w-3" />
+                                {lang === 'zh-CN' ? '配置官网' : 'Configure'}
+                              </button>
+                            )}
+                          </div>
+                          {o.customPortal?.enabled && o.customPortal.customDomain && (
+                            <div className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                              {o.customPortal.customDomain} ·{' '}
+                              {o.customPortal.domainStatus === 'verified'
+                                ? lang === 'zh-CN'
+                                  ? '已生效'
+                                  : 'active'
+                                : lang === 'zh-CN'
+                                  ? '待验证'
+                                  : 'pending'}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2">
+                      {isArchived ? (
+                        <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                          {lang === 'zh-CN' ? '已冻结' : 'Frozen'}
+                        </span>
+                      ) : o.canManage ? (
                         <button
                           type="button"
                           disabled={orgBusy}
@@ -937,16 +1134,55 @@ export function UsersView({
                       )}
                     </td>
                     <td className="py-2 text-right">
-                      {o.canDelete && (
+                      {isArchived && isSuperAdmin ? (
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                          <button
+                            type="button"
+                            disabled={orgBusy}
+                            onClick={() => void handleRestoreOrganization(o)}
+                            className="rounded-md border border-emerald-300 bg-emerald-50 px-2 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                          >
+                            {lang === 'zh-CN' ? '恢复组织' : 'Restore'}
+                          </button>
+                          {confirmPurgeOrgId === o.id ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={orgBusy}
+                                onClick={() => void handlePurgeOrganization(o)}
+                                className="rounded-md bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                              >
+                                {lang === 'zh-CN' ? '确认彻底清理' : 'Confirm Purge'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmPurgeOrgId(null)}
+                                className="rounded-md border border-slate-200 px-2 py-1 text-[11px] text-slate-600 dark:border-slate-700 dark:text-slate-300"
+                              >
+                                {t('cancel')}
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={orgBusy}
+                              onClick={() => setConfirmPurgeOrgId(o.id)}
+                              className="rounded-md border border-rose-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-900 dark:text-rose-400"
+                            >
+                              {lang === 'zh-CN' ? '彻底清理' : 'Purge'}
+                            </button>
+                          )}
+                        </div>
+                      ) : o.canDelete && !isArchived ? (
                         confirmDeleteOrgId === o.id ? (
                           <div className="inline-flex items-center gap-1">
                             <button
                               type="button"
                               disabled={orgBusy}
                               onClick={() => void handleDeleteOrganization(o)}
-                              className="rounded-md bg-rose-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                              className="rounded-md bg-amber-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-amber-700 disabled:opacity-50"
                             >
-                              {lang === 'zh-CN' ? '确认删除' : 'Confirm'}
+                              {lang === 'zh-CN' ? '确认归档' : 'Confirm Archive'}
                             </button>
                             <button
                               type="button"
@@ -961,15 +1197,16 @@ export function UsersView({
                             type="button"
                             disabled={orgBusy}
                             onClick={() => setConfirmDeleteOrgId(o.id)}
-                            className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-rose-600 hover:border-rose-400 disabled:opacity-50 dark:border-slate-700 dark:text-rose-400"
+                            className="rounded-md border border-slate-200 px-2 py-1 text-[11px] font-medium text-amber-700 hover:border-amber-400 disabled:opacity-50 dark:border-slate-700 dark:text-amber-400"
                           >
-                            {lang === 'zh-CN' ? '删除' : 'Delete'}
+                            {lang === 'zh-CN' ? '归档关闭' : 'Archive'}
                           </button>
                         )
-                      )}
+                      ) : null}
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -1306,7 +1543,18 @@ export function UsersView({
                         <div className="font-medium text-slate-900 dark:text-slate-100">
                           {u.displayName} <span className="font-mono text-slate-400">(@{u.username})</span>
                         </div>
-                        <div className="text-[11px] text-slate-500">{u.email}</div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-500">
+                          <span>{u.email}</span>
+                          {u.emailVerified === false ? (
+                            <span className="font-medium text-amber-600 dark:text-amber-400">
+                              · {lang === 'zh-CN' ? '待邮箱认证' : 'Unverified'}
+                            </span>
+                          ) : (
+                            <span className="text-emerald-600 dark:text-emerald-400">
+                              · {lang === 'zh-CN' ? '邮箱已认证' : 'Verified'}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-3 py-3">
                         <div className="font-mono text-slate-600 dark:text-slate-300">

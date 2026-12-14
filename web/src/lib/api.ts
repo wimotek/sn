@@ -13,9 +13,11 @@ export function getAuthToken(): string | null {
 
 export class ApiError extends Error {
   public readonly status: number;
-  constructor(message: string, status: number) {
+  public readonly data?: any;
+  constructor(message: string, status: number, data?: any) {
     super(message);
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -50,10 +52,10 @@ export async function apiFetch<T>(
   }
 
   if (!res.ok && res.status !== 429) {
-    throw new ApiError(data?.error || data?.message || `HTTP ${res.status}`, res.status);
+    throw new ApiError(data?.error || data?.message || `HTTP ${res.status}`, res.status, data);
   }
   if (res.status === 429 && !data?.outcome) {
-    throw new ApiError(data?.error || 'Rate limited', 429);
+    throw new ApiError(data?.error || 'Rate limited', 429, data);
   }
   return data as T;
 }

@@ -340,8 +340,8 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 			owner = ""
 			ownerUser = ""
 		} else {
-			if !s.orgExists(targetOrg) {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown organization"})
+			if !s.activeOrgExists(targetOrg) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown or archived organization"})
 				return
 			}
 			// Org-shared scheme created by super admin for a specific organization.
@@ -488,23 +488,26 @@ func (s *Server) schemeIssuedCount(id, prefix string) (int, error) {
 //     * personal (ownerOrgID == "" && ownerUserID != ""): creator only;
 //     * org-shared (ownerOrgID != "" && ownerUserID == ""): that org's admin;
 //     * org-private (ownerOrgID != "" && ownerUserID != ""): creator or that org's admin.
-func (s *Server) canManageScheme(u *AuthedRequest, ownerOrgID, ownerUserID string) bool {
+func (s *Server) canManageScheme(u *AuthedRequest, sc config.CodeScheme) bool {
 	if u.isPlatformSuper() {
 		return true
+	}
+	if sc.IsArchived() {
+		return false
 	}
 	if !u.hasPermission("schemes:write") {
 		return false
 	}
-	if ownerOrgID == "" {
-		return ownerUserID != "" && ownerUserID == u.UserID
+	if sc.OwnerOrgID == "" {
+		return sc.OwnerUserID != "" && sc.OwnerUserID == u.UserID
 	}
-	if u.OrgID != ownerOrgID {
+	if u.OrgID != sc.OwnerOrgID {
 		return false
 	}
-	if s.canManageOrg(u, ownerOrgID) {
+	if s.canManageOrg(u, sc.OwnerOrgID) {
 		return true
 	}
-	return ownerUserID != "" && ownerUserID == u.UserID
+	return sc.OwnerUserID != "" && sc.OwnerUserID == u.UserID
 }
 
 func (s *Server) findCodeScheme(id string) (config.CodeScheme, bool) {
@@ -520,9 +523,8 @@ func (s *Server) findCodeScheme(id string) (config.CodeScheme, bool) {
 //   - available: the active schemes the caller is allowed to GENERATE under;
 //   - all: the full registry the caller is allowed to SEE (management list).
 //
-// A platform super admin sees everything. Non-super users see platform-public
-// schemes, their own personal schemes, their own organization's shared schemes,
-// and their own private schemes (plus org admins see all schemes in their org).
+// A platform super admin sees everything (including archived custody schemes).
+// Non-super users never see archived schemes or other tenants' schemes.
 func (s *Server) codeSchemeViews(u *AuthedRequest) (available, all []codeSchemeView) {
 	cfg := s.cfgMgr.Get()
 	isAdmin := u.isPlatformSuper()
@@ -536,6 +538,9 @@ func (s *Server) codeSchemeViews(u *AuthedRequest) (available, all []codeSchemeV
 	all = make([]codeSchemeView, 0, len(cfg.CodeSchemes))
 	for _, sc := range cfg.CodeSchemes {
 		if !isAdmin {
+			if sc.IsArchived() {
+				continue
+			}
 			if sc.OwnerOrgID == "" {
 				if sc.OwnerUserID != "" && sc.OwnerUserID != u.UserID {
 					continue
@@ -558,7 +563,7 @@ func (s *Server) codeSchemeViews(u *AuthedRequest) (available, all []codeSchemeV
 		all = append(all, codeSchemeView{
 			CodeScheme:  sc,
 			IssuedCount: n,
-			CanManage:   s.canManageScheme(u, sc.OwnerOrgID, sc.OwnerUserID),
+			CanManage:   s.canManageScheme(u, sc),
 		})
 	}
 	available = make([]codeSchemeView, 0, len(avail))
@@ -597,8 +602,15 @@ func (s *Server) handlePatchCodeScheme(w http.ResponseWriter, r *http.Request, u
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "code scheme not found"})
 		return
 	}
-	if !s.canManageScheme(u, target.OwnerOrgID, target.OwnerUserID) {
+	if !s.canManageScheme(u, target) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You cannot manage this code scheme"})
+		return
+	}
+	if target.IsArchived() {
+		writeJSON(w, http.StatusConflict, map[string]string{
+			"error":   "code_scheme_archived",
+			"message": "Archived code schemes must be reassigned to an active organization before changing status.",
+		})
 		return
 	}
 	if target.Status == "retired" && status != "retired" {
@@ -643,6 +655,82 @@ func (s *Server) handlePatchCodeScheme(w http.ResponseWriter, r *http.Request, u
 	})
 }
 
+// handleReassignCodeScheme lets a super admin reassign an archived code scheme
+// to an active target organization (and optionally activate it).
+func (s *Server) handleReassignCodeScheme(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	if !u.isPlatformSuper() {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "Only a super admin may reassign archived code schemes"})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req struct {
+		OwnerOrgID string `json:"ownerOrgId"`
+		Status     string `json:"status"`
+	}
+	if decodeJSON(r, &req) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	targetOrgID := strings.TrimSpace(req.OwnerOrgID)
+	if targetOrgID == "" || !s.activeOrgExists(targetOrgID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Please select an active target organization"})
+		return
+	}
+	nextStatus := strings.TrimSpace(req.Status)
+	if nextStatus == "" {
+		nextStatus = "active"
+	}
+	if nextStatus != "active" && nextStatus != "disabled" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "status must be active or disabled"})
+		return
+	}
+	target, ok := s.findCodeScheme(id)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "code scheme not found"})
+		return
+	}
+	if !target.IsArchived() {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "Only archived code schemes can be reassigned from custody"})
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	err := s.cfgMgr.Update(func(c *config.Config) {
+		for i := range c.CodeSchemes {
+			if nextStatus == "active" && c.CodeSchemes[i].ID != id &&
+				c.CodeSchemes[i].Status == "active" &&
+				c.CodeSchemes[i].OwnerOrgID == targetOrgID &&
+				c.CodeSchemes[i].OwnerUserID == "" {
+				c.CodeSchemes[i].Status = "retired"
+				c.CodeSchemes[i].UpdatedAt = now
+				c.CodeSchemes[i].UpdatedBy = u.Username
+			}
+			if c.CodeSchemes[i].ID == id {
+				c.CodeSchemes[i].OwnerOrgID = targetOrgID
+				c.CodeSchemes[i].OwnerUserID = ""
+				c.CodeSchemes[i].Status = nextStatus
+				c.CodeSchemes[i].ArchivedFromOrgID = ""
+				c.CodeSchemes[i].ArchivedFromOrgName = ""
+				c.CodeSchemes[i].ArchivedAt = ""
+				c.CodeSchemes[i].UpdatedAt = now
+				c.CodeSchemes[i].UpdatedBy = u.Username
+			}
+		}
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to reassign code scheme"})
+		return
+	}
+	updated, _ := s.findCodeScheme(id)
+	s.writeAudit(r, u, "code_schemes.reassign", id, "success",
+		fmt.Sprintf("Reassigned archived scheme %s (%s) -> org %s (%s)", id, target.Prefix, s.orgName(targetOrgID), nextStatus))
+	availViews, allViews := s.codeSchemeViews(u)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scheme":     updated,
+		"schemes":    availViews,
+		"allSchemes": allViews,
+	})
+}
+
 // handleDeleteCodeScheme physically removes ONLY schemes that never issued a
 // code. Deleting a used scheme would make those codes permanently
 // unverifiable, because verification resolves by prefix+length from this
@@ -655,7 +743,7 @@ func (s *Server) handleDeleteCodeScheme(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "code scheme not found"})
 		return
 	}
-	if !s.canManageScheme(u, target.OwnerOrgID, target.OwnerUserID) {
+	if !s.canManageScheme(u, target) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You cannot manage this code scheme"})
 		return
 	}

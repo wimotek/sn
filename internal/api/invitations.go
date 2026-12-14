@@ -313,8 +313,8 @@ func (s *Server) handleAcceptInvitation(w http.ResponseWriter, r *http.Request, 
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Invitation is invalid, expired or already used"})
 		return
 	}
-	if !s.orgExists(inv.OrgID) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Target organization no longer exists"})
+	if !s.activeOrgExists(inv.OrgID) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "Target organization no longer exists or has been archived"})
 		return
 	}
 	var userEmail string

@@ -86,16 +86,23 @@ type OAuthConfig struct {
 // coexisting. Generation picks from the caller's available active schemes;
 // verification walks the WHOLE registry.
 type CodeScheme struct {
-	ID          string `json:"id"`
-	Prefix      string `json:"prefix"`
-	TotalLength int    `json:"totalLength"`
-	Status      string `json:"status"` // active | disabled | retired
-	OwnerOrgID  string `json:"ownerOrgId,omitempty"`
-	OwnerUserID string `json:"ownerUserId,omitempty"`
-	CreatedAt   string `json:"createdAt"`
-	CreatedBy   string `json:"createdBy,omitempty"`
-	UpdatedAt   string `json:"updatedAt,omitempty"`
-	UpdatedBy   string `json:"updatedBy,omitempty"`
+	ID                  string `json:"id"`
+	Prefix              string `json:"prefix"`
+	TotalLength         int    `json:"totalLength"`
+	Status              string `json:"status"` // active | disabled | retired | archived
+	OwnerOrgID          string `json:"ownerOrgId,omitempty"`
+	OwnerUserID         string `json:"ownerUserId,omitempty"`
+	ArchivedFromOrgID   string `json:"archivedFromOrgId,omitempty"`
+	ArchivedFromOrgName string `json:"archivedFromOrgName,omitempty"`
+	ArchivedAt          string `json:"archivedAt,omitempty"`
+	CreatedAt           string `json:"createdAt"`
+	CreatedBy           string `json:"createdBy,omitempty"`
+	UpdatedAt           string `json:"updatedAt,omitempty"`
+	UpdatedBy           string `json:"updatedBy,omitempty"`
+}
+
+func (s CodeScheme) IsArchived() bool {
+	return s.Status == "archived" || (s.OwnerOrgID == "" && s.ArchivedFromOrgID != "")
 }
 
 func (s CodeScheme) PayloadLength() int { return s.TotalLength - len(s.Prefix) - 2 }
@@ -175,7 +182,7 @@ type Config struct {
 func (c Config) AvailableCodeSchemes(orgID, userID string) []CodeScheme {
 	out := []CodeScheme{}
 	for _, s := range c.CodeSchemes {
-		if s.Status != "active" {
+		if s.Status != "active" || s.IsArchived() {
 			continue
 		}
 		if s.OwnerOrgID == "" {
@@ -204,7 +211,7 @@ func (c Config) AvailableCodeSchemesFor(orgID, userID string, isSuper bool) []Co
 	public := []CodeScheme{}
 	scoped := []CodeScheme{}
 	for _, s := range c.CodeSchemes {
-		if s.Status != "active" {
+		if s.Status != "active" || s.IsArchived() {
 			continue
 		}
 		if s.OwnerOrgID == "" && s.OwnerUserID == "" {
@@ -222,7 +229,7 @@ func (c Config) ActiveCodeScheme() (CodeScheme, bool) {
 	var firstActive *CodeScheme
 	for i := range c.CodeSchemes {
 		s := c.CodeSchemes[i]
-		if s.Status != "active" {
+		if s.Status != "active" || s.IsArchived() {
 			continue
 		}
 		if s.OwnerOrgID == "" && s.OwnerUserID == "" {
@@ -544,15 +551,19 @@ func normalizeSchemes(in []CodeScheme) []CodeScheme {
 	// One active scheme per (organization, creator) bucket: an organization
 	// holds one active public scheme (owner user "") plus one active per member.
 	activeByOwner := map[string]bool{}
-	anyActive, anyDisabled := false, false
+	anyActive, anyDisabled, anyArchived := false, false, false
 	for _, s := range in {
 		if s.ID == "" || s.Prefix == "" || s.TotalLength == 0 {
 			continue
 		}
 		switch s.Status {
-		case "active", "disabled", "retired":
+		case "active", "disabled", "retired", "archived":
 		default:
 			s.Status = "retired"
+		}
+		if s.IsArchived() {
+			s.Status = "archived"
+			anyArchived = true
 		}
 		if s.Status == "active" {
 			bucket := s.OwnerOrgID + "\x00" + s.OwnerUserID
@@ -568,7 +579,7 @@ func normalizeSchemes(in []CodeScheme) []CodeScheme {
 		}
 		out = append(out, s)
 	}
-	if !anyActive && !anyDisabled {
+	if !anyActive && !anyDisabled && !anyArchived {
 		for i := len(out) - 1; i >= 0; i-- {
 			if out[i].Status == "retired" {
 				out[i].Status = "active"

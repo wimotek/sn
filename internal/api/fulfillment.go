@@ -49,7 +49,7 @@ func (s *Server) resolveFulfillmentTarget(q rowQueryer, u *AuthedRequest, dealer
 		Scan(&target.DealerName, &target.Region, &contract, &dealerOrgID); err != nil {
 		return target, errDealerNotFound
 	}
-	if u != nil && !s.canSeeDealer(u, dealerOrgID) {
+	if u != nil && !s.canSeeDealer(u, dealerOrgID, contract) {
 		return target, errDealerForbidden
 	}
 	if contract != "active" {

@@ -238,8 +238,8 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request, u *Aut
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown groupId"})
 		return
 	}
-	if orgID != "" && !s.orgExists(orgID) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown orgId"})
+	if orgID != "" && !s.activeOrgExists(orgID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown or archived orgId"})
 		return
 	}
 	hash, err := auth.HashPassword(req.Password)
@@ -336,8 +336,8 @@ func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request, u *Aut
 	if req.OrgID != nil {
 		targetOrg := strings.TrimSpace(*req.OrgID)
 		if targetOrg != "" {
-			if !s.orgExists(targetOrg) {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown orgId"})
+			if !s.activeOrgExists(targetOrg) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown or archived orgId"})
 				return
 			}
 			if !s.canManageOrg(u, targetOrg) {
@@ -428,6 +428,8 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, u *Aut
 		return
 	}
 	var username, targetRole, targetOrg string
+	var ownedOrgsToArchive []string
+	var blockedOrgName string
 	err := s.withStore(func(db *sql.DB) error {
 		if err := db.QueryRow(`SELECT username, role, COALESCE(org_id,'') FROM users WHERE id=?`, id).Scan(&username, &targetRole, &targetOrg); err != nil {
 			return err
@@ -435,8 +437,32 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, u *Aut
 		if (!u.isPlatformSuper() && targetRole == "super_admin") || !s.canManageUser(u, targetOrg) {
 			return errUserScopeDenied
 		}
-		_, err := db.ExecContext(r.Context(), `DELETE FROM users WHERE id=?`, id)
-		return err
+		// Inspect active organizations created by this user before deleting.
+		type ownedOrg struct {
+			id, name string
+		}
+		owned := []ownedOrg{}
+		rows, err := db.Query(`SELECT id, name FROM organizations WHERE created_by = ? AND COALESCE(NULLIF(status,''),'active') <> 'archived'`, id)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var o ownedOrg
+			if rows.Scan(&o.id, &o.name) == nil {
+				owned = append(owned, o)
+			}
+		}
+		_ = rows.Close()
+		for _, o := range owned {
+			var otherMembers int
+			_ = db.QueryRow(`SELECT COUNT(*) FROM users WHERE org_id = ? AND id <> ?`, o.id, id).Scan(&otherMembers)
+			if otherMembers > 0 {
+				blockedOrgName = o.name
+				return nil
+			}
+			ownedOrgsToArchive = append(ownedOrgsToArchive, o.id)
+		}
+		return nil
 	})
 	if err == errUserScopeDenied {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "You may only manage users in your own organization"})
@@ -446,6 +472,27 @@ func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request, u *Aut
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "User not found"})
 		return
 	}
-	s.writeAudit(r, u, "users.delete", username, "success", "Deleted user account "+username)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	if blockedOrgName != "" {
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error": fmt.Sprintf("Account is the creator of active organization %q which still has other members. Transfer ownership or archive the organization first.", blockedOrgName),
+			"code":  "org_owner_has_members",
+		})
+		return
+	}
+	// Auto-archive any sole-member active organizations created by this user so
+	// their dealers & code schemes move safely into super-admin archived custody.
+	for _, orgID := range ownedOrgsToArchive {
+		_, _ = s.archiveOrganization(r.Context(), orgID, u.UserID, u.Username, 30)
+	}
+	err = s.withStore(func(db *sql.DB) error {
+		_, e := db.ExecContext(r.Context(), `DELETE FROM users WHERE id=?`, id)
+		return e
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to delete user"})
+		return
+	}
+	s.writeAudit(r, u, "users.delete", username, "success",
+		fmt.Sprintf("Deleted user account %s (auto-archived orgs=%d)", username, len(ownedOrgsToArchive)))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "autoArchivedOrgs": ownedOrgsToArchive})
 }

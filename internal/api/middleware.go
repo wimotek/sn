@@ -141,21 +141,21 @@ func (s *Server) chainAnyPerm(perms []string, next func(http.ResponseWriter, *ht
 	})
 }
 
-func (s *Server) canSeeDealer(u *AuthedRequest, dealerOrgID string) bool {
+func (s *Server) canSeeDealer(u *AuthedRequest, dealerOrgID, contractStatus string) bool {
 	if u.isPlatformSuper() {
 		return true
 	}
-	if dealerOrgID == "" {
-		return true
+	if contractStatus == "archived" || dealerOrgID == "" {
+		return false
 	}
 	return u.OrgID != "" && u.OrgID == dealerOrgID
 }
 
-func (s *Server) canManageDealer(u *AuthedRequest, dealerOrgID string) bool {
+func (s *Server) canManageDealer(u *AuthedRequest, dealerOrgID, contractStatus string) bool {
 	if u.isPlatformSuper() {
 		return true
 	}
-	if dealerOrgID == "" || u.OrgID == "" || u.OrgID != dealerOrgID {
+	if contractStatus == "archived" || dealerOrgID == "" || u.OrgID == "" || u.OrgID != dealerOrgID {
 		return false
 	}
 	return s.canManageOrg(u, dealerOrgID) || u.hasPermission("codes:manage")

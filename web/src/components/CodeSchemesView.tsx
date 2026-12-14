@@ -17,7 +17,7 @@ interface RegistryResponse {
   maxLength?: number;
 }
 
-type StatusFilter = 'all' | 'active' | 'disabled' | 'retired';
+type StatusFilter = 'all' | 'active' | 'disabled' | 'retired' | 'archived';
 
 const PAGE_SIZES = [20, 50, 100];
 
@@ -41,6 +41,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [reassignOrgById, setReassignOrgById] = useState<Record<string, string>>({});
 
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -86,7 +87,16 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
       ? L(`组织共享 · ${myOrgName}`, `Org shared · ${myOrgName}`, `組織共有・${myOrgName}`)
       : L(`组织内私有 · ${myOrgName}`, `Org private · ${myOrgName}`, `組織内プライベート・${myOrgName}`);
 
+  const activeOrgs = orgs.filter((o) => o.status !== 'archived');
+
   const ownerName = (s: CodeScheme) => {
+    if (s.status === 'archived') {
+      return L(
+        `已归档 · 原归属 ${s.archivedFromOrgName || s.archivedFromOrgId || '已关闭组织'}`,
+        `Archived · Former ${s.archivedFromOrgName || s.archivedFromOrgId || 'closed org'}`,
+        `アーカイブ済・旧 ${s.archivedFromOrgName || s.archivedFromOrgId || '閉鎖組織'}`
+      );
+    }
     if (s.ownerOrgId) {
       return orgs.find((o) => o.id === s.ownerOrgId)?.name ?? s.ownerOrgId;
     }
@@ -101,7 +111,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
       total: rows.length,
       active: rows.filter((s) => s.status === 'active').length,
       disabled: rows.filter((s) => s.status === 'disabled').length,
-      retired: rows.filter((s) => s.status === 'retired').length,
+      retired: rows.filter((s) => s.status === 'retired' || s.status === 'archived').length,
     }),
     [rows]
   );
@@ -189,20 +199,45 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
     }
   };
 
+  const reassignScheme = async (s: CodeScheme) => {
+    const targetOrgId = reassignOrgById[s.id] || activeOrgs[0]?.id || '';
+    if (!targetOrgId) {
+      toast.error(L('请先选择一个活跃目标组织', 'Select an active target organization first', '移行先の有効な組織を選択してください'));
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiFetch(`/api/code-schemes/${encodeURIComponent(s.id)}/reassign`, {
+        method: 'POST',
+        body: { ownerOrgId: targetOrgId, status: 'active' },
+      });
+      toast.success(L(`码制 ${s.prefix} 已启用并划转至新组织`, `Scheme ${s.prefix} restored and reassigned`, `形式 ${s.prefix} を移行して有効化しました`));
+      await load();
+    } catch (err: any) {
+      toast.error(err.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const statusBadge = (status: CodeScheme['status']) => {
     const cls =
       status === 'active'
         ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
         : status === 'disabled'
           ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
-          : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400';
+          : status === 'archived'
+            ? 'bg-violet-100 text-violet-800 dark:bg-violet-950/60 dark:text-violet-300'
+            : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400';
     const label =
       status === 'active'
         ? L('生效中', 'Active', '有効')
         : status === 'disabled'
           ? L('已禁用', 'Disabled', '無効')
-          : L('已淘汰', 'Retired', '廃止');
-    return <span className={`rounded px-2 py-0.5 text-[10px] font-medium ${cls}`}>{label}</span>;
+          : status === 'archived'
+            ? L('已归档·托管', 'Archived', 'アーカイブ')
+            : L('已淘汰', 'Retired', '廃止');
+    return <span className={`inline-block whitespace-nowrap rounded px-2 py-0.5 text-[10px] font-medium ${cls}`}>{label}</span>;
   };
 
   return (
@@ -237,7 +272,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
           { id: 'scheme-stat-total', label: L('已登记', 'Registered', '登録済み'), value: stats.total },
           { id: 'scheme-stat-active', label: L('生效中', 'Active', '有効'), value: stats.active },
           { id: 'scheme-stat-disabled', label: L('已禁用', 'Disabled', '無効'), value: stats.disabled },
-          { id: 'scheme-stat-retired', label: L('已淘汰', 'Retired', '廃止'), value: stats.retired },
+          { id: 'scheme-stat-retired', label: L('已淘汰 / 归档', 'Retired / Archived', '廃止・アーカイブ'), value: stats.retired },
         ].map((x) => (
           <div key={x.id} className="rounded-xl border border-slate-200 bg-white px-4 py-3 dark:border-slate-800 dark:bg-slate-900">
             <div className="text-[11px] text-slate-500 dark:text-slate-400">{x.label}</div>
@@ -297,7 +332,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                     <option value="">
                       {L('平台公共（全员可用）', 'Platform public (all users)', 'プラットフォーム共通（全員利用可）')}
                     </option>
-                    {orgs.map((o) => (
+                    {orgs.filter((o) => o.status !== 'archived').map((o) => (
                       <option key={o.id} value={o.id}>
                         {L(`组织：${o.name}`, `Org: ${o.name}`, `組織：${o.name}`)}
                       </option>
@@ -415,6 +450,9 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
               <option value="active">{L('生效中', 'Active', '有効')}</option>
               <option value="disabled">{L('已禁用', 'Disabled', '無効')}</option>
               <option value="retired">{L('已淘汰', 'Retired', '廃止')}</option>
+              {canManageAll && (
+                <option value="archived">{L('已归档（超管托管）', 'Archived (Custody)', 'アーカイブ済')}</option>
+              )}
             </select>
           </div>
           <div className="space-y-1">
@@ -513,15 +551,15 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
             <table className="w-full text-left text-xs">
               <thead className="bg-slate-50 text-slate-500 dark:bg-slate-800/60 dark:text-slate-400">
                 <tr>
-                  <th className="px-3 py-2 font-medium">ID</th>
-                  <th className="px-3 py-2 font-medium">{L('前缀', 'Prefix', 'プレフィックス')}</th>
-                  <th className="px-3 py-2 font-medium">{L('总长度', 'Length', '桁数')}</th>
-                  <th className="px-3 py-2 font-medium">{L('状态', 'Status', 'ステータス')}</th>
-                  <th className="px-3 py-2 font-medium">{L('归属', 'Owner', '所有者')}</th>
-                  <th className="px-3 py-2 font-medium">{L('已发码', 'Issued', '発行数')}</th>
-                  <th className="px-3 py-2 font-medium">{L('创建人', 'Creator', '作成者')}</th>
-                  <th className="px-3 py-2 font-medium">{L('创建时间', 'Created', '作成日時')}</th>
-                  <th className="px-3 py-2 font-medium">{L('操作', 'Actions', '操作')}</th>
+                  <th className="whitespace-nowrap px-3 py-2 font-medium">ID</th>
+                  <th className="whitespace-nowrap px-3 py-2 font-medium">{L('前缀', 'Prefix', 'プレフィックス')}</th>
+                  <th className="whitespace-nowrap px-3 py-2 font-medium">{L('总长度', 'Length', '桁数')}</th>
+                  <th className="whitespace-nowrap px-3 py-2 font-medium">{L('状态', 'Status', 'ステータス')}</th>
+                  <th className="whitespace-nowrap px-3 py-2 font-medium">{L('归属', 'Owner', '所有者')}</th>
+                  <th className="whitespace-nowrap px-3 py-2 font-medium">{L('已发码', 'Issued', '発行数')}</th>
+                  <th className="whitespace-nowrap px-3 py-2 font-medium">{L('创建人', 'Creator', '作成者')}</th>
+                  <th className="whitespace-nowrap px-3 py-2 font-medium">{L('创建时间', 'Created', '作成日時')}</th>
+                  <th className="whitespace-nowrap px-3 py-2 font-medium">{L('操作', 'Actions', '操作')}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -529,10 +567,11 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                   const canManage = s.canManage ?? canManageAll;
                   const issued = s.issuedCount ?? 0;
                   const canDelete = canManage && issued === 0;
-                  const isPlatformPublic = !s.ownerOrgId && !s.ownerUserId;
-                  const isPersonal = !s.ownerOrgId && !!s.ownerUserId;
-                  const isOrgShared = !!s.ownerOrgId && !s.ownerUserId;
-                  const isOrgPrivate = !!s.ownerOrgId && !!s.ownerUserId;
+                  const isArchived = s.status === 'archived';
+                  const isPlatformPublic = !isArchived && !s.ownerOrgId && !s.ownerUserId;
+                  const isPersonal = !isArchived && !s.ownerOrgId && !!s.ownerUserId;
+                  const isOrgShared = !isArchived && !!s.ownerOrgId && !s.ownerUserId;
+                  const isOrgPrivate = !isArchived && !!s.ownerOrgId && !!s.ownerUserId;
                   return (
                     <tr key={s.id} data-scheme-id={s.id}>
                       <td className="px-3 py-2 font-mono text-slate-500 dark:text-slate-400">{s.id}</td>
@@ -548,6 +587,11 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                           <span className="rounded bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-300">
                             {ownerName(s)}
                           </span>
+                          {isArchived && (
+                            <span className="rounded bg-violet-50 px-2 py-0.5 text-[10px] font-medium text-violet-700 dark:bg-violet-950/40 dark:text-violet-300">
+                              {L('仅超管可见 · 历史码可验', 'Super admin only · verifiable', '超管のみ・検証可能')}
+                            </span>
+                          )}
                           {isPlatformPublic && (
                             <span className="rounded bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
                               {L('全员可用', 'All users', '全員利用可')}
@@ -585,38 +629,68 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                       </td>
                       <td className="px-3 py-2">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          {s.status !== 'active' && s.status !== 'retired' && (
-                            <button
-                              type="button"
-                              data-action="enable"
-                              disabled={busy || !canManage}
-                              onClick={() => void changeStatus(s, 'active')}
-                              className="rounded border border-emerald-300 px-2 py-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-40 dark:border-emerald-800 dark:text-emerald-300"
-                            >
-                              {L('启用', 'Enable', '有効化')}
-                            </button>
-                          )}
-                          {s.status === 'active' && (
-                            <button
-                              type="button"
-                              data-action="disable"
-                              disabled={busy || !canManage}
-                              onClick={() => void changeStatus(s, 'disabled')}
-                              className="rounded border border-amber-300 px-2 py-1 text-[10px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:border-amber-800 dark:text-amber-300"
-                            >
-                              {L('禁用', 'Disable', '無効化')}
-                            </button>
-                          )}
-                          {s.status !== 'retired' && (
-                            <button
-                              type="button"
-                              data-action="retire"
-                              disabled={busy || !canManage}
-                              onClick={() => void changeStatus(s, 'retired')}
-                              className="rounded border border-slate-300 px-2 py-1 text-[10px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"
-                            >
-                              {L('淘汰', 'Retire', '廃止')}
-                            </button>
+                          {isArchived && canManageAll ? (
+                            <>
+                              <select
+                                aria-label={L(`选择 ${s.prefix} 划转目标组织`, `Target org for ${s.prefix}`, `${s.prefix} の移行先`)}
+                                value={reassignOrgById[s.id] || activeOrgs[0]?.id || ''}
+                                onChange={(e) =>
+                                  setReassignOrgById((prev) => ({ ...prev, [s.id]: e.target.value }))
+                                }
+                                className="rounded border border-slate-300 bg-white px-1.5 py-1 text-[10px] text-slate-700 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+                              >
+                                {activeOrgs.map((o) => (
+                                  <option key={o.id} value={o.id}>
+                                    {o.name}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                data-action="reassign"
+                                disabled={busy || activeOrgs.length === 0}
+                                onClick={() => void reassignScheme(s)}
+                                className="rounded border border-emerald-300 bg-emerald-50 px-2 py-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-40 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300"
+                              >
+                                {L('划转并启用', 'Reassign & Enable', '移行して有効化')}
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              {s.status !== 'active' && s.status !== 'retired' && !isArchived && (
+                                <button
+                                  type="button"
+                                  data-action="enable"
+                                  disabled={busy || !canManage}
+                                  onClick={() => void changeStatus(s, 'active')}
+                                  className="rounded border border-emerald-300 px-2 py-1 text-[10px] font-medium text-emerald-700 hover:bg-emerald-50 disabled:opacity-40 dark:border-emerald-800 dark:text-emerald-300"
+                                >
+                                  {L('启用', 'Enable', '有効化')}
+                                </button>
+                              )}
+                              {s.status === 'active' && (
+                                <button
+                                  type="button"
+                                  data-action="disable"
+                                  disabled={busy || !canManage}
+                                  onClick={() => void changeStatus(s, 'disabled')}
+                                  className="rounded border border-amber-300 px-2 py-1 text-[10px] font-medium text-amber-700 hover:bg-amber-50 disabled:opacity-40 dark:border-amber-800 dark:text-amber-300"
+                                >
+                                  {L('禁用', 'Disable', '無効化')}
+                                </button>
+                              )}
+                              {s.status !== 'retired' && !isArchived && (
+                                <button
+                                  type="button"
+                                  data-action="retire"
+                                  disabled={busy || !canManage}
+                                  onClick={() => void changeStatus(s, 'retired')}
+                                  className="rounded border border-slate-300 px-2 py-1 text-[10px] font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"
+                                >
+                                  {L('淘汰', 'Retire', '廃止')}
+                                </button>
+                              )}
+                            </>
                           )}
                           {confirmDeleteId === s.id ? (
                             <>
