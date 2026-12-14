@@ -59,12 +59,15 @@ WORKDIR /app
 
 COPY --from=go-builder /out/sn /app/sn
 
-USER 10001:10001
-
+# /app/sn 启动时先读取宿主机挂载的 TLS 证书（兼容宝塔面板默认 root:root 0600 私钥）
+# 并修正 /data 属主，随后在进程内通过 setgroups/setgid/setuid 降权到 SN_RUN_UID:SN_RUN_GID
+# （默认 10001:10001）再启动数据库与 HTTP/HTTPS 监听。
 ENV SN_DATA_DIR=/data \
     SN_CERTS_DIR=/certs \
     SN_HTTP_ADDR=:8080 \
     SN_HTTPS_ADDR=:8443 \
+    SN_RUN_UID=10001 \
+    SN_RUN_GID=10001 \
     SN_ENV=production
 
 VOLUME ["/data"]

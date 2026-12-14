@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,11 +23,41 @@ var BuildCommit = "dev"
 
 func main() {
 	dataDir := envOr("SN_DATA_DIR", "/data")
+	certsDir := envOr("SN_CERTS_DIR", "/certs")
 	httpAddr := envOr("SN_HTTP_ADDR", ":8080")
 	httpsAddr := envOr("SN_HTTPS_ADDR", ":8443")
 
+	// 1. 先在降权前读取显式指定或宿主机挂载的 TLS 证书（例如宝塔面板默认
+	//    root:root 0600 的 /www/server/panel/vhost/cert/<domain>/privkey.pem），
+	//    加载到内存后再降权运行，既无需放宽宿主机私钥权限，也保留非 root 运行时隔离。
+	certFile := os.Getenv("SN_TLS_CERT")
+	keyFile := os.Getenv("SN_TLS_KEY")
+	tlsProvider, tlsMountErr := config.LoadMountedTLS(certFile, keyFile, certsDir)
+	if tlsMountErr != nil {
+		log.Printf("[sn] WARNING: mounted TLS certificate could not be loaded: %v", tlsMountErr)
+	}
+
+	// 2. 准备数据目录；若以 root 启动则修正 /data 属主并降权到非 root 用户（默认 10001:10001）。
 	if err := os.MkdirAll(filepath.Join(dataDir, "backups"), 0o750); err != nil {
 		log.Fatalf("[sn] failed to prepare data directory %s: %v", dataDir, err)
+	}
+	if err := os.MkdirAll(filepath.Join(dataDir, "certs"), 0o750); err != nil {
+		log.Fatalf("[sn] failed to prepare certs directory %s: %v", dataDir, err)
+	}
+	dropPrivilegesIfRoot(dataDir)
+
+	// 3. 若未挂载有效证书，则以当前非 root 身份在 /data/certs 下复用或生成自签证书。
+	if tlsProvider == nil {
+		p, selfErr := config.EnsureSelfSignedTLS(dataDir)
+		if selfErr != nil {
+			log.Printf("[sn] TLS bootstrap unavailable, HTTPS disabled: %v", selfErr)
+		} else {
+			tlsProvider = p
+		}
+	}
+	if tlsProvider != nil {
+		log.Printf("[sn] TLS enabled (source=%s, cert=%s, subject=%s, expires=%s)",
+			tlsProvider.Source, tlsProvider.CertFile, tlsProvider.Subject, tlsProvider.NotAfter.Format(time.RFC3339))
 	}
 
 	store := config.NewManager(dataDir)
@@ -49,22 +81,8 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	// TLS 引导完全在进程内完成：优先使用显式指定的证书，其次探测挂载目录，
-	// 均不可用时自动生成自签证书。不再依赖容器 entrypoint.sh 或 openssl。
-	certFile := os.Getenv("SN_TLS_CERT")
-	keyFile := os.Getenv("SN_TLS_KEY")
-	if certFile == "" || keyFile == "" {
-		c, k, tlsErr := config.EnsureTLS(dataDir, envOr("SN_CERTS_DIR", "/certs"))
-		if tlsErr != nil {
-			log.Printf("[sn] TLS bootstrap unavailable, HTTPS disabled: %v", tlsErr)
-		} else {
-			certFile, keyFile = c, k
-			log.Printf("[sn] TLS enabled (cert=%s)", certFile)
-		}
-	}
-
 	var httpsServer *http.Server
-	if certFile != "" && keyFile != "" {
+	if tlsProvider != nil {
 		httpsServer = &http.Server{
 			Addr:              httpsAddr,
 			Handler:           srv.Router(),
@@ -73,12 +91,13 @@ func main() {
 			WriteTimeout:      30 * time.Second,
 			IdleTimeout:       120 * time.Second,
 			TLSConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
+				MinVersion:     tls.VersionTLS12,
+				GetCertificate: tlsProvider.GetCertificate,
 			},
 		}
 		go func() {
 			log.Printf("[sn] HTTPS listening on %s (commit=%s)", httpsAddr, BuildCommit)
-			if err := httpsServer.ListenAndServeTLS(certFile, keyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			if err := httpsServer.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Printf("[sn] HTTPS listener stopped: %v", err)
 			}
 		}()
@@ -102,9 +121,47 @@ func main() {
 	}
 }
 
+func dropPrivilegesIfRoot(dataDir string) {
+	if os.Geteuid() != 0 {
+		return
+	}
+	if v := strings.TrimSpace(os.Getenv("SN_DROP_PRIVILEGES")); strings.EqualFold(v, "false") || v == "0" {
+		log.Printf("[sn] SN_DROP_PRIVILEGES=%s; staying as root (uid=0)", v)
+		return
+	}
+	uid := envInt("SN_RUN_UID", 10001)
+	gid := envInt("SN_RUN_GID", 10001)
+	if uid <= 0 {
+		return
+	}
+	if err := config.EnsureDirOwnership(dataDir, uid, gid); err != nil {
+		log.Printf("[sn] WARNING: failed to adjust ownership on %s to %d:%d: %v", dataDir, uid, gid, err)
+	}
+	dropped, err := config.DropPrivileges(uid, gid)
+	if err != nil {
+		log.Printf("[sn] WARNING: failed to drop privileges to %d:%d: %v (continuing as uid=%d)", uid, gid, err, os.Geteuid())
+		return
+	}
+	if dropped {
+		log.Printf("[sn] dropped privileges from root to uid=%d gid=%d", uid, gid)
+	}
+}
+
 func envOr(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
 	}
 	return fallback
+}
+
+func envInt(key string, fallback int) int {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		return fallback
+	}
+	return n
 }

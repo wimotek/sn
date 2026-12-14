@@ -20,7 +20,7 @@ The image is built locally from the Go source; do not pull the legacy
 `ghcr.io/wimotek/sn:latest` tag (its old shell entrypoint is broken).
 
 - PID 1 is the static Go binary directly — no `entrypoint.sh`, no `openssl` runtime dependency.
-- TLS bootstrap runs inside the process (`internal/config/tls.go`).
-- Data directory: `/data` (writable by UID `10001`)
-- Certificates directory: `/certs:ro` (reads `fullchain.pem`/`privkey.pem` or `fullchain`/`prikey`; auto-generates a self-signed TLS cert in `/data/certs` if empty or unmounted). Set `SN_TLS_CN` to override the certificate common name.
+- TLS bootstrap runs inside the process (`internal/config/tls.go`): `/app/sn` reads mounted host certificates (including Baota Panel `/www/server/panel/vhost/cert/<domain>` where `privkey.pem` is `root:root 0600`) into memory and fixes `/data` ownership, then drops privileges to UID/GID `10001:10001` (`SN_RUN_UID`/`SN_RUN_GID`) before starting the database or HTTP/HTTPS listeners.
+- Data directory: `/data` (auto-chowned to `10001:10001` on startup)
+- Certificates directory: `/certs:ro` (supports `fullchain.pem`/`privkey.pem`, `cert.pem`/`key.pem`, `certificate.pem`/`privateKey.pem`, `tls.crt`/`tls.key`, arbitrary `*.pem`/`*.crt` + `*.key`, or a single domain subdirectory; auto-generates a self-signed TLS cert in `/data/certs` if empty or unmounted). Set `SN_TLS_CN` to override the self-signed certificate common name.
 - `.dockerignore` keeps `web/node_modules` out of the build context (host platform binaries would override `npm ci`'s Linux dependencies).

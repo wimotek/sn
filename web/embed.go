@@ -3,9 +3,15 @@ package web
 import (
 	"embed"
 	"io/fs"
+	"mime"
 	"net/http"
 	"strings"
 )
+
+func init() {
+	_ = mime.AddExtensionType(".ico", "image/x-icon")
+	_ = mime.AddExtensionType(".svg", "image/svg+xml")
+}
 
 //go:embed all:dist
 var distFS embed.FS
