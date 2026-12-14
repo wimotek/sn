@@ -838,9 +838,9 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 		SKU            string `json:"sku"`
 		BatchNo        string `json:"batchNo"`
 		Origin         string `json:"origin"`
-		MfgDate        string `json:"mfgDate"`
-		ExpDate        string `json:"expDate"`
-		WarrantyMonths int    `json:"warrantyMonths"`
+		MfgDate        string  `json:"mfgDate"`
+		ExpDate        *string `json:"expDate"`
+		WarrantyMonths int     `json:"warrantyMonths"`
 		Quantity       int    `json:"quantity"`
 		AutoActivate   bool   `json:"autoActivate"`
 		SchemeID       string `json:"schemeId"`
@@ -902,9 +902,9 @@ func (s *Server) handleGenerateCodes(w http.ResponseWriter, r *http.Request, u *
 	if mfg == "" {
 		mfg = now[:10]
 	}
-	exp := req.ExpDate
-	if exp == "" {
-		exp = "2030-12-31"
+	exp := "2030-12-31"
+	if req.ExpDate != nil {
+		exp = strings.TrimSpace(*req.ExpDate)
 	}
 
 	cfg := s.cfgMgr.Get()
@@ -1469,6 +1469,12 @@ var importTemplates = map[string]struct{ Filename, Content string }{
 		"sn_epcis_events_template.csv",
 		"code,event_type,biz_step,disposition,read_point,biz_location,note\n" +
 			"SN-XXXX-XXXX-XXXX-CC,ObjectEvent,shipping,in_transit,urn:epc:id:sgln:0697123.00001.0,Shanghai Logistics Hub,Dispatched to regional distributor",
+	},
+	"skus": {
+		"sn_sku_import_template.csv",
+		"sku_code,product_name,brand,gtin,spec,category,note\n" +
+			"SN-IOT-001,Industrial Gateway Pro,Wimotek,06971234567908,4G / IP67 / Aluminum,Industrial IoT,Factory standard version\n" +
+			"SN-CRAFT-002,Reserve Tea Gift Box,Kestrel Tea,,250g Ceramic Tin,Beverage,No GTIN internal identity",
 	},
 }
 

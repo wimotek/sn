@@ -27,8 +27,10 @@ import type {
   SKU,
   WarrantyPolicy,
 } from '../core/types';
+import { addMonthsToIsoDate } from '../core/skuCatalog';
 import { useT } from '../i18n/translations';
 import { ApiError, apiFetch, downloadBlob } from '../lib/api';
+import { SearchableCombobox } from './SearchableCombobox';
 import { useToast } from './ToastProvider';
 import { TraceabilityTimeline } from './TraceabilityTimeline';
 
@@ -79,56 +81,64 @@ export function CodesView({
   const [expandedBatchId, setExpandedBatchId] = useState<string | null>(null);
 
   // Generate Batch Form: product identity comes from one active SKU version,
-  // never from free-text fields on the batch form.
+  // never from free-text fields on the batch form. Server-side search supports
+  // catalogs with thousands or tens of thousands of SKUs without UI lag.
   const [skus, setSkus] = useState<SKU[]>([]);
+  const [skuTotalActive, setSkuTotalActive] = useState(0);
+  const [skuSearchQuery, setSkuSearchQuery] = useState('');
+  const [skuSearching, setSkuSearching] = useState(false);
   const [skuId, setSkuId] = useState('');
+  const [selectedSkuObj, setSelectedSkuObj] = useState<SKU | null>(null);
+  const skuSearchSeqRef = useRef(0);
   const [showSkuForm, setShowSkuForm] = useState(false);
   const [skuDraft, setSkuDraft] = useState({ skuCode: '', gtin: '', productName: '', brand: '' });
 
   // Code formats available to this account (global + own organization/personal).
   // Managed on the top-level 「码制管理」 page; the generate panel lets the
-  // operator pick one and blocks submission when none is configured.
+  // operator pick or search in a single unified combobox.
   const [codeSchemes, setCodeSchemes] = useState<CodeScheme[]>([]);
   const [schemeOrgs, setSchemeOrgs] = useState<Array<{ id: string; name: string }>>([]);
   const [selectedSchemeId, setSelectedSchemeId] = useState('');
   const selectedScheme = codeSchemes.find((s) => s.id === selectedSchemeId) ?? codeSchemes[0] ?? null;
-  const schemeScopeLabel = (sc: CodeScheme) => {
-    if (sc.ownerOrgId) {
-      const name = schemeOrgs.find((o) => o.id === sc.ownerOrgId)?.name ?? sc.ownerOrgId;
-      if (sc.ownerUserId) {
-        return lang === 'zh-CN' ? `${name} · 私有` : `${name} · Private`;
+  const schemeScopeLabel = useCallback(
+    (sc: CodeScheme) => {
+      if (sc.ownerOrgId) {
+        const name = schemeOrgs.find((o) => o.id === sc.ownerOrgId)?.name ?? sc.ownerOrgId;
+        if (sc.ownerUserId) {
+          return lang === 'zh-CN' ? `${name} · 私有` : `${name} · Private`;
+        }
+        return name;
       }
-      return name;
-    }
-    if (sc.ownerUserId) {
-      return lang === 'zh-CN' ? '个人专属' : 'Personal';
-    }
-    return lang === 'zh-CN' ? '平台公共' : 'Platform public';
-  };
-  // Live search over the scheme dropdown: with dozens of formats an operator
-  // cannot scroll a bare <select>, so a keyword filter (prefix / length /
-  // owner) narrows the options. The current selection is never hidden.
-  const [schemeQuery, setSchemeQuery] = useState('');
-  const schemeSearch = schemeQuery.trim().toUpperCase();
-  const filteredSchemes = useMemo(() => {
-    if (!schemeSearch) return codeSchemes;
-    const matched = codeSchemes.filter(
-      (sc) =>
-        sc.prefix.toUpperCase().includes(schemeSearch) ||
-        String(sc.totalLength).includes(schemeSearch) ||
-        schemeScopeLabel(sc).toUpperCase().includes(schemeSearch) ||
-        (sc.createdBy ?? '').toUpperCase().includes(schemeSearch)
-    );
-    if (selectedScheme && !matched.some((sc) => sc.id === selectedScheme.id)) {
-      matched.unshift(selectedScheme);
-    }
-    return matched;
-  }, [codeSchemes, schemeOrgs, schemeSearch, selectedScheme, lang]);
+      if (sc.ownerUserId) {
+        return lang === 'zh-CN' ? '个人专属' : 'Personal';
+      }
+      return lang === 'zh-CN' ? '平台公共' : 'Platform public';
+    },
+    [schemeOrgs, lang]
+  );
+
+  const schemeOptions = useMemo(
+    () =>
+      codeSchemes.map((sc) => {
+        const scope = schemeScopeLabel(sc);
+        return {
+          value: sc.id,
+          label: `${sc.prefix} · ${sc.totalLength} ${lang === 'zh-CN' ? '位' : 'chars'} · ${scope}`,
+          sublabel:
+            lang === 'zh-CN'
+              ? `前缀 ${sc.prefix} · 总长 ${sc.totalLength} 位（末 2 位校验位）${sc.createdBy ? ` · 创建人 ${sc.createdBy}` : ''}`
+              : `Prefix ${sc.prefix} · ${sc.totalLength} chars (2 check digits)${sc.createdBy ? ` · by ${sc.createdBy}` : ''}`,
+          keywords: `${sc.prefix} ${sc.totalLength} ${scope} ${sc.createdBy ?? ''}`,
+        };
+      }),
+    [codeSchemes, schemeScopeLabel, lang]
+  );
+
   const [skuSaving, setSkuSaving] = useState(false);
   const [batchNo, setBatchNo] = useState(`B202612-${Math.floor(10 + Math.random() * 89)}`);
   const [origin, setOrigin] = useState('Hangzhou, CN');
   const [mfgDate, setMfgDate] = useState(new Date().toISOString().slice(0, 10));
-  const [expDate, setExpDate] = useState('2031-12-31');
+  const [expDate, setExpDate] = useState('');
   const [warrantyMonths, setWarrantyMonths] = useState('12');
   const [quantity, setQuantity] = useState('15');
   const [autoActivate, setAutoActivate] = useState(true);
@@ -178,19 +188,39 @@ export function CodesView({
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  const loadSkus = useCallback(async () => {
+  const loadSkus = useCallback(async (search = '') => {
+    const seq = ++skuSearchSeqRef.current;
+    setSkuSearching(true);
     try {
-      const res = await apiFetch<{ skus: SKU[] }>('/api/reference/skus');
-      setSkus(Array.isArray(res?.skus) ? res.skus : []);
+      const params = new URLSearchParams();
+      params.set('status', 'active');
+      params.set('page', '1');
+      params.set('pageSize', '30');
+      if (search.trim()) {
+        params.set('q', search.trim());
+      }
+      const res = await apiFetch<{ skus: SKU[]; total?: number }>(`/api/reference/skus?${params.toString()}`);
+      if (seq !== skuSearchSeqRef.current) return;
+      const list = Array.isArray(res?.skus) ? res.skus : [];
+      setSkus(list);
+      setSkuTotalActive(typeof res?.total === 'number' ? res.total : list.length);
     } catch {
-      // An empty list renders a clear "create the first SKU" hint instead.
+      if (seq !== skuSearchSeqRef.current) return;
       setSkus([]);
+      setSkuTotalActive(0);
+    } finally {
+      if (seq === skuSearchSeqRef.current) {
+        setSkuSearching(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    void loadSkus();
-  }, [loadSkus]);
+    const timer = window.setTimeout(() => {
+      void loadSkus(skuSearchQuery);
+    }, skuSearchQuery ? 200 : 0);
+    return () => window.clearTimeout(timer);
+  }, [skuSearchQuery, loadSkus]);
 
   // Load code formats available to this account for the generate panel (picker
   // + submit guard). A failed fetch is non-fatal: the panel renders the
@@ -215,7 +245,27 @@ export function CodesView({
   }, []);
 
   const activeSkus = skus.filter((k) => k.status === 'active');
-  const selectedSku = skus.find((k) => k.id === skuId);
+  const selectedSku =
+    activeSkus.find((k) => k.id === skuId) ??
+    (selectedSkuObj && selectedSkuObj.id === skuId ? selectedSkuObj : undefined);
+
+  const skuOptions = useMemo(
+    () =>
+      activeSkus.map((k) => ({
+        value: k.id,
+        label: `${k.skuCode} v${k.version} · ${k.productName}`,
+        sublabel: [
+          k.brand,
+          k.gtin ? k.gtin : lang === 'zh-CN' ? '内部标识' : 'internal ID',
+          k.spec || null,
+          k.category || null,
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        keywords: `${k.skuCode} ${k.productName} ${k.brand} ${k.gtin} ${k.spec} ${k.category}`,
+      })),
+    [activeSkus, lang]
+  );
 
   const handleCreateSku = async () => {
     setSkuSaving(true);
@@ -236,8 +286,10 @@ export function CodesView({
       );
       setShowSkuForm(false);
       setSkuDraft({ skuCode: '', gtin: '', productName: '', brand: '' });
-      await loadSkus();
+      setSkuSearchQuery('');
+      await loadSkus('');
       setSkuId(res.sku.id);
+      setSelectedSkuObj(res.sku);
     } catch (err: any) {
       toast.error(err?.message || 'Failed to create SKU');
     } finally {
@@ -704,60 +756,45 @@ export function CodesView({
             </div>
           )}
 
-          {/* Code-format picker: lists formats available to this account (global
-              + own group's public formats + your own). A keyword search narrows
-              the options when there are many formats; the current selection is
-              always kept visible. Selecting another format only changes which
-              format issues this batch. */}
+          {/* Unified single-box code-format combobox: click to browse & pick, or
+              type in the exact same box to live-filter by prefix, length, or scope. */}
           {codeSchemes.length > 0 && selectedScheme ? (
-            <div className="space-y-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <Boxes className="h-3.5 w-3.5 shrink-0" />
-                <label htmlFor="gen-scheme" className="font-medium">
-                  {lang === 'zh-CN' ? '码制' : 'Format'}:
-                </label>
-                <select
-                  id="gen-scheme"
-                  value={selectedScheme.id}
-                  onChange={(e) => setSelectedSchemeId(e.target.value)}
-                  className="max-w-[280px] rounded border border-emerald-300 bg-white px-2 py-0.5 font-mono text-xs text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200"
-                >
-                  {filteredSchemes.map((sc) => (
-                    <option key={sc.id} value={sc.id}>
-                      {sc.prefix} · {sc.totalLength} {lang === 'zh-CN' ? '位' : 'chars'} · {schemeScopeLabel(sc)}
-                    </option>
-                  ))}
-                </select>
-                {filteredSchemes.length !== codeSchemes.length && (
-                  <span className="font-mono text-emerald-600 dark:text-emerald-400/80">
-                    {lang === 'zh-CN'
-                      ? `${filteredSchemes.length}/${codeSchemes.length} 个`
-                      : `${filteredSchemes.length}/${codeSchemes.length}`}
-                  </span>
-                )}
-                <span className="font-mono">
-                  {lang === 'zh-CN' ? '前缀' : 'prefix'} {selectedScheme.prefix}
-                </span>
-                <span className="font-mono">
-                  {lang === 'zh-CN' ? `总长 ${selectedScheme.totalLength} 位` : `${selectedScheme.totalLength} chars`}
+            <div className="space-y-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-200">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-medium">
+                  <Boxes className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
+                  <label htmlFor="gen-scheme">
+                    {lang === 'zh-CN' ? '码制（可点击选择，也可直接输入搜索）' : 'Code Format (click to pick or type to search)'}
+                  </label>
+                </div>
+                <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+                  {lang === 'zh-CN'
+                    ? `前缀 ${selectedScheme.prefix} · 总长 ${selectedScheme.totalLength} 位（末 2 位校验位）`
+                    : `Prefix ${selectedScheme.prefix} · ${selectedScheme.totalLength} chars (2 check digits)`}
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <div className="relative">
-                  <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-emerald-500" />
-                  <input
-                    id="gen-scheme-search"
-                    type="text"
-                    value={schemeQuery}
-                    onChange={(e) => setSchemeQuery(e.target.value)}
-                    placeholder={lang === 'zh-CN' ? '搜索码制：前缀 / 长度 / 归属组织' : 'Search formats: prefix / length / organization'}
-                    className="w-64 rounded border border-emerald-300 bg-white py-0.5 pl-7 pr-2 text-xs text-emerald-900 placeholder:text-emerald-500/70 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200"
-                  />
-                </div>
-                <span className="text-emerald-600 dark:text-emerald-400/80">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <SearchableCombobox
+                  id="gen-scheme"
+                  size="sm"
+                  value={selectedScheme.id}
+                  options={schemeOptions}
+                  onChange={(nextId) => {
+                    if (nextId) setSelectedSchemeId(nextId);
+                  }}
+                  placeholder={
+                    lang === 'zh-CN'
+                      ? '点击选择码制，或输入前缀 / 长度 / 组织自动过滤…'
+                      : 'Select or search format by prefix, length, or organization…'
+                  }
+                  emptyText={lang === 'zh-CN' ? '无匹配码制' : 'No matching code format'}
+                  className="min-w-[280px] max-w-md flex-1"
+                  inputClassName="border-emerald-300 font-mono text-emerald-950 focus:border-emerald-600 dark:border-emerald-800 dark:text-emerald-100"
+                />
+                <span className="text-[11px] text-emerald-700/90 dark:text-emerald-400/80">
                   {lang === 'zh-CN'
-                    ? '（末 2 位为校验位；新建码制到「码制管理」）'
-                    : '(last 2 = check digits; add formats in Code Schemes)'}
+                    ? `共 ${codeSchemes.length} 个可用码制 · 新建码制请前往「码制管理」`
+                    : `${codeSchemes.length} available · Add formats in Code Schemes`}
                 </span>
               </div>
             </div>
@@ -774,24 +811,60 @@ export function CodesView({
 
           <div className="space-y-4">
             <div className="space-y-2">
-              <label htmlFor="gen-sku" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                {lang === 'zh-CN' ? '产品主数据 (SKU)' : 'Product master (SKU)'}
-              </label>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="gen-sku" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                  {lang === 'zh-CN' ? '产品主数据 (SKU)' : 'Product master (SKU)'}
+                </label>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {lang === 'zh-CN'
+                    ? '同框支持手动下拉选择，或直接输入 SKU 编码 / 产品名 / 品牌 / GTIN 实时过滤'
+                    : 'Click to browse or type SKU code, product name, brand, or GTIN to filter live'}
+                </span>
+              </div>
               <div className="flex flex-wrap items-center gap-2">
-                <select
+                <SearchableCombobox
                   id="gen-sku"
                   required
+                  clearable
                   value={skuId}
-                  onChange={(e) => setSkuId(e.target.value)}
-                  className="ergo-input block min-w-[240px] flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                >
-                  <option value="">{lang === 'zh-CN' ? '请选择 SKU' : 'Select a SKU'}</option>
-                  {activeSkus.map((k) => (
-                    <option key={k.id} value={k.id}>
-                      {k.skuCode} v{k.version} · {k.productName}
-                    </option>
-                  ))}
-                </select>
+                  selectedLabel={
+                    selectedSku ? `${selectedSku.skuCode} v${selectedSku.version} · ${selectedSku.productName}` : ''
+                  }
+                  options={skuOptions}
+                  loading={skuSearching}
+                  totalCount={skuTotalActive}
+                  onSearchChange={setSkuSearchQuery}
+                  onChange={(nextId) => {
+                    setSkuId(nextId);
+                    if (!nextId) {
+                      setSelectedSkuObj(null);
+                    } else {
+                      const found = activeSkus.find((k) => k.id === nextId);
+                      if (found) setSelectedSkuObj(found);
+                    }
+                  }}
+                  placeholder={
+                    lang === 'zh-CN'
+                      ? '点击选择 SKU，或输入编码 / 名称 / 品牌 / GTIN 自动过滤…'
+                      : 'Click to select SKU, or type code / name / brand / GTIN…'
+                  }
+                  loadingText={lang === 'zh-CN' ? '正在检索 SKU…' : 'Searching SKUs…'}
+                  emptyText={
+                    skuSearchQuery.trim()
+                      ? lang === 'zh-CN'
+                        ? '未找到匹配的生效 SKU，请更换关键词或点右侧「新建 SKU」'
+                        : 'No matching active SKU found'
+                      : lang === 'zh-CN'
+                        ? '暂无启用的 SKU'
+                        : 'No active SKUs'
+                  }
+                  moreHintText={(shown, totalCountVal) =>
+                    lang === 'zh-CN'
+                      ? `已展示前 ${shown} 条（共 ${totalCountVal.toLocaleString()} 条匹配），继续输入关键词可精准定位`
+                      : `Showing top ${shown} of ${totalCountVal.toLocaleString()} matches — type more to narrow down`
+                  }
+                  className="ergo-input min-w-[260px] flex-1"
+                />
                 <button
                   type="button"
                   onClick={() => setShowSkuForm((v) => !v)}
@@ -800,7 +873,7 @@ export function CodesView({
                   {showSkuForm ? t('cancel') : lang === 'zh-CN' ? '新建 SKU' : 'New SKU'}
                 </button>
               </div>
-              {activeSkus.length === 0 && (
+              {!skuSearching && !skuSearchQuery.trim() && skuTotalActive === 0 && (
                 <p className="text-xs text-amber-700 dark:text-amber-400">
                   {lang === 'zh-CN'
                     ? '尚无启用的 SKU：请到「主数据管理」创建，或点「新建 SKU」在此创建首条。'
@@ -922,10 +995,21 @@ export function CodesView({
                   className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
-              <div className="space-y-1">
-                <label htmlFor="gen-exp" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                  {lang === 'zh-CN' ? '有效期至' : 'Expiry date'}
-                </label>
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <label htmlFor="gen-exp" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
+                    {lang === 'zh-CN' ? '产品保质期至（选填）' : 'Product shelf-life expiry (optional)'}
+                  </label>
+                  {expDate && (
+                    <button
+                      type="button"
+                      onClick={() => setExpDate('')}
+                      className="text-[11px] text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
+                    >
+                      {lang === 'zh-CN' ? '清空' : 'Clear'}
+                    </button>
+                  )}
+                </div>
                 <input
                   id="gen-exp"
                   type="date"
@@ -933,22 +1017,69 @@ export function CodesView({
                   onChange={(e) => setExpDate(e.target.value)}
                   className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[
+                    { months: 6, zh: '6月', en: '6M' },
+                    { months: 12, zh: '1年', en: '1Y' },
+                    { months: 24, zh: '2年', en: '2Y' },
+                    { months: 36, zh: '3年', en: '3Y' },
+                    { months: 60, zh: '5年', en: '5Y' },
+                  ].map((preset) => {
+                    const targetDate = addMonthsToIsoDate(mfgDate, preset.months);
+                    const active = expDate === targetDate;
+                    return (
+                      <button
+                        key={preset.months}
+                        type="button"
+                        onClick={() => setExpDate(targetDate)}
+                        className={`rounded-md border px-2 py-0.5 text-xs font-medium transition-colors ${
+                          active
+                            ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/60 dark:text-blue-300'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {lang === 'zh-CN' ? preset.zh : preset.en}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </div>
 
-            <div className="space-y-1">
+            <div className="space-y-1.5">
               <label htmlFor="gen-warranty" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
                 {lang === 'zh-CN' ? '保修期（月，0 表示不保修）' : 'Warranty months (0 = none)'}
               </label>
-              <input
-                id="gen-warranty"
-                type="number"
-                min={0}
-                max={600}
-                value={warrantyMonths}
-                onChange={(e) => setWarrantyMonths(e.target.value)}
-                className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  id="gen-warranty"
+                  type="number"
+                  min={0}
+                  max={600}
+                  value={warrantyMonths}
+                  onChange={(e) => setWarrantyMonths(e.target.value)}
+                  className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 font-mono text-sm text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                />
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {[24, 36, 60].map((m) => {
+                    const active = warrantyMonths === String(m);
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => setWarrantyMonths(String(m))}
+                        className={`rounded-md border px-2.5 py-1 font-mono text-xs font-medium transition-colors ${
+                          active
+                            ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/60 dark:text-blue-300'
+                            : 'border-slate-200 bg-slate-50 text-slate-600 hover:border-slate-300 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/60 dark:text-slate-300 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        {lang === 'zh-CN' ? `${m} 月` : `${m}m`}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
             </div>
 
             <div className="space-y-1">
