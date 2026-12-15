@@ -322,15 +322,6 @@ export interface OrganizationInvitation {
   token?: string;
 }
 
-/** A legacy, unsigned customer code mapped to one official signed code.
- *  Aliases are query-only: they never become ownership credentials. */
-export interface CodeAlias {
-  aliasCode: string;
-  officialCode: string;
-  source: string;
-  note: string;
-  createdAt: string;
-}
 
 /** One field-level edit inside a master-data change entry. */
 export interface MasterFieldChange {
@@ -380,6 +371,7 @@ export interface SerialCodeRecord {
   code: string;
   serial: string;
   gtin: string;
+  skuCode?: string;
   batchId: string;
   batchNo: string;
   productName: string;
@@ -397,6 +389,9 @@ export interface SerialCodeRecord {
   activatedAt: string | null;
   revokedAt: string | null;
   revokeReason?: string;
+  /** Optional 1:1 bound physical product serial number (device / nameplate SN). */
+  productSn?: string | null;
+  productSnBoundAt?: string | null;
   parentBoxCode?: string;
   warrantyMonths?: number;
   outboundDate?: string | null;
@@ -588,6 +583,15 @@ export interface SMTPSettings {
   implicitTls: boolean;
 }
 
+export interface CodeAlias {
+  aliasCode: string;
+  officialCode: string;
+  source: string;
+  note?: string;
+  createdAt?: string;
+  createdBy?: string;
+}
+
 export interface SystemSettings {
   initialized: boolean;
   siteName: string;
@@ -606,6 +610,8 @@ export interface SystemSettings {
   allowAnyRegistration?: boolean;
   /** OFF blocks uninvited personal signup; organization invitations still work. */
   allowPublicDefaultOrgRegistration?: boolean;
+  /** Enable exact-match legacy alias lookup during verification. */
+  aliasLookupEnabled?: boolean;
   auditMaxRows: number;
   auditMaxDays: number;
   rateLimitMaxReq: number;
@@ -616,8 +622,6 @@ export interface SystemSettings {
   codePrefix: string;
   codeLength: number;
   codeSchemes: CodeScheme[];
-  /** When true, legacy unsigned codes resolve through /api/code-aliases. */
-  aliasLookupEnabled: boolean;
   oauth: OAuthSettings;
   /** Outbound mail relay. Older backends may omit it; components default it. */
   smtp?: SMTPSettings;
@@ -626,18 +630,14 @@ export interface SystemSettings {
 export interface VerifyResponse {
   outcome: VerifyOutcome;
   code: string;
-  /** Exactly what the customer typed (may be an unsigned legacy code). */
-  queryCode?: string;
-  /** The official signed code that owns the database row. */
-  resolvedCode?: string;
-  /** 'official' when the query was already signed, 'alias' when mapped. */
-  codeSource?: 'official' | 'alias';
   validChecksum: boolean;
   product?: {
     name: string;
     brand: string;
     gtin: string;
     batchNo: string;
+    /** Only included when this verification code is bound to a physical product SN. */
+    productSn?: string;
     origin?: string;
     mfgDate?: string;
     expDate?: string;

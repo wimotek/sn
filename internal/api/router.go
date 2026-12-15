@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -195,10 +196,12 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/codes/batch-fulfillment", s.chainPerm("codes:manage", s.handleBatchFulfillment))
 	mux.HandleFunc("GET /api/codes/{code}/detail", s.chainPerm("codes:read", s.handleCodeDetail))
 	mux.HandleFunc("POST /api/codes/{code}/epcis", s.chainPerm("codes:manage", s.handleAppendEpcis))
+	mux.HandleFunc("POST /api/codes/batch-epcis", s.chainPerm("codes:manage", s.handleBatchEpcis))
 	mux.HandleFunc("POST /api/codes/export", s.chainPerm("codes:export", s.handleExportCodes))
 	mux.HandleFunc("GET /api/import/template/{type}", s.chainPerm("codes:import", s.handleImportTemplate))
 	mux.HandleFunc("POST /api/import/batches", s.chainPerm("codes:import", s.handleImportBatches))
 	mux.HandleFunc("POST /api/import/outbound", s.chainPerm("codes:import", s.handleImportOutbound))
+	mux.HandleFunc("POST /api/import/epcis", s.chainPerm("codes:import", s.handleImportEpcis))
 
 	// Risk control
 	mux.HandleFunc("GET /api/risk/alerts", s.chainPerm("risk:read", s.handleRiskAlerts))
@@ -229,6 +232,9 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/organizations/{id}/transfer-owner", s.orgManageOnly(s.handleTransferOrgOwner))
 	mux.HandleFunc("POST /api/organizations/{id}/restore", s.requireAuth(s.handleRestoreOrganization))
 	mux.HandleFunc("DELETE /api/organizations/{id}/purge", s.requireAuth(s.handlePurgeOrganization))
+	mux.HandleFunc("PATCH /api/organizations/{id}/portal-access", s.requireAuth(s.handleToggleOrgPortalAccess))
+	mux.HandleFunc("PUT /api/organizations/{id}/portal", s.requireAuth(s.handleUpdateOrgPortal))
+	mux.HandleFunc("POST /api/organizations/{id}/portal/verify-dns", s.requireAuth(s.handleVerifyOrgPortalDNS))
 	// Super-admin safe draft code cleanup & archive vault summary
 	mux.HandleFunc("GET /api/admin/cleanup/preview", s.requireAuth(s.handleCleanupPreview))
 	mux.HandleFunc("POST /api/admin/cleanup/draft-codes", s.requireAuth(s.handleCleanupDraftCodes))
@@ -261,6 +267,11 @@ func (s *Server) Router() http.Handler {
 	mux.HandleFunc("POST /api/settings/smtp/test-connection", s.chainPerm("settings:write", s.handleTestSMTPConnection))
 	mux.HandleFunc("POST /api/settings/smtp/send-test", s.chainPerm("settings:write", s.handleSendTestSMTPEmail))
 
+	// Never let unmatched /api/* endpoints fall through to the SPA HTML fallback.
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "API endpoint not found"})
+	})
+
 	// Embedded React SPA
 	mux.Handle("/", s.spa)
 	return mux
@@ -282,16 +293,28 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
 // server at the workspace root and must never be shipped to a deployment.
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgMgr.Get()
-	// Organization membership is invite-only. The bootstrap endpoint is public,
-	// so it deliberately does NOT enumerate organizations any more.
-	writeJSON(w, http.StatusOK, map[string]any{
+	portalDomain := strings.TrimSpace(r.URL.Query().Get("portalDomain"))
+	if portalDomain == "" {
+		portalDomain = r.Header.Get("X-Forwarded-Host")
+	}
+	if portalDomain == "" {
+		portalDomain = r.Host
+	}
+	orgPortal := s.resolveOrgPortalForHost(portalDomain)
+	payload := map[string]any{
 		"initialized":       s.cfgMgr.IsInitialized(),
 		"simulationMode":    false,
 		"siteName":          cfg.SiteName,
 		"issuerUrl":         cfg.IssuerURL,
 		"allowRegistration": cfg.AllowAnyRegistration && cfg.AllowRegistration,
 		"wimotekEnabled":    cfg.OAuth.WimotekEnabled,
-	})
+	}
+	if orgPortal != nil {
+		payload["orgPortal"] = orgPortal
+	}
+	// Organization membership is invite-only. The bootstrap endpoint is public,
+	// so it deliberately does NOT enumerate organizations any more.
+	writeJSON(w, http.StatusOK, payload)
 }
 
 // setupDBRequest accepts the DSN form sent by the Setup Wizard (the single
@@ -524,11 +547,24 @@ func (s *Server) handleCompleteSetup(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func wantsJSONResponse(r *http.Request) bool {
+	accept := strings.ToLower(r.Header.Get("Accept"))
+	return strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html")
+}
+
 func (s *Server) handleGS1Resolver(w http.ResponseWriter, r *http.Request) {
 	gtin := r.PathValue("gtin")
 	serial := r.PathValue("serial")
 	cfg := s.cfgMgr.Get()
 	formatted, valid := sncrypto.ResolveSerial(serial, cfg.CodeHMACKey, cryptoSchemes(cfg))
+	if !wantsJSONResponse(r) {
+		target := formatted
+		if target == "" {
+			target = serial
+		}
+		http.Redirect(w, r, "/?verify="+url.QueryEscape(target), http.StatusFound)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"gs1:gtin":      gtin,
 		"gs1:serial":    serial,
@@ -542,14 +578,21 @@ func (s *Server) handleGS1Resolver(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleInternalResolver is the product-link resolver for internal-identity
-// products (no GS1-registered GTIN). The URL carries the SKU code and the
-// serial; the SKU is verified against the code record so a tampered SKU is
-// reported instead of silently served.
+// products (no GS1-registered GTIN). Browser scans redirect straight to the
+// public verification page (/?verify=...) so phone cameras verify in one scan.
 func (s *Server) handleInternalResolver(w http.ResponseWriter, r *http.Request) {
 	skuCode := r.PathValue("skuCode")
 	serial := r.PathValue("serial")
 	cfg := s.cfgMgr.Get()
 	formatted, valid := sncrypto.ResolveSerial(serial, cfg.CodeHMACKey, cryptoSchemes(cfg))
+	if !wantsJSONResponse(r) {
+		target := formatted
+		if target == "" {
+			target = serial
+		}
+		http.Redirect(w, r, "/?verify="+url.QueryEscape(target), http.StatusFound)
+		return
+	}
 
 	resolvedSku := ""
 	var found int

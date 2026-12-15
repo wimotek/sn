@@ -158,7 +158,7 @@ export function OrgSetupView({
               icon: <ShieldCheck className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />,
               title: L('组织隔离码制', 'Isolated Code Schemes', '組織専用コード形式'),
               desc: L(
-                '配置组织专属前缀与码长，与平台公共码制及其他企业码制互不干扰。',
+                '配置组织专属前缀与码长，与其他企业及个人码制严格隔离、互不干扰。',
                 'Configure dedicated serial prefixes and lengths isolated per organization.',
                 '組織固有のプレフィックスやコード長を他社と完全分離して運用。'
               ),

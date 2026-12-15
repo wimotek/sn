@@ -11,6 +11,9 @@ import {
   canSeeDealerRule,
   isArchivedScheme,
   canSeeSchemeRule,
+  normalizeOptionalGtin,
+  hasValidGtin,
+  buildCodeVerifyUrl,
   computePurgeAfterIso,
   isEligibleForDraftCleanup,
 } from './masterDataRules.ts';
@@ -93,16 +96,31 @@ test('canSeeDealerRule strictly blocks archived and empty-org dealers from non-s
   assert.equal(canSeeDealerRule(superAdmin, { orgId: '', contractStatus: 'archived' }), true);
 });
 
-test('canSeeSchemeRule keeps archived org schemes isolated to super admin while preserving platform-public', () => {
+test('canSeeSchemeRule treats unowned legacy platform-public and archived schemes as super-admin custody only', () => {
   const superAdmin = { isSuperAdmin: true, userId: 'u-super', orgId: '' };
   const orgBUser = { isSuperAdmin: false, userId: 'u-b', orgId: 'org-b', isOrgAdmin: true };
+  const personalUser = { isSuperAdmin: false, userId: 'u-p', orgId: '', isOrgAdmin: false };
 
-  // Genuine platform-public scheme is visible to all
-  const publicScheme = { status: 'active', ownerOrgId: '', ownerUserId: '', archivedFromOrgId: '' };
-  assert.equal(isArchivedScheme(publicScheme), false);
-  assert.equal(canSeeSchemeRule(orgBUser, publicScheme), true);
+  // Unowned legacy platform-public scheme is strictly isolated (never visible to non-super tenants)
+  const legacyPublic = { status: 'active', ownerOrgId: '', ownerUserId: '', archivedFromOrgId: '' };
+  assert.equal(isArchivedScheme(legacyPublic), true);
+  assert.equal(canSeeSchemeRule(orgBUser, legacyPublic), false);
+  assert.equal(canSeeSchemeRule(personalUser, legacyPublic), false);
+  assert.equal(canSeeSchemeRule(superAdmin, legacyPublic), true);
 
-  // Archived org scheme (even with empty ownerOrgId) is NEVER visible to other orgs
+  // Org-shared scheme is visible only to members of that org and super admin
+  const orgBScheme = { status: 'active', ownerOrgId: 'org-b', ownerUserId: '', archivedFromOrgId: '' };
+  assert.equal(isArchivedScheme(orgBScheme), false);
+  assert.equal(canSeeSchemeRule(orgBUser, orgBScheme), true);
+  assert.equal(canSeeSchemeRule(personalUser, orgBScheme), false);
+
+  // Personal scheme is visible only to creator and super admin
+  const personalScheme = { status: 'active', ownerOrgId: '', ownerUserId: 'u-p', archivedFromOrgId: '' };
+  assert.equal(isArchivedScheme(personalScheme), false);
+  assert.equal(canSeeSchemeRule(personalUser, personalScheme), true);
+  assert.equal(canSeeSchemeRule(orgBUser, personalScheme), false);
+
+  // Archived org scheme is NEVER visible to other orgs
   const archivedOrgScheme = { status: 'archived', ownerOrgId: '', ownerUserId: '', archivedFromOrgId: 'org-a' };
   assert.equal(isArchivedScheme(archivedOrgScheme), true);
   assert.equal(canSeeSchemeRule(orgBUser, archivedOrgScheme), false);
@@ -112,6 +130,43 @@ test('canSeeSchemeRule keeps archived org schemes isolated to super admin while 
   const retiredOrphan = { status: 'retired', ownerOrgId: '', ownerUserId: '', archivedFromOrgId: 'org-a' };
   assert.equal(isArchivedScheme(retiredOrphan), true);
   assert.equal(canSeeSchemeRule(orgBUser, retiredOrphan), false);
+});
+
+test('normalizeOptionalGtin and buildCodeVerifyUrl strip 00000000000000 placeholders and pick clean QR links', () => {
+  assert.equal(normalizeOptionalGtin(''), '');
+  assert.equal(normalizeOptionalGtin('00000000000000'), '');
+  assert.equal(normalizeOptionalGtin('00000000'), '');
+  assert.equal(hasValidGtin('00000000000000'), false);
+  assert.equal(normalizeOptionalGtin('6971234567892'), '06971234567892');
+  assert.equal(hasValidGtin('06971234567892'), true);
+
+  assert.equal(
+    buildCodeVerifyUrl('https://verify.example.com/', {
+      gtin: '06971234567892',
+      skuCode: 'SKU-01',
+      code: 'SN-1234-5678-90AB-CD',
+      serial: 'SN1234567890ABCD',
+    }),
+    'https://verify.example.com/01/06971234567892/21/SN1234567890ABCD'
+  );
+  // Zero placeholder GTIN must NOT produce /01/00000000000000/21/...
+  assert.equal(
+    buildCodeVerifyUrl('https://verify.example.com', {
+      gtin: '00000000000000',
+      skuCode: 'WM-SENS-01',
+      code: 'SN-1234-5678-90AB-CD',
+      serial: 'SN1234567890ABCD',
+    }),
+    'https://verify.example.com/p/WM-SENS-01/SN-1234-5678-90AB-CD'
+  );
+  assert.equal(
+    buildCodeVerifyUrl('https://verify.example.com', {
+      gtin: '',
+      skuCode: '',
+      code: 'SN-1234-5678-90AB-CD',
+    }),
+    'https://verify.example.com/?verify=SN-1234-5678-90AB-CD'
+  );
 });
 
 test('computePurgeAfterIso clamps retention window between 7 and 365 days', () => {

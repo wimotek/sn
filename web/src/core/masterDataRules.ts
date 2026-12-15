@@ -87,17 +87,65 @@ export function canSeeDealerRule(
 }
 
 /**
+ * Normalize an optional GS1 GTIN: empty strings and all-zero placeholders
+ * (such as legacy "00000000000000") are treated as absent ("") so products
+ * without a GS1-registered GTIN cleanly use internal SKU identity instead.
+ */
+export function normalizeOptionalGtin(raw?: string | null): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (!digits || /^0+$/.test(digits)) return '';
+  return digits.length >= 8 && digits.length <= 14 ? digits.padStart(14, '0') : digits;
+}
+
+export function hasValidGtin(raw?: string | null): boolean {
+  const digits = String(raw || '').replace(/\D/g, '');
+  return digits.length >= 8 && digits.length <= 14 && !/^0+$/.test(digits);
+}
+
+/**
+ * Build the scannable QR verification URL for a serial code.
+ * - With a valid GS1 GTIN: canonical GS1 Digital Link (/01/{gtin}/21/{serial})
+ * - Without a GTIN (internal-identity product): /p/{skuCode}/{serial}
+ * - Fallback when SKU code is unavailable: /?verify={code}
+ */
+export function buildCodeVerifyUrl(
+  issuerUrl: string,
+  opts: { gtin?: string | null; skuCode?: string | null; code: string; serial?: string | null }
+): string {
+  const base = String(issuerUrl || '').trim().replace(/\/+$/, '');
+  const cleanGtin = normalizeOptionalGtin(opts.gtin);
+  const serialPart = (opts.serial || opts.code || '').replace(/[^A-Za-z0-9]/g, '').toUpperCase() || opts.code;
+  if (cleanGtin && hasValidGtin(cleanGtin)) {
+    return `${base}/01/${cleanGtin}/21/${encodeURIComponent(serialPart)}`;
+  }
+  const cleanSku = String(opts.skuCode || '').trim();
+  if (cleanSku) {
+    return `${base}/p/${encodeURIComponent(cleanSku)}/${encodeURIComponent(opts.code)}`;
+  }
+  return `${base}/?verify=${encodeURIComponent(opts.code)}`;
+}
+
+/**
  * Strict multi-tenant visibility for code schemes:
- * - Archived schemes (or schemes archived from a closed org with empty ownerOrgId)
- *   are strictly visible ONLY to platform super admins — never downgraded to platform-public.
+ * - Platform-public (unowned: empty ownerOrgId AND empty ownerUserId) schemes are
+ *   retired from multi-tenant use and placed under super-admin archive custody,
+ *   matching the strict organization isolation model used for dealers.
+ * - Archived schemes (or detached/unowned schemes) are strictly visible ONLY to
+ *   platform super admins — never exposed to non-super tenants.
  */
 export function isArchivedScheme(scheme: {
   status?: string | null;
   ownerOrgId?: string | null;
+  ownerUserId?: string | null;
   archivedFromOrgId?: string | null;
 }): boolean {
   if ((scheme.status || '').toLowerCase() === 'archived') return true;
-  return Boolean(scheme.archivedFromOrgId && !(scheme.ownerOrgId || '').trim());
+  const sOrg = (scheme.ownerOrgId || '').trim();
+  const sUser = (scheme.ownerUserId || '').trim();
+  if (scheme.archivedFromOrgId && !sOrg) return true;
+  // Unowned legacy "platform-public" schemes are treated as archived custody
+  if (!sOrg && !sUser) return true;
+  return false;
 }
 
 export function canSeeSchemeRule(
@@ -113,8 +161,7 @@ export function canSeeSchemeRule(
   if (isArchivedScheme(scheme)) return false;
   const sOrg = (scheme.ownerOrgId || '').trim();
   const sUser = (scheme.ownerUserId || '').trim();
-  if (!sOrg && !sUser) return true; // Explicit platform-public scheme
-  if (!sOrg && sUser) return sUser === viewer.userId;
+  if (!sOrg && sUser) return sUser === viewer.userId; // Personal creator-only scheme
   const uOrg = (viewer.orgId || '').trim();
   if (!uOrg || uOrg !== sOrg) return false;
   if (!sUser) return true; // Org-shared scheme

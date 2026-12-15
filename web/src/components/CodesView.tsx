@@ -1,10 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   Boxes,
   CheckCircle2,
+  Cpu,
   Database,
   Download,
   FileSpreadsheet,
+  GitBranch,
+  Link2,
   Plus,
   QrCode,
   Search,
@@ -27,10 +31,12 @@ import type {
   SKU,
   WarrantyPolicy,
 } from '../core/types';
+import { normalizeOptionalGtin } from '../core/masterDataRules';
 import { addMonthsToIsoDate } from '../core/skuCatalog';
 import { useT } from '../i18n/translations';
 import { ApiError, apiFetch, downloadBlob } from '../lib/api';
 import { SearchableCombobox } from './SearchableCombobox';
+import { SnBindingPanel } from './SnBindingPanel';
 import { useToast } from './ToastProvider';
 import { TraceabilityTimeline } from './TraceabilityTimeline';
 
@@ -72,11 +78,14 @@ export function CodesView({
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [batchFilter, setBatchFilter] = useState('all');
+  const [snFilter, setSnFilter] = useState<'all' | 'bound' | 'unbound'>('all');
   const [riskOnly, setRiskOnly] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
   // Expandable panels (normal card forms obey .ergo-input!)
-  const [activePanel, setActivePanel] = useState<'none' | 'generate' | 'batches' | 'import' | 'outbound'>('none');
+  const [activePanel, setActivePanel] = useState<
+    'none' | 'generate' | 'batches' | 'sn_bind' | 'import' | 'outbound' | 'batch_epcis'
+  >('none');
   // Batch rows whose code list is expanded (batch-list panel).
   const [expandedBatchId, setExpandedBatchId] = useState<string | null>(null);
 
@@ -89,9 +98,9 @@ export function CodesView({
   const [skuSearching, setSkuSearching] = useState(false);
   const [skuId, setSkuId] = useState('');
   const [selectedSkuObj, setSelectedSkuObj] = useState<SKU | null>(null);
-  const skuSearchSeqRef = useRef(0);
   const [showSkuForm, setShowSkuForm] = useState(false);
   const [skuDraft, setSkuDraft] = useState({ skuCode: '', gtin: '', productName: '', brand: '' });
+  const skuSearchSeqRef = useRef(0);
 
   // Code formats available to this account (global + own organization/personal).
   // Managed on the top-level 「码制管理」 page; the generate panel lets the
@@ -112,28 +121,23 @@ export function CodesView({
       if (sc.ownerUserId) {
         return lang === 'zh-CN' ? '个人专属' : 'Personal';
       }
-      return lang === 'zh-CN' ? '平台公共' : 'Platform public';
+      return lang === 'zh-CN' ? '归档托管' : 'Archived custody';
     },
     [schemeOrgs, lang]
   );
-
-  const schemeOptions = useMemo(
+  const schemeComboboxOptions = useMemo(
     () =>
-      codeSchemes.map((sc) => {
-        const scope = schemeScopeLabel(sc);
-        return {
-          value: sc.id,
-          label: `${sc.prefix} · ${sc.totalLength} ${lang === 'zh-CN' ? '位' : 'chars'} · ${scope}`,
-          sublabel:
-            lang === 'zh-CN'
-              ? `前缀 ${sc.prefix} · 总长 ${sc.totalLength} 位（末 2 位校验位）${sc.createdBy ? ` · 创建人 ${sc.createdBy}` : ''}`
-              : `Prefix ${sc.prefix} · ${sc.totalLength} chars (2 check digits)${sc.createdBy ? ` · by ${sc.createdBy}` : ''}`,
-          keywords: `${sc.prefix} ${sc.totalLength} ${scope} ${sc.createdBy ?? ''}`,
-        };
-      }),
-    [codeSchemes, schemeScopeLabel, lang]
+      codeSchemes.map((sc) => ({
+        value: sc.id,
+        label: `${sc.prefix} · ${sc.totalLength} ${lang === 'zh-CN' ? '位' : 'chars'} · ${schemeScopeLabel(sc)}`,
+        sublabel:
+          lang === 'zh-CN'
+            ? `前缀 ${sc.prefix} · 总长 ${sc.totalLength} 位（含末 2 位校验位）`
+            : `Prefix ${sc.prefix} · ${sc.totalLength} chars (last 2 = check digits)`,
+        keywords: `${sc.prefix} ${sc.totalLength} ${schemeScopeLabel(sc)} ${sc.createdBy ?? ''}`,
+      })),
+    [codeSchemes, lang, schemeScopeLabel]
   );
-
   const [skuSaving, setSkuSaving] = useState(false);
   const [batchNo, setBatchNo] = useState(`B202612-${Math.floor(10 + Math.random() * 89)}`);
   const [origin, setOrigin] = useState('Hangzhou, CN');
@@ -149,8 +153,8 @@ export function CodesView({
   const [csvText, setCsvText] = useState('');
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
-  /** Which importer the panel is wired to: batch generation or outbound sheet. */
-  const [importMode, setImportMode] = useState<'batches' | 'outbound'>('batches');
+  /** Which importer the panel is wired to: batch generation, outbound sheet, or EPCIS events. */
+  const [importMode, setImportMode] = useState<'batches' | 'outbound' | 'epcis'>('batches');
   /** A filled-in .xlsx is sent as base64 and parsed by the backend. */
   const [xlsxBase64, setXlsxBase64] = useState('');
   const [xlsxFileName, setXlsxFileName] = useState('');
@@ -164,18 +168,50 @@ export function CodesView({
   const [outboundSubmitting, setOutboundSubmitting] = useState(false);
   const [outboundError, setOutboundError] = useState<string | null>(null);
 
+  // Batch EPCIS append (selected codes or whole batch)
+  const [batchEpcisScope, setBatchEpcisScope] = useState<'selected' | 'batch'>('batch');
+  const [batchEpcisBatchNo, setBatchEpcisBatchNo] = useState('');
+  const [batchEpcisStep, setBatchEpcisStep] = useState<EpcisBizStep>('shipping');
+  const [batchEpcisDisp, setBatchEpcisDisp] = useState<EpcisDisposition>('in_transit');
+  const [batchEpcisLoc, setBatchEpcisLoc] = useState('Regional Distribution Hub');
+  const [batchEpcisNote, setBatchEpcisNote] = useState('');
+  const [batchEpcisSubmitting, setBatchEpcisSubmitting] = useState(false);
+  const [batchEpcisError, setBatchEpcisError] = useState<string | null>(null);
+
   // Detail Modal (centered dialog: full-width inputs allowed)
   const [detail, setDetail] = useState<CodeDetailResponse | null>(null);
+  const [clientQrDataUrl, setClientQrDataUrl] = useState('');
   const [epcisStep, setEpcisStep] = useState<EpcisBizStep>('receiving');
   const [epcisDisp, setEpcisDisp] = useState<EpcisDisposition>('sellable_accessible');
   const [epcisLoc, setEpcisLoc] = useState('Shanghai Flagship Store');
   const [epcisNote, setEpcisNote] = useState('');
+
+  // Generate a client-side scannable QR fallback when the backend omits qrDataUrl (e.g. Go binary).
+  useEffect(() => {
+    let cancelled = false;
+    if (!detail || detail.qrDataUrl || !detail.gs1DigitalLink) {
+      setClientQrDataUrl('');
+      return;
+    }
+    QRCode.toDataURL(detail.gs1DigitalLink, { width: 280, margin: 1 })
+      .then((url) => {
+        if (!cancelled) setClientQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setClientQrDataUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [detail]);
 
   // Fulfillment / warranty registration inside detail dialog (P1: by master-data id)
   const [fulfillmentOutbound, setFulfillmentOutbound] = useState('');
   const [fulfillmentDealerId, setFulfillmentDealerId] = useState('');
   const [fulfillmentPolicyId, setFulfillmentPolicyId] = useState('');
   const [fulfillmentStatus, setFulfillmentStatus] = useState('active');
+  const [detailSnDraft, setDetailSnDraft] = useState('');
+  const [detailSnSaving, setDetailSnSaving] = useState(false);
 
   // Authorized region and warranty terms are derived from the selected records.
   const selectedDealer = dealers.find((d) => d.id === fulfillmentDealerId);
@@ -188,17 +224,16 @@ export function CodesView({
     return () => window.clearTimeout(timer);
   }, [query]);
 
-  const loadSkus = useCallback(async (search = '') => {
+  const loadSkus = useCallback(async (q: string = '') => {
     const seq = ++skuSearchSeqRef.current;
     setSkuSearching(true);
     try {
-      const params = new URLSearchParams();
-      params.set('status', 'active');
-      params.set('page', '1');
-      params.set('pageSize', '30');
-      if (search.trim()) {
-        params.set('q', search.trim());
-      }
+      const params = new URLSearchParams({
+        status: 'active',
+        page: '1',
+        pageSize: '30',
+      });
+      if (q.trim()) params.set('q', q.trim());
       const res = await apiFetch<{ skus: SKU[]; total?: number }>(`/api/reference/skus?${params.toString()}`);
       if (seq !== skuSearchSeqRef.current) return;
       const list = Array.isArray(res?.skus) ? res.skus : [];
@@ -206,19 +241,19 @@ export function CodesView({
       setSkuTotalActive(typeof res?.total === 'number' ? res.total : list.length);
     } catch {
       if (seq !== skuSearchSeqRef.current) return;
+      // An empty list renders a clear "create the first SKU" hint instead.
       setSkus([]);
       setSkuTotalActive(0);
     } finally {
-      if (seq === skuSearchSeqRef.current) {
-        setSkuSearching(false);
-      }
+      if (seq === skuSearchSeqRef.current) setSkuSearching(false);
     }
   }, []);
 
+  // Debounced server-side SKU search for the generate-batch combobox
   useEffect(() => {
     const timer = window.setTimeout(() => {
       void loadSkus(skuSearchQuery);
-    }, skuSearchQuery ? 200 : 0);
+    }, skuSearchQuery.trim() ? 180 : 0);
     return () => window.clearTimeout(timer);
   }, [skuSearchQuery, loadSkus]);
 
@@ -245,20 +280,20 @@ export function CodesView({
   }, []);
 
   const activeSkus = skus.filter((k) => k.status === 'active');
-  const selectedSku =
-    activeSkus.find((k) => k.id === skuId) ??
-    (selectedSkuObj && selectedSkuObj.id === skuId ? selectedSkuObj : undefined);
-
-  const skuOptions = useMemo(
+  const selectedSku = useMemo(
+    () => activeSkus.find((k) => k.id === skuId) ?? (selectedSkuObj?.id === skuId ? selectedSkuObj : undefined),
+    [activeSkus, skuId, selectedSkuObj]
+  );
+  const skuComboboxOptions = useMemo(
     () =>
       activeSkus.map((k) => ({
         value: k.id,
         label: `${k.skuCode} v${k.version} · ${k.productName}`,
         sublabel: [
-          k.brand,
-          k.gtin ? k.gtin : lang === 'zh-CN' ? '内部标识' : 'internal ID',
-          k.spec || null,
-          k.category || null,
+          k.brand || (lang === 'zh-CN' ? '未填品牌' : 'No brand'),
+          normalizeOptionalGtin(k.gtin) || (lang === 'zh-CN' ? '内部标识' : 'Internal ID'),
+          k.spec,
+          k.category,
         ]
           .filter(Boolean)
           .join(' · '),
@@ -286,10 +321,10 @@ export function CodesView({
       );
       setShowSkuForm(false);
       setSkuDraft({ skuCode: '', gtin: '', productName: '', brand: '' });
-      setSkuSearchQuery('');
-      await loadSkus('');
       setSkuId(res.sku.id);
       setSelectedSkuObj(res.sku);
+      setSkuSearchQuery('');
+      await loadSkus('');
     } catch (err: any) {
       toast.error(err?.message || 'Failed to create SKU');
     } finally {
@@ -304,6 +339,7 @@ export function CodesView({
       const params = new URLSearchParams();
       if (statusFilter !== 'all') params.set('status', statusFilter);
       if (batchFilter !== 'all') params.set('batchNo', batchFilter);
+      if (snFilter !== 'all') params.set('snFilter', snFilter);
       if (riskOnly) params.set('riskOnly', 'true');
       if (debouncedQuery) params.set('q', debouncedQuery);
 
@@ -338,7 +374,7 @@ export function CodesView({
     } finally {
       if (seq === requestSeqRef.current) setLoading(false);
     }
-  }, [statusFilter, batchFilter, riskOnly, debouncedQuery, lang, toast]);
+  }, [statusFilter, batchFilter, snFilter, riskOnly, debouncedQuery, lang, toast]);
 
   const loadReference = useCallback(async () => {
     try {
@@ -534,6 +570,24 @@ export function CodesView({
           setXlsxFileName('');
           setCsvText('');
         }
+      } else if (importMode === 'epcis') {
+        const res = await apiFetch<{ appended: number; skipped?: string[] }>(
+          '/api/import/epcis',
+          { method: 'POST', body: { csvText } }
+        );
+        const skippedCount = res.skipped?.length ?? 0;
+        const suffix = skippedCount > 0 ? (lang === 'zh-CN' ? `，跳过 ${skippedCount} 行` : `, ${skippedCount} skipped`) : '';
+        toast.success(
+          lang === 'zh-CN'
+            ? `EPCIS 批量导入完成：成功追加 ${res.appended} 条溯源事件${suffix}`
+            : `EPCIS import complete: ${res.appended} events appended${suffix}`
+        );
+        if (res.skipped && res.skipped.length > 0) {
+          setImportError(res.skipped.slice(0, 5).join(' / '));
+        } else {
+          setCsvText('');
+          setActivePanel('none');
+        }
       } else {
         const res = await apiFetch<{ importedBatches: number; generatedCodes: number }>(
           '/api/import/batches',
@@ -552,6 +606,56 @@ export function CodesView({
       setImportError(err.message || 'CSV import failed');
     } finally {
       setImporting(false);
+    }
+  };
+
+  const handleBatchEpcisSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBatchEpcisError(null);
+    if (batchEpcisScope === 'selected' && selected.size === 0) {
+      setBatchEpcisError(lang === 'zh-CN' ? '请先在下方列表勾选防伪码，或切换为「按整批追加」' : 'Select codes in the table or switch to batch mode');
+      return;
+    }
+    if (batchEpcisScope === 'batch' && !batchEpcisBatchNo) {
+      setBatchEpcisError(lang === 'zh-CN' ? '请选择要追加溯源事件的批次' : 'Select a batch first');
+      return;
+    }
+    setBatchEpcisSubmitting(true);
+    try {
+      const payload =
+        batchEpcisScope === 'selected'
+          ? {
+              codes: Array.from(selected),
+              eventType: 'ObjectEvent',
+              bizStep: batchEpcisStep,
+              disposition: batchEpcisDisp,
+              bizLocation: batchEpcisLoc.trim() || 'Regional Distribution Hub',
+              note: batchEpcisNote.trim(),
+            }
+          : {
+              batchNo: batchEpcisBatchNo,
+              eventType: 'ObjectEvent',
+              bizStep: batchEpcisStep,
+              disposition: batchEpcisDisp,
+              bizLocation: batchEpcisLoc.trim() || 'Regional Distribution Hub',
+              note: batchEpcisNote.trim(),
+            };
+      const res = await apiFetch<{ appended: number }>('/api/codes/batch-epcis', {
+        method: 'POST',
+        body: payload,
+      });
+      toast.success(
+        lang === 'zh-CN'
+          ? `已批量写入 ${res.appended} 条 OpenEPCIS 溯源事件`
+          : `Appended ${res.appended} EPCIS traceability events`
+      );
+      setBatchEpcisNote('');
+      setActivePanel('none');
+      await loadCodes();
+    } catch (err: any) {
+      setBatchEpcisError(err.message || 'Batch EPCIS failed');
+    } finally {
+      setBatchEpcisSubmitting(false);
     }
   };
 
@@ -600,12 +704,59 @@ export function CodesView({
     try {
       const res = await apiFetch<CodeDetailResponse>(`/api/codes/${encodeURIComponent(code)}/detail`);
       setDetail(res);
+      setDetailSnDraft(res.record.productSn || '');
       setFulfillmentOutbound(res.record.outboundDate || new Date().toISOString().slice(0, 10));
       setFulfillmentDealerId(res.record.dealerId || '');
       setFulfillmentPolicyId(res.record.policyId || `wrp-${res.record.warrantyMonths || 12}m-v1`);
       setFulfillmentStatus(res.record.warrantyStatus || 'active');
     } catch (err: any) {
       toast.error(err.message);
+    }
+  };
+
+  const handleSaveProductSn = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!detail) return;
+    setDetailSnSaving(true);
+    try {
+      await apiFetch(`/api/codes/${encodeURIComponent(detail.record.code)}/product-sn`, {
+        method: 'PUT',
+        body: { productSn: detailSnDraft.trim() },
+      });
+      toast.success(
+        detailSnDraft.trim()
+          ? lang === 'zh-CN'
+            ? `已绑定产品 SN：${detailSnDraft.trim()}`
+            : `Product SN saved: ${detailSnDraft.trim()}`
+          : lang === 'zh-CN'
+            ? '已解绑产品 SN（公开查询时将不显示 SN）'
+            : 'Product SN cleared'
+      );
+      await openDetail(detail.record.code);
+      await loadCodes();
+    } catch (err: any) {
+      toast.error(err?.message || (lang === 'zh-CN' ? '保存产品 SN 失败' : 'Failed to save product SN'));
+    } finally {
+      setDetailSnSaving(false);
+    }
+  };
+
+  const handleClearProductSn = async () => {
+    if (!detail || !detail.record.productSn) return;
+    setDetailSnSaving(true);
+    try {
+      await apiFetch(`/api/codes/${encodeURIComponent(detail.record.code)}/product-sn`, {
+        method: 'PUT',
+        body: { productSn: '' },
+      });
+      setDetailSnDraft('');
+      toast.success(lang === 'zh-CN' ? '已解除产品 SN 绑定' : 'Product SN unbound');
+      await openDetail(detail.record.code);
+      await loadCodes();
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to unbind product SN');
+    } finally {
+      setDetailSnSaving(false);
     }
   };
 
@@ -690,6 +841,18 @@ export function CodesView({
           </button>
           <button
             type="button"
+            onClick={() => setActivePanel(activePanel === 'sn_bind' ? 'none' : 'sn_bind')}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              activePanel === 'sn_bind'
+                ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-300'
+                : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+            }`}
+          >
+            <Link2 className="h-3.5 w-3.5" />
+            {lang === 'zh-CN' ? 'SN 绑定台' : 'Bind Product SN'}
+          </button>
+          <button
+            type="button"
             onClick={() => setActivePanel(activePanel === 'import' ? 'none' : 'import')}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
           >
@@ -713,6 +876,33 @@ export function CodesView({
             {lang === 'zh-CN' ? '批量出库' : 'Batch outbound'}
           </button>
           <button
+            id="btn-open-batch-epcis"
+            type="button"
+            onClick={() => {
+              const next = activePanel === 'batch_epcis' ? 'none' : 'batch_epcis';
+              if (next === 'batch_epcis') {
+                if (selected.size > 0) {
+                  setBatchEpcisScope('selected');
+                } else {
+                  setBatchEpcisScope('batch');
+                  if (!batchEpcisBatchNo) {
+                    setBatchEpcisBatchNo(batchFilter !== 'all' ? batchFilter : (batches[0]?.batchNo ?? ''));
+                  }
+                }
+                setBatchEpcisError(null);
+              }
+              setActivePanel(next);
+            }}
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3.5 py-2 text-xs font-medium transition-colors whitespace-nowrap ${
+              activePanel === 'batch_epcis'
+                ? 'border-blue-600 bg-blue-50 text-blue-700 dark:border-blue-500 dark:bg-blue-950/50 dark:text-blue-300'
+                : 'border-slate-300 bg-white text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+            }`}
+          >
+            <GitBranch className="h-3.5 w-3.5" />
+            {lang === 'zh-CN' ? '批量 EPCIS' : 'Batch EPCIS'}
+          </button>
+          <button
             type="button"
             onClick={() => void handleExport('csv')}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-medium text-slate-800 transition-colors hover:bg-slate-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
@@ -729,6 +919,17 @@ export function CodesView({
           </button>
         </div>
       </div>
+
+      {/* Collapsible Panel: 1:1 Product SN Binding Workbench */}
+      {activePanel === 'sn_bind' && (
+        <SnBindingPanel
+          lang={lang}
+          batches={batches}
+          codes={codes}
+          onClose={() => setActivePanel('none')}
+          onBoundSuccess={() => void loadCodes()}
+        />
+      )}
 
       {/* Collapsible Panel: Generate Cryptographic Batch (ergo-input strictly applied) */}
       {activePanel === 'generate' && (
@@ -756,45 +957,42 @@ export function CodesView({
             </div>
           )}
 
-          {/* Unified single-box code-format combobox: click to browse & pick, or
-              type in the exact same box to live-filter by prefix, length, or scope. */}
+          {/* Code-format picker: unified single-box searchable combobox (click to pick or type to auto-filter). */}
           {codeSchemes.length > 0 && selectedScheme ? (
-            <div className="space-y-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-200">
+            <div className="space-y-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-3 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-200">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-medium">
+                <label htmlFor="gen-scheme" className="inline-flex items-center gap-1.5 font-medium">
                   <Boxes className="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400" />
-                  <label htmlFor="gen-scheme">
-                    {lang === 'zh-CN' ? '码制（可点击选择，也可直接输入搜索）' : 'Code Format (click to pick or type to search)'}
-                  </label>
-                </div>
+                  {lang === 'zh-CN' ? '码制（可点击选择，也可直接输入搜索）' : 'Code format (click to select or type to filter)'}
+                </label>
                 <span className="font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
                   {lang === 'zh-CN'
                     ? `前缀 ${selectedScheme.prefix} · 总长 ${selectedScheme.totalLength} 位（末 2 位校验位）`
-                    : `Prefix ${selectedScheme.prefix} · ${selectedScheme.totalLength} chars (2 check digits)`}
+                    : `Prefix ${selectedScheme.prefix} · ${selectedScheme.totalLength} chars (last 2 = check)`}
                 </span>
               </div>
-              <div className="flex flex-wrap items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-3">
                 <SearchableCombobox
                   id="gen-scheme"
                   size="sm"
                   value={selectedScheme.id}
-                  options={schemeOptions}
-                  onChange={(nextId) => {
-                    if (nextId) setSelectedSchemeId(nextId);
+                  options={schemeComboboxOptions}
+                  onChange={(val) => {
+                    if (val) setSelectedSchemeId(val);
                   }}
                   placeholder={
                     lang === 'zh-CN'
-                      ? '点击选择码制，或输入前缀 / 长度 / 组织自动过滤…'
-                      : 'Select or search format by prefix, length, or organization…'
+                      ? '选择或输入前缀 / 长度 / 归属组织自动过滤…'
+                      : 'Select or type prefix / length / org to filter…'
                   }
-                  emptyText={lang === 'zh-CN' ? '无匹配码制' : 'No matching code format'}
-                  className="min-w-[280px] max-w-md flex-1"
-                  inputClassName="border-emerald-300 font-mono text-emerald-950 focus:border-emerald-600 dark:border-emerald-800 dark:text-emerald-100"
+                  emptyText={lang === 'zh-CN' ? '未找到匹配的码制' : 'No matching code formats'}
+                  className="min-w-[260px] flex-1 max-w-lg"
+                  inputClassName="font-mono border-emerald-300 dark:border-emerald-700"
                 />
-                <span className="text-[11px] text-emerald-700/90 dark:text-emerald-400/80">
+                <span className="text-[11px] text-emerald-700/80 dark:text-emerald-400/80">
                   {lang === 'zh-CN'
                     ? `共 ${codeSchemes.length} 个可用码制 · 新建码制请前往「码制管理」`
-                    : `${codeSchemes.length} available · Add formats in Code Schemes`}
+                    : `${codeSchemes.length} available · manage formats in Code Schemes`}
                 </span>
               </div>
             </div>
@@ -811,14 +1009,14 @@ export function CodesView({
 
           <div className="space-y-4">
             <div className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <label htmlFor="gen-sku" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
                   {lang === 'zh-CN' ? '产品主数据 (SKU)' : 'Product master (SKU)'}
                 </label>
                 <span className="text-[11px] text-slate-500 dark:text-slate-400">
                   {lang === 'zh-CN'
                     ? '同框支持手动下拉选择，或直接输入 SKU 编码 / 产品名 / 品牌 / GTIN 实时过滤'
-                    : 'Click to browse or type SKU code, product name, brand, or GTIN to filter live'}
+                    : 'Click to pick or type SKU code / product / brand / GTIN to filter live'}
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -830,18 +1028,14 @@ export function CodesView({
                   selectedLabel={
                     selectedSku ? `${selectedSku.skuCode} v${selectedSku.version} · ${selectedSku.productName}` : ''
                   }
-                  options={skuOptions}
-                  loading={skuSearching}
+                  options={skuComboboxOptions}
                   totalCount={skuTotalActive}
-                  onSearchChange={setSkuSearchQuery}
-                  onChange={(nextId) => {
-                    setSkuId(nextId);
-                    if (!nextId) {
-                      setSelectedSkuObj(null);
-                    } else {
-                      const found = activeSkus.find((k) => k.id === nextId);
-                      if (found) setSelectedSkuObj(found);
-                    }
+                  loading={skuSearching}
+                  onSearchChange={(q) => setSkuSearchQuery(q)}
+                  onChange={(val) => {
+                    setSkuId(val);
+                    const found = activeSkus.find((k) => k.id === val) ?? null;
+                    setSelectedSkuObj(found);
                   }}
                   placeholder={
                     lang === 'zh-CN'
@@ -852,28 +1046,28 @@ export function CodesView({
                   emptyText={
                     skuSearchQuery.trim()
                       ? lang === 'zh-CN'
-                        ? '未找到匹配的生效 SKU，请更换关键词或点右侧「新建 SKU」'
-                        : 'No matching active SKU found'
+                        ? `未找到包含「${skuSearchQuery.trim()}」的生效 SKU`
+                        : `No active SKU matching "${skuSearchQuery.trim()}"`
                       : lang === 'zh-CN'
-                        ? '暂无启用的 SKU'
-                        : 'No active SKUs'
+                        ? '暂无生效 SKU，请点击右侧「新建 SKU」创建'
+                        : 'No active SKU yet — click "New SKU"'
                   }
-                  moreHintText={(shown, totalCountVal) =>
+                  moreHintText={(shown, total) =>
                     lang === 'zh-CN'
-                      ? `已展示前 ${shown} 条（共 ${totalCountVal.toLocaleString()} 条匹配），继续输入关键词可精准定位`
-                      : `Showing top ${shown} of ${totalCountVal.toLocaleString()} matches — type more to narrow down`
+                      ? `已显示前 ${shown} 条，共 ${total.toLocaleString()} 个生效 SKU — 继续输入关键词精准过滤`
+                      : `Showing ${shown} of ${total.toLocaleString()} active SKUs — type more to narrow`
                   }
                   className="ergo-input min-w-[260px] flex-1"
                 />
                 <button
                   type="button"
                   onClick={() => setShowSkuForm((v) => !v)}
-                  className="rounded-lg border border-blue-300 bg-blue-50 px-3 py-2 text-xs font-medium text-blue-800 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-200"
+                  className="whitespace-nowrap rounded-lg border border-blue-300 bg-blue-50 px-3 py-2 text-xs font-medium text-blue-800 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-200"
                 >
                   {showSkuForm ? t('cancel') : lang === 'zh-CN' ? '新建 SKU' : 'New SKU'}
                 </button>
               </div>
-              {!skuSearching && !skuSearchQuery.trim() && skuTotalActive === 0 && (
+              {!skuSearching && skuTotalActive === 0 && !skuSearchQuery.trim() && (
                 <p className="text-xs text-amber-700 dark:text-amber-400">
                   {lang === 'zh-CN'
                     ? '尚无启用的 SKU：请到「主数据管理」创建，或点「新建 SKU」在此创建首条。'
@@ -888,8 +1082,8 @@ export function CodesView({
                     <span>{lang === 'zh-CN' ? '品牌' : 'Brand'}: <b className="font-medium">{selectedSku.brand}</b></span>
                     <span>
                       GTIN:{' '}
-                      {selectedSku.gtin ? (
-                        <b className="font-mono font-medium">{selectedSku.gtin}</b>
+                      {normalizeOptionalGtin(selectedSku.gtin) ? (
+                        <b className="font-mono font-medium">{normalizeOptionalGtin(selectedSku.gtin)}</b>
                       ) : (
                         <span className="rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[11px] font-normal text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
                           {lang === 'zh-CN' ? '内部标识（无 GTIN）' : 'internal ID (no GTIN)'}
@@ -998,7 +1192,7 @@ export function CodesView({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
                   <label htmlFor="gen-exp" className="block text-sm font-medium text-slate-700 dark:text-slate-300">
-                    {lang === 'zh-CN' ? '产品保质期至（选填）' : 'Product shelf-life expiry (optional)'}
+                    {lang === 'zh-CN' ? '产品保质期至（选填）' : 'Product shelf-life / expiry (optional)'}
                   </label>
                   {expDate && (
                     <button
@@ -1199,7 +1393,7 @@ export function CodesView({
                           </td>
                           <td className="px-3 py-2.5 font-mono text-slate-700 dark:text-slate-300">{b.sku}</td>
                           <td className="px-3 py-2.5 font-mono text-slate-700 dark:text-slate-300">
-                            {b.gtin || (lang === 'zh-CN' ? '—（内部标识）' : '— (internal ID)')}
+                            {normalizeOptionalGtin(b.gtin) || (lang === 'zh-CN' ? '—（内部标识）' : '— (internal ID)')}
                           </td>
                           <td className="px-3 py-2.5 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300">
                             {b.totalCodes}
@@ -1414,6 +1608,178 @@ export function CodesView({
         </form>
       )}
 
+      {/* Collapsible Panel: Batch Append EPCIS Traceability Events */}
+      {activePanel === 'batch_epcis' && (
+        <form
+          onSubmit={handleBatchEpcisSubmit}
+          className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 space-y-4"
+        >
+          <div className="flex items-center justify-between border-b border-slate-100 pb-3 dark:border-slate-800">
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                {lang === 'zh-CN' ? '批量追加 OpenEPCIS 2.0 溯源事件' : 'Batch Append OpenEPCIS 2.0 Events'}
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                {lang === 'zh-CN'
+                  ? '无需逐枚点开修改：可一键为已勾选防伪码或整个批次统一写入物流、质检、收货、上架等溯源节点；也可在「批量导入 → EPCIS 溯源」通过 CSV 批量导入。'
+                  : 'Append a traceability milestone to selected codes or an entire batch at once, or upload a CSV under Import -> EPCIS.'}
+              </p>
+            </div>
+            <button
+              type="button"
+              aria-label={t('close')}
+              onClick={() => setActivePanel('none')}
+              className="rounded p-1 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          {batchEpcisError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-700 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-300">
+              {batchEpcisError}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              {lang === 'zh-CN' ? '目标范围' : 'Target scope'}
+            </span>
+            <div className="flex items-center rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => setBatchEpcisScope('selected')}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                  batchEpcisScope === 'selected'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                }`}
+              >
+                {lang === 'zh-CN' ? `已勾选防伪码 (${selected.size})` : `Selected codes (${selected.size})`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setBatchEpcisScope('batch')}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                  batchEpcisScope === 'batch'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-700 dark:text-white'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400'
+                }`}
+              >
+                {lang === 'zh-CN' ? '按整批追加' : 'Whole batch'}
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            {batchEpcisScope === 'batch' && (
+              <div className="space-y-1">
+                <label htmlFor="batch-epcis-batch" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  {lang === 'zh-CN' ? '选择批次' : 'Batch'}
+                </label>
+                <select
+                  id="batch-epcis-batch"
+                  value={batchEpcisBatchNo}
+                  onChange={(e) => setBatchEpcisBatchNo(e.target.value)}
+                  className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  <option value="">{lang === 'zh-CN' ? '请选择批次' : 'Select a batch'}</option>
+                  {batches.map((b) => (
+                    <option key={b.id} value={b.batchNo}>
+                      {b.batchNo} · {b.productName} ({b.totalCodes})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <label htmlFor="batch-epcis-step" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '业务环节 (bizStep)' : 'Business step (bizStep)'}
+              </label>
+              <select
+                id="batch-epcis-step"
+                value={batchEpcisStep}
+                onChange={(e) => setBatchEpcisStep(e.target.value as EpcisBizStep)}
+                className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="commissioning">commissioning（赋码生产）</option>
+                <option value="packing">packing（装箱聚合）</option>
+                <option value="inspecting">inspecting（质检抽检）</option>
+                <option value="shipping">shipping（出库发运）</option>
+                <option value="receiving">receiving（渠道收货）</option>
+                <option value="stocking">stocking（门店上架）</option>
+                <option value="retail_selling">retail_selling（终端售出）</option>
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="batch-epcis-disp" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '流转状态 (disposition)' : 'Disposition'}
+              </label>
+              <select
+                id="batch-epcis-disp"
+                value={batchEpcisDisp}
+                onChange={(e) => setBatchEpcisDisp(e.target.value as EpcisDisposition)}
+                className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              >
+                <option value="active">active（有效）</option>
+                <option value="in_transit">in_transit（在途）</option>
+                <option value="sellable_accessible">sellable_accessible（可售）</option>
+                <option value="retail_sold">retail_sold（已售）</option>
+                <option value="recalled">recalled（召回）</option>
+              </select>
+            </div>
+
+            <div className="space-y-1">
+              <label htmlFor="batch-epcis-loc" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '业务节点 / 仓库地点' : 'Business location'}
+              </label>
+              <input
+                id="batch-epcis-loc"
+                type="text"
+                value={batchEpcisLoc}
+                onChange={(e) => setBatchEpcisLoc(e.target.value)}
+                placeholder={lang === 'zh-CN' ? '如：华东仓 / 上海旗舰店' : 'e.g. East China Hub'}
+                className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+
+            <div className="space-y-1 sm:col-span-2">
+              <label htmlFor="batch-epcis-note" className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                {lang === 'zh-CN' ? '备注说明（可选）' : 'Note (optional)'}
+              </label>
+              <input
+                id="batch-epcis-note"
+                type="text"
+                value={batchEpcisNote}
+                onChange={(e) => setBatchEpcisNote(e.target.value)}
+                placeholder={lang === 'zh-CN' ? '如：顺丰冷链发往华南总代，运单号 SF123456' : 'e.g. Dispatched via cold-chain carrier'}
+                className="ergo-input block w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              />
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3">
+            <button
+              id="btn-submit-batch-epcis"
+              type="submit"
+              disabled={batchEpcisSubmitting}
+              className="rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600"
+            >
+              {batchEpcisSubmitting ? t('loading') : lang === 'zh-CN' ? '确认批量追加 EPCIS' : 'Append EPCIS Events'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setActivePanel('none')}
+              className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
+            >
+              {t('cancel')}
+            </button>
+          </div>
+        </form>
+      )}
+
       {/* Collapsible Panel: CSV Import & Templates */}
       {activePanel === 'import' && (
         <form
@@ -1443,6 +1809,7 @@ export function CodesView({
                 [
                   { key: 'batches' as const, zh: '批次生码', en: 'Batch generation' },
                   { key: 'outbound' as const, zh: '出库登记', en: 'Outbound' },
+                  { key: 'epcis' as const, zh: 'EPCIS 溯源', en: 'EPCIS events' },
                 ]
               ).map((mode) => (
                 <button
@@ -1582,7 +1949,9 @@ export function CodesView({
               placeholder={
                 importMode === 'outbound'
                   ? 'batch_no,code,dealer_id,policy_id,outbound_date'
-                  : 'sku_id,gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate'
+                  : importMode === 'epcis'
+                    ? 'code,batch_no,event_type,biz_step,disposition,read_point,biz_location,note'
+                    : 'sku_id,gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate'
               }
               className="ergo-input block rounded-lg border border-slate-300 bg-white px-3.5 py-2 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
@@ -1591,6 +1960,13 @@ export function CodesView({
                 {lang === 'zh-CN'
                   ? 'code 留空表示整批出库；每行必须带 dealer_id，policy_id 可留空沿用批次默认政策。'
                   : 'Leave code empty to ship the whole batch; dealer_id is required and policy_id falls back to the batch default.'}
+              </p>
+            )}
+            {importMode === 'epcis' && (
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {lang === 'zh-CN'
+                  ? '每行填写 code（针对单枚防伪码）或 batch_no（针对整批防伪码）即可批量追加 OpenEPCIS 2.0 溯源事件。'
+                  : 'Provide either code (single serial) or batch_no (whole batch) on each row to bulk-append OpenEPCIS 2.0 events.'}
               </p>
             )}
           </div>
@@ -1609,7 +1985,9 @@ export function CodesView({
                 setCsvText(
                   importMode === 'outbound'
                     ? 'batch_no,dealer_id,policy_id,outbound_date\nB202612-IMP,dlr-1a2b3c,,2026-12-08'
-                    : 'sku_id,gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate\n,06971234567991,SN-IMP-01,Imported Smart Watch Seal,Chronos Lab,B202612-IMP,Shenzhen CN,2026-12-01,2029-12-01,8,true'
+                    : importMode === 'epcis'
+                      ? `code,batch_no,event_type,biz_step,disposition,read_point,biz_location,note\n,${batches[0]?.batchNo || 'B202612-01'},ObjectEvent,shipping,in_transit,urn:epc:id:sgln:0697123.00001.0,Shanghai Logistics Hub,Bulk CSV dispatch`
+                      : 'sku_id,gtin,sku,product_name,brand,batch_no,origin,mfg_date,exp_date,quantity,auto_activate\n,06971234567991,SN-IMP-01,Imported Smart Watch Seal,Chronos Lab,B202612-IMP,Shenzhen CN,2026-12-01,2029-12-01,8,true'
                 )
               }
               className="rounded-lg border border-slate-300 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300"
@@ -1629,8 +2007,12 @@ export function CodesView({
               aria-label={t('search')}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={lang === 'zh-CN' ? '搜索防伪码 / 产品 / 批次 / GTIN' : 'Search code, product, batch...'}
-              className="w-56 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+              placeholder={
+                lang === 'zh-CN'
+                  ? '搜索防伪码 / 产品 SN / 产品 / 批次 / GTIN'
+                  : 'Search code, product SN, product, batch...'
+              }
+              className="w-64 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
 
             <div className="flex items-center rounded-lg bg-slate-100 p-0.5 dark:bg-slate-800">
@@ -1664,6 +2046,17 @@ export function CodesView({
               ))}
             </select>
 
+            <select
+              aria-label={lang === 'zh-CN' ? '按产品 SN 绑定状态筛选' : 'Filter by Product SN binding'}
+              value={snFilter}
+              onChange={(e) => setSnFilter(e.target.value as 'all' | 'bound' | 'unbound')}
+              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+            >
+              <option value="all">{lang === 'zh-CN' ? '全部 SN 状态' : 'All SN'}</option>
+              <option value="bound">{lang === 'zh-CN' ? '已绑产品 SN' : 'SN Bound'}</option>
+              <option value="unbound">{lang === 'zh-CN' ? '未绑产品 SN' : 'Unbound'}</option>
+            </select>
+
             <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
               <input
                 type="checkbox"
@@ -1687,6 +2080,18 @@ export function CodesView({
               >
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 {t('batchActivate')}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setBatchEpcisScope('selected');
+                  setBatchEpcisError(null);
+                  setActivePanel('batch_epcis');
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-blue-300 bg-blue-50 px-2.5 py-1 text-xs font-medium text-blue-800 hover:bg-blue-100 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-300"
+              >
+                <GitBranch className="h-3.5 w-3.5" />
+                {lang === 'zh-CN' ? '批量追加 EPCIS' : 'Batch EPCIS'}
               </button>
               <button
                 type="button"
@@ -1715,6 +2120,7 @@ export function CodesView({
                   />
                 </th>
                 <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '加密防伪码' : 'Serial Code'}</th>
+                <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '产品 SN' : 'Product SN'}</th>
                 <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '产品与批次' : 'Product / Batch'}</th>
                 <th className="px-3 py-2.5 font-medium">{lang === 'zh-CN' ? '状态' : 'Status'}</th>
                 <th className="px-3 py-2.5 font-medium text-right">{lang === 'zh-CN' ? '扫码次数' : 'Scans'}</th>
@@ -1725,13 +2131,13 @@ export function CodesView({
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80">
               {loading ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
                     {t('loading')}
                   </td>
                 </tr>
               ) : loadError ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center">
+                  <td colSpan={8} className="px-4 py-8 text-center">
                     <div className="text-rose-600 dark:text-rose-400">{loadError}</div>
                     <button
                       type="button"
@@ -1744,7 +2150,7 @@ export function CodesView({
                 </tr>
               ) : codes.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="px-4 py-8 text-center text-slate-500">
+                  <td colSpan={8} className="px-4 py-8 text-center text-slate-500">
                     {t('noData')}
                   </td>
                 </tr>
@@ -1771,10 +2177,24 @@ export function CodesView({
                         )}
                       </div>
                     </td>
+                    <td className="px-3 py-2.5 font-mono whitespace-nowrap">
+                      {c.productSn ? (
+                        <span className="font-medium text-blue-700 dark:text-blue-300">{c.productSn}</span>
+                      ) : (
+                        <span className="text-slate-400 dark:text-slate-600">-</span>
+                      )}
+                    </td>
                     <td className="px-3 py-2.5">
                       <div className="font-medium text-slate-900 dark:text-slate-100">{c.productName}</div>
                       <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        {c.batchNo} · GTIN {c.gtin}
+                        {c.batchNo} ·{' '}
+                        {normalizeOptionalGtin(c.gtin) ? (
+                          <>GTIN {normalizeOptionalGtin(c.gtin)}</>
+                        ) : (
+                          <span className="rounded bg-amber-50 px-1 py-0.5 font-sans text-[10px] text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
+                            {lang === 'zh-CN' ? '内部标识（无 GTIN）' : 'Internal ID (no GTIN)'}
+                          </span>
+                        )}
                       </div>
                       {(c.dealerName || c.outboundDate) && (
                         <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
@@ -1835,8 +2255,8 @@ export function CodesView({
                 </h2>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {detail.record.productName} · {detail.record.batchNo} ·{' '}
-                  {detail.record.gtin ? (
-                    <>GTIN {detail.record.gtin}</>
+                  {normalizeOptionalGtin(detail.record.gtin) ? (
+                    <>GTIN {normalizeOptionalGtin(detail.record.gtin)}</>
                   ) : (
                     <span className="rounded bg-amber-50 px-1.5 py-0.5 font-sans text-[11px] text-amber-700 dark:bg-amber-500/10 dark:text-amber-400">
                       {lang === 'zh-CN' ? '内部标识（无 GTIN）' : 'internal ID (no GTIN)'}
@@ -1856,10 +2276,10 @@ export function CodesView({
 
             <div className="mt-5 grid grid-cols-1 gap-6 sm:grid-cols-12">
               <div className="flex flex-col items-center justify-center rounded-lg border border-slate-200 bg-slate-50 p-4 sm:col-span-5 dark:border-slate-800 dark:bg-slate-950">
-                {detail.qrDataUrl ? (
+                {detail.qrDataUrl || clientQrDataUrl ? (
                   <img
-                    src={detail.qrDataUrl}
-                    alt={`GS1 QR for ${detail.record.code}`}
+                    src={detail.qrDataUrl || clientQrDataUrl}
+                    alt={`QR code for ${detail.record.code}`}
                     className="h-44 w-44 rounded bg-white p-2"
                   />
                 ) : (
@@ -1868,25 +2288,85 @@ export function CodesView({
                 <div className="mt-3 w-full break-all text-center font-mono text-[11px] text-slate-600 dark:text-slate-400">
                   {detail.gs1DigitalLink}
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    void navigator.clipboard.writeText(detail.gs1DigitalLink);
-                    toast.success(t('copied'));
-                  }}
-                  className="mt-2.5 rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                >
-                  {lang === 'zh-CN'
-                    ? detail.record.gtin
-                      ? '复制 GS1 Digital Link'
-                      : '复制商品链接'
-                    : detail.record.gtin
-                      ? 'Copy GS1 Link'
-                      : 'Copy product link'}
-                </button>
+                <div className="mt-2.5 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void navigator.clipboard.writeText(detail.gs1DigitalLink);
+                      toast.success(t('copied'));
+                    }}
+                    className="rounded-md border border-slate-300 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                  >
+                    {lang === 'zh-CN'
+                      ? normalizeOptionalGtin(detail.record.gtin)
+                        ? '复制 GS1 查验链接'
+                        : '复制扫码查验链接'
+                      : normalizeOptionalGtin(detail.record.gtin)
+                        ? 'Copy GS1 Link'
+                        : 'Copy Verify Link'}
+                  </button>
+                  {(detail.qrDataUrl || clientQrDataUrl) && (
+                    <a
+                      href={detail.qrDataUrl || clientQrDataUrl}
+                      download={`${detail.record.code}-qr.png`}
+                      className="inline-flex items-center gap-1 rounded-md border border-blue-300 bg-blue-50 px-3 py-1 text-xs font-medium text-blue-700 hover:bg-blue-100 dark:border-blue-800 dark:bg-blue-950/40 dark:text-blue-300"
+                    >
+                      <Download className="h-3 w-3" />
+                      {lang === 'zh-CN' ? '下载二维码' : 'Download QR'}
+                    </a>
+                  )}
+                </div>
               </div>
 
               <div className="space-y-4 sm:col-span-7">
+                {/* 1:1 Product SN Binding Card */}
+                <div className="rounded-lg border border-blue-200/80 bg-blue-50/40 p-3 dark:border-blue-900/60 dark:bg-blue-950/20">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 text-xs font-semibold text-blue-900 dark:text-blue-200">
+                      <Cpu className="h-3.5 w-3.5 text-blue-600 dark:text-blue-400" />
+                      <span>{lang === 'zh-CN' ? '产品 SN（一对一追踪）' : 'Product SN (1:1 Tracking)'}</span>
+                    </div>
+                    {detail.record.productSn ? (
+                      <span className="font-mono text-xs font-semibold text-blue-700 dark:text-blue-300">
+                        {detail.record.productSn}
+                      </span>
+                    ) : (
+                      <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                        {lang === 'zh-CN' ? '未绑定（查询时不显示）' : 'Unbound (hidden on verify)'}
+                      </span>
+                    )}
+                  </div>
+                  <form onSubmit={handleSaveProductSn} className="mt-2 flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      aria-label={lang === 'zh-CN' ? '产品 SN 号' : 'Product SN'}
+                      spellCheck={false}
+                      value={detailSnDraft}
+                      onChange={(e) => setDetailSnDraft(e.target.value)}
+                      disabled={detail.record.status === 'revoked'}
+                      placeholder={lang === 'zh-CN' ? '输入机身 SN 号（留空即不显示）' : 'Enter physical SN (leave blank to hide)'}
+                      className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 focus:border-blue-600 focus:outline-none disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="submit"
+                      disabled={detailSnSaving || detail.record.status === 'revoked'}
+                      className="rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
+                    >
+                      {detailSnSaving ? t('loading') : lang === 'zh-CN' ? '保存 SN' : 'Save SN'}
+                    </button>
+                    {detail.record.productSn && (
+                      <button
+                        type="button"
+                        disabled={detailSnSaving}
+                        onClick={() => void handleClearProductSn()}
+                        className="rounded-lg border border-rose-200 bg-white px-2.5 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-900 dark:bg-slate-900 dark:text-rose-300"
+                      >
+                        {lang === 'zh-CN' ? '解绑' : 'Unbind'}
+                      </button>
+                    )}
+                  </form>
+                </div>
+
                 <div className="rounded-lg border border-slate-200 p-3 dark:border-slate-800">
                   <div className="mb-2 text-xs font-semibold text-slate-700 dark:text-slate-300">
                     {lang === 'zh-CN' ? '履约与保修' : 'Fulfillment & warranty'}

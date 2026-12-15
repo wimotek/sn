@@ -22,9 +22,9 @@ func TestEmptyCodeSchemeRegistryIsPreserved(t *testing.T) {
 		t.Fatal("ActiveCodeScheme() reported a format for an empty registry")
 	}
 
-	// Entries with invalid status are repaired, but an empty registry stays empty.
+	// Entries with invalid status and a valid owner are repaired, while an empty registry stays empty.
 	repaired := normalizeSchemes([]CodeScheme{
-		{ID: "fmt-1", Prefix: "WX", TotalLength: 12, Status: "unknown"},
+		{ID: "fmt-1", Prefix: "WX", TotalLength: 12, Status: "unknown", OwnerOrgID: "org-1"},
 	})
 	if len(repaired) != 1 {
 		t.Fatalf("normalizeSchemes() returned %d entries, want 1", len(repaired))
@@ -33,10 +33,18 @@ func TestEmptyCodeSchemeRegistryIsPreserved(t *testing.T) {
 		t.Fatalf("lone entry status = %q, want active", repaired[0].Status)
 	}
 
-	// Multiple active rows collapse to exactly one.
+	// Unowned legacy platform-public schemes are automatically archived into super-admin custody.
+	archivedLegacy := normalizeSchemes([]CodeScheme{
+		{ID: "fmt-legacy", Prefix: "SN", TotalLength: 16, Status: "active"},
+	})
+	if len(archivedLegacy) != 1 || archivedLegacy[0].Status != "archived" {
+		t.Fatalf("unowned legacy scheme was not archived: %+v", archivedLegacy)
+	}
+
+	// Multiple active rows for the same owner collapse to exactly one.
 	deduped := normalizeSchemes([]CodeScheme{
-		{ID: "fmt-1", Prefix: "WX", TotalLength: 12, Status: "active"},
-		{ID: "fmt-2", Prefix: "AB", TotalLength: 10, Status: "active"},
+		{ID: "fmt-1", Prefix: "WX", TotalLength: 12, Status: "active", OwnerOrgID: "org-1"},
+		{ID: "fmt-2", Prefix: "AB", TotalLength: 10, Status: "active", OwnerOrgID: "org-1"},
 	})
 	if len(deduped) != 2 || deduped[0].Status != "active" || deduped[1].Status != "retired" {
 		t.Fatalf("normalizeSchemes() did not enforce a single active row: %+v", deduped)
@@ -91,12 +99,12 @@ func TestCompleteSetupKeepsEmptyRegistry(t *testing.T) {
 		t.Fatalf("CompleteSetup() seeded %d code schemes: %+v", len(cfg.CodeSchemes), cfg.CodeSchemes)
 	}
 
-	// An explicitly configured registry survives setup untouched.
+	// An explicitly configured org-owned registry survives setup untouched.
 	dir2 := t.TempDir()
 	m2 := NewManager(dir2)
 	next2 := m2.Get()
 	next2.CodeSchemes = []CodeScheme{
-		{ID: "fmt-1", Prefix: "WX", TotalLength: 12, Status: "active", CreatedAt: "2026-01-01T00:00:00Z"},
+		{ID: "fmt-1", Prefix: "WX", TotalLength: 12, Status: "active", OwnerOrgID: "org-1", CreatedAt: "2026-01-01T00:00:00Z"},
 	}
 	if err := m2.CompleteSetup(next2); err != nil {
 		t.Fatal(err)
@@ -107,16 +115,16 @@ func TestCompleteSetupKeepsEmptyRegistry(t *testing.T) {
 	}
 }
 
-// Multiple active schemes may coexist across owners. A caller sees only the
-// global scheme plus the one owned by their group; retired and other groups'
-// entries are excluded from generation but stay in the full registry for
-// verification.
+// Multiple active schemes may coexist across owners. Platform-public (unowned)
+// schemes are completely discontinued: a caller sees only their own org's
+// schemes; archived/retired and other groups' entries are excluded from
+// generation but stay in the full registry for verification.
 func TestAvailableCodeSchemesOwnerScoping(t *testing.T) {
 	cfg := Config{CodeSchemes: []CodeScheme{
-		{ID: "fmt-1", Prefix: "GL", TotalLength: 12, Status: "active"},
+		{ID: "fmt-1", Prefix: "GL", TotalLength: 12, Status: "active"}, // legacy unowned -> treated as archived
 		{ID: "fmt-2", Prefix: "G1", TotalLength: 10, Status: "active", OwnerOrgID: "grp-1"},
 		{ID: "fmt-3", Prefix: "G2", TotalLength: 14, Status: "active", OwnerOrgID: "grp-2"},
-		{ID: "fmt-4", Prefix: "OLD", TotalLength: 12, Status: "retired"},
+		{ID: "fmt-4", Prefix: "OLD", TotalLength: 12, Status: "retired", OwnerOrgID: "grp-1"},
 	}}
 
 	cases := []struct {
@@ -124,10 +132,10 @@ func TestAvailableCodeSchemesOwnerScoping(t *testing.T) {
 		user  string
 		want  []string
 	}{
-		{"", "", []string{"GL"}},
-		{"grp-1", "u1", []string{"GL", "G1"}},
-		{"grp-2", "u2", []string{"GL", "G2"}},
-		{"grp-unknown", "u3", []string{"GL"}},
+		{"", "", []string{}},
+		{"grp-1", "u1", []string{"G1"}},
+		{"grp-2", "u2", []string{"G2"}},
+		{"grp-unknown", "u3", []string{}},
 	}
 	for _, tc := range cases {
 		got := []string{}
@@ -150,12 +158,11 @@ func TestAvailableCodeSchemesOwnerScoping(t *testing.T) {
 
 // Creator isolation is the strictest layer of the visibility model. A scheme
 // bound to a specific user (OwnerUserID set) is visible ONLY to its creator,
-// to the group's public rows, and to global rows — never to other members of
-// the same group. This is what prevents one operator from seeing or re-using
-// another operator's private format inside a shared group.
+// alongside their group's org-shared rows — never to other members of the same
+// group, and legacy unowned rows are never exposed for new generation.
 func TestAvailableCodeSchemesCreatorIsolation(t *testing.T) {
 	cfg := Config{CodeSchemes: []CodeScheme{
-		{ID: "fmt-g", Prefix: "GL", TotalLength: 12, Status: "active"},                                             // global
+		{ID: "fmt-g", Prefix: "GL", TotalLength: 12, Status: "active"},                                             // legacy unowned
 		{ID: "fmt-pub", Prefix: "GP", TotalLength: 13, Status: "active", OwnerOrgID: "grp-1"},                      // group public
 		{ID: "fmt-a", Prefix: "AA", TotalLength: 10, Status: "active", OwnerOrgID: "grp-1", OwnerUserID: "alice"},  // alice's private
 		{ID: "fmt-b", Prefix: "BB", TotalLength: 11, Status: "active", OwnerOrgID: "grp-1", OwnerUserID: "bob"},    // bob's private
@@ -169,11 +176,11 @@ func TestAvailableCodeSchemesCreatorIsolation(t *testing.T) {
 		user  string
 		want  []string
 	}{
-		{"global only user has no group", "", "nobody", []string{"GL"}},
-		{"alice sees global + group public + her private", "grp-1", "alice", []string{"GL", "GP", "AA"}},
-		{"bob sees global + group public + his private, NOT alice's", "grp-1", "bob", []string{"GL", "GP", "BB"}},
-		{"carol in grp-2 sees only global", "grp-2", "carol", []string{"GL", "XX"}},
-		{"a stranger in grp-1 sees only global + group public", "grp-1", "eve", []string{"GL", "GP"}},
+		{"user with no group sees nothing", "", "nobody", []string{}},
+		{"alice sees group public + her private", "grp-1", "alice", []string{"GP", "AA"}},
+		{"bob sees group public + his private, NOT alice's", "grp-1", "bob", []string{"GP", "BB"}},
+		{"carol in grp-2 sees only her private", "grp-2", "carol", []string{"XX"}},
+		{"a stranger in grp-1 sees only group public", "grp-1", "eve", []string{"GP"}},
 	}
 	for _, tc := range cases {
 		got := []string{}
@@ -198,46 +205,45 @@ func TestAvailableCodeSchemesCreatorIsolation(t *testing.T) {
 
 func TestAvailableCodeSchemesPersonalAndSuperAdmin(t *testing.T) {
 	cfg := Config{CodeSchemes: []CodeScheme{
-		{ID: "fmt-pub", Prefix: "GL", TotalLength: 12, Status: "active"},
+		{ID: "fmt-pub", Prefix: "GL", TotalLength: 12, Status: "active"}, // legacy unowned -> archived
 		{ID: "fmt-p1", Prefix: "P1", TotalLength: 10, Status: "active", OwnerUserID: "alice"},
 		{ID: "fmt-p2", Prefix: "P2", TotalLength: 10, Status: "active", OwnerUserID: "bob"},
 		{ID: "fmt-org", Prefix: "AC", TotalLength: 12, Status: "active", OwnerOrgID: "org-acme"},
 		{ID: "fmt-off", Prefix: "OF", TotalLength: 12, Status: "disabled", OwnerOrgID: "org-acme"},
 	}}
 
-	// Alice (personal account, no org) sees platform public + her own personal scheme only.
+	// Alice (personal account, no org) sees her own personal scheme only.
 	aliceGot := []string{}
 	for _, s := range cfg.AvailableCodeSchemesFor("", "alice", false) {
 		aliceGot = append(aliceGot, s.Prefix)
 	}
-	if len(aliceGot) != 2 || aliceGot[0] != "GL" || aliceGot[1] != "P1" {
-		t.Fatalf("alice got %v, want [GL P1]", aliceGot)
+	if len(aliceGot) != 1 || aliceGot[0] != "P1" {
+		t.Fatalf("alice got %v, want [P1]", aliceGot)
 	}
 
-	// Super admin sees every active scheme, with platform-public listed first.
+	// Super admin sees every active owned scheme (legacy unowned GL is excluded).
 	superGot := []string{}
 	for _, s := range cfg.AvailableCodeSchemesFor("", "root", true) {
 		superGot = append(superGot, s.Prefix)
 	}
-	if len(superGot) != 4 || superGot[0] != "GL" {
-		t.Fatalf("super admin got %v, want 4 active schemes starting with GL", superGot)
+	if len(superGot) != 3 {
+		t.Fatalf("super admin got %v, want 3 active owned schemes (excluding legacy unowned GL)", superGot)
 	}
 }
 
-// Restart regression: the old global "one active row" normalizer silently
-// retired every group scheme on reboot. Each owner must keep its own active
-// row, disabled rows must stay disabled, and a second pass must be a no-op.
+// Restart regression: each owner must keep its own active row, legacy unowned
+// rows stay archived, disabled rows stay disabled, and a second pass is a no-op.
 func TestNormalizeSchemesOwnerScopedAndRestartStable(t *testing.T) {
 	in := []CodeScheme{
 		{ID: "fmt-1", Prefix: "GL", TotalLength: 12, Status: "active"},
 		{ID: "fmt-2", Prefix: "G1", TotalLength: 10, Status: "active", OwnerOrgID: "grp-1"},
 		{ID: "fmt-3", Prefix: "G1D", TotalLength: 11, Status: "disabled", OwnerOrgID: "grp-1"},
 		{ID: "fmt-4", Prefix: "G2", TotalLength: 14, Status: "active", OwnerOrgID: "grp-2"},
-		{ID: "fmt-5", Prefix: "OLD", TotalLength: 12, Status: "retired"},
-		{ID: "fmt-6", Prefix: "BAD", TotalLength: 9, Status: "unknown"},
+		{ID: "fmt-5", Prefix: "OLD", TotalLength: 12, Status: "retired", OwnerOrgID: "grp-1"},
+		{ID: "fmt-6", Prefix: "BAD", TotalLength: 9, Status: "unknown", OwnerOrgID: "grp-1"},
 	}
 	first := normalizeSchemes(in)
-	want := []string{"active", "active", "disabled", "active", "retired", "retired"}
+	want := []string{"archived", "active", "disabled", "active", "retired", "retired"}
 	if len(first) != len(want) {
 		t.Fatalf("normalizeSchemes returned %d entries, want %d", len(first), len(want))
 	}
@@ -262,8 +268,8 @@ func TestNormalizeSchemesOwnerScopedAndRestartStable(t *testing.T) {
 // silently undone by the legacy revival fallback.
 func TestNormalizeSchemesRespectsExplicitDisable(t *testing.T) {
 	got := normalizeSchemes([]CodeScheme{
-		{ID: "fmt-1", Prefix: "AA", TotalLength: 12, Status: "disabled"},
-		{ID: "fmt-2", Prefix: "BB", TotalLength: 12, Status: "retired"},
+		{ID: "fmt-1", Prefix: "AA", TotalLength: 12, Status: "disabled", OwnerOrgID: "org-1"},
+		{ID: "fmt-2", Prefix: "BB", TotalLength: 12, Status: "retired", OwnerOrgID: "org-1"},
 	})
 	if got[0].Status != "disabled" || got[1].Status != "retired" {
 		t.Fatalf("explicit disable was overridden: %+v", got)
@@ -273,12 +279,12 @@ func TestNormalizeSchemesRespectsExplicitDisable(t *testing.T) {
 	}
 }
 
-// A legacy config whose rows are all retired (written by the old single-active
-// build) must still be able to generate codes after upgrade.
+// A legacy config whose owned rows are all retired (written by the old
+// single-active build) must still be able to generate codes after upgrade.
 func TestNormalizeSchemesRevivesLegacyRegistry(t *testing.T) {
 	got := normalizeSchemes([]CodeScheme{
-		{ID: "fmt-1", Prefix: "AA", TotalLength: 12, Status: "retired"},
-		{ID: "fmt-2", Prefix: "BB", TotalLength: 14, Status: "retired"},
+		{ID: "fmt-1", Prefix: "AA", TotalLength: 12, Status: "retired", OwnerOrgID: "org-1"},
+		{ID: "fmt-2", Prefix: "BB", TotalLength: 14, Status: "retired", OwnerOrgID: "org-1"},
 	})
 	if got[0].Status != "retired" || got[1].Status != "active" {
 		t.Fatalf("legacy registry was not revived at the newest row: %+v", got)
@@ -288,7 +294,7 @@ func TestNormalizeSchemesRevivesLegacyRegistry(t *testing.T) {
 // Upgrade migration: a config.json written by a pre-organization build stores
 // the scheme scope under the QUOTA-TIER field "ownerGroupId". On load, a
 // non-empty legacy owner is re-scoped into the default organization while
-// global schemes stay global — the scheme must not silently disappear.
+// unowned schemes stay unowned so normalizeSchemes archives them safely.
 func TestMigrateLegacySchemeOwners(t *testing.T) {
 	raw := []byte(`{"codeSchemes":[
 		{"id":"fmt-g","prefix":"GL","totalLength":12,"status":"active"},
@@ -302,7 +308,7 @@ func TestMigrateLegacySchemeOwners(t *testing.T) {
 		t.Fatal("legacy ownerGroupId was not migrated")
 	}
 	if schemes[0].OwnerOrgID != "" {
-		t.Fatalf("global scheme must stay global, got ownerOrgID %q", schemes[0].OwnerOrgID)
+		t.Fatalf("unowned scheme must stay unowned for archiving, got ownerOrgID %q", schemes[0].OwnerOrgID)
 	}
 	if schemes[1].OwnerOrgID != "default" {
 		t.Fatalf("legacy quota-tier owner must land in the default organization, got %q", schemes[1].OwnerOrgID)

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -28,15 +29,31 @@ var (
 	mdPolicyStartRules = map[string]bool{"outbound": true, "activation": true, "invoice": true}
 )
 
-// buildProductLink returns the product QR link for a code. With a GTIN the
+// normalizeOptionalGTIN treats empty strings and legacy all-zero placeholders
+// ("00000000000000") as absent so internal-identity products never render bogus GTINs.
+func normalizeOptionalGTIN(gtin string) string {
+	clean := strings.TrimSpace(gtin)
+	if clean == "" || strings.Trim(clean, "0") == "" {
+		return ""
+	}
+	return clean
+}
+
+// buildProductLink returns the product QR link for a code. With a valid GTIN the
 // canonical GS1 Digital Link (/01/{gtin}/21/{serial}) is used; products
 // without a GS1-registered GTIN fall back to the platform's own resolver
-// (/p/{skuCode}/{serial}) so verification keeps working end-to-end.
+// (/p/{skuCode}/{serial} or /?verify={serial}) so mobile scanning works end-to-end.
 func buildProductLink(issuer, gtin, skuCode, serial string) string {
-	if gtin != "" {
-		return issuer + "/01/" + gtin + "/21/" + serial
+	base := strings.TrimRight(strings.TrimSpace(issuer), "/")
+	cleanGtin := normalizeOptionalGTIN(gtin)
+	if cleanGtin != "" {
+		return base + "/01/" + cleanGtin + "/21/" + url.PathEscape(serial)
 	}
-	return issuer + "/p/" + skuCode + "/" + serial
+	cleanSku := strings.TrimSpace(skuCode)
+	if cleanSku != "" {
+		return base + "/p/" + url.PathEscape(cleanSku) + "/" + url.PathEscape(serial)
+	}
+	return base + "/?verify=" + url.QueryEscape(serial)
 }
 
 func (s *Server) handleListDealers(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
@@ -1306,6 +1323,242 @@ func (s *Server) handleAppendEpcis(w http.ResponseWriter, r *http.Request, u *Au
 	writeJSON(w, http.StatusCreated, map[string]any{"event": ev})
 }
 
+// POST /api/codes/batch-epcis — append one EPCIS traceability event to multiple selected codes or an entire batch.
+func (s *Server) handleBatchEpcis(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	var req struct {
+		Codes       []string `json:"codes"`
+		BatchNo     string   `json:"batchNo"`
+		EventType   string   `json:"eventType"`
+		BizStep     string   `json:"bizStep"`
+		Disposition string   `json:"disposition"`
+		ReadPoint   string   `json:"readPoint"`
+		BizLocation string   `json:"bizLocation"`
+		Note        string   `json:"note"`
+	}
+	if decodeJSON(r, &req) != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid payload"})
+		return
+	}
+	eventType := req.EventType
+	if eventType != "AggregationEvent" && eventType != "TransactionEvent" {
+		eventType = "ObjectEvent"
+	}
+	bizStep := strings.TrimSpace(req.BizStep)
+	if bizStep == "" {
+		bizStep = "shipping"
+	}
+	disposition := strings.TrimSpace(req.Disposition)
+	if disposition == "" {
+		disposition = "in_transit"
+	}
+	readPoint := strings.TrimSpace(req.ReadPoint)
+	if readPoint == "" {
+		readPoint = "urn:epc:id:sgln:0697123.node.1"
+	}
+	location := strings.TrimSpace(req.BizLocation)
+	if location == "" {
+		location = "Regional Distribution Hub"
+	}
+	note := strings.TrimSpace(req.Note)
+	batchNo := strings.TrimSpace(req.BatchNo)
+
+	type targetRow struct{ code, gtin, batchNo string }
+	targets := []targetRow{}
+	err := s.withStore(func(db *sql.DB) error {
+		if len(req.Codes) > 0 {
+			for _, raw := range req.Codes {
+				c := strings.TrimSpace(raw)
+				if c == "" {
+					continue
+				}
+				var gtin, bn string
+				if err := db.QueryRow(`SELECT COALESCE(gtin,''), batch_no FROM serial_codes WHERE code = ?`, c).Scan(&gtin, &bn); err == nil {
+					targets = append(targets, targetRow{code: c, gtin: normalizeOptionalGTIN(gtin), batchNo: bn})
+				}
+			}
+			return nil
+		}
+		if batchNo != "" {
+			rows, err := db.Query(`SELECT code, COALESCE(gtin,''), batch_no FROM serial_codes WHERE batch_no = ?`, batchNo)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var t targetRow
+				if err := rows.Scan(&t.code, &t.gtin, &t.batchNo); err == nil {
+					t.gtin = normalizeOptionalGTIN(t.gtin)
+					targets = append(targets, t)
+				}
+			}
+			return rows.Err()
+		}
+		return nil
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to query target codes"})
+		return
+	}
+	if len(targets) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Select at least one code or specify a valid batchNo"})
+		return
+	}
+
+	now := nowISO()
+	err = s.withStore(func(db *sql.DB) error {
+		tx, err := db.BeginTx(r.Context(), nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		for _, t := range targets {
+			if _, err := tx.ExecContext(r.Context(),
+				`INSERT INTO epcis_events (id, event_type, code, gtin, batch_no, biz_step, disposition, read_point, biz_location, actor, event_time, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+				newID("epc"), eventType, t.code, t.gtin, t.batchNo, bizStep, disposition, readPoint, location, u.Username, now, note); err != nil {
+				return err
+			}
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to append batch EPCIS events"})
+		return
+	}
+	targetDesc := fmt.Sprintf("%d codes", len(targets))
+	if batchNo != "" {
+		targetDesc = fmt.Sprintf("batch:%s (%d)", batchNo, len(targets))
+	}
+	s.writeAudit(r, u, "epcis.batch_append", targetDesc, "success",
+		fmt.Sprintf("Batch appended EPCIS %s/%s at %s for %d codes", bizStep, disposition, location, len(targets)))
+	writeJSON(w, http.StatusCreated, map[string]any{"appended": len(targets)})
+}
+
+// POST /api/import/epcis — bulk CSV import of OpenEPCIS 2.0 events (by code or batch_no).
+func (s *Server) handleImportEpcis(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
+	var req struct {
+		CSVText string `json:"csvText"`
+	}
+	if decodeJSON(r, &req) != nil || strings.TrimSpace(req.CSVText) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "csvText is required"})
+		return
+	}
+	cleanCSV := strings.TrimPrefix(strings.ReplaceAll(req.CSVText, "\r\n", "\n"), "\uFEFF")
+	reader := csv.NewReader(strings.NewReader(cleanCSV))
+	reader.FieldsPerRecord = -1
+	records, err := reader.ReadAll()
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid CSV: " + err.Error()})
+		return
+	}
+	if len(records) < 2 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "CSV must include a header row and at least one data row"})
+		return
+	}
+	headerIdx := map[string]int{}
+	for idx, h := range records[0] {
+		headerIdx[strings.ToLower(strings.TrimSpace(h))] = idx
+	}
+	_, hasCode := headerIdx["code"]
+	_, hasBatch := headerIdx["batch_no"]
+	if !hasCode && !hasBatch {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing required CSV column: code or batch_no"})
+		return
+	}
+	cell := func(row []string, key string) string {
+		if i, ok := headerIdx[key]; ok && i < len(row) {
+			return strings.TrimSpace(row[i])
+		}
+		return ""
+	}
+
+	now := nowISO()
+	appended := 0
+	skipped := []string{}
+	err = s.withStore(func(db *sql.DB) error {
+		tx, err := db.BeginTx(r.Context(), nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		for i, row := range records[1:] {
+			line := i + 2
+			code := cell(row, "code")
+			batchNo := cell(row, "batch_no")
+			if code == "" && batchNo == "" {
+				skipped = append(skipped, fmt.Sprintf("Row %d: code or batch_no is required", line))
+				continue
+			}
+			eventType := cell(row, "event_type")
+			if eventType != "AggregationEvent" && eventType != "TransactionEvent" {
+				eventType = "ObjectEvent"
+			}
+			bizStep := cell(row, "biz_step")
+			if bizStep == "" {
+				bizStep = "shipping"
+			}
+			disposition := cell(row, "disposition")
+			if disposition == "" {
+				disposition = "in_transit"
+			}
+			readPoint := cell(row, "read_point")
+			if readPoint == "" {
+				readPoint = "urn:epc:id:sgln:0697123.node.1"
+			}
+			bizLocation := cell(row, "biz_location")
+			if bizLocation == "" {
+				bizLocation = "Regional Distribution Hub"
+			}
+			note := cell(row, "note")
+
+			type targetRow struct{ code, gtin, batchNo string }
+			targets := []targetRow{}
+			if code != "" {
+				var gtin, bn string
+				if err := tx.QueryRowContext(r.Context(), `SELECT COALESCE(gtin,''), batch_no FROM serial_codes WHERE code = ?`, code).Scan(&gtin, &bn); err != nil {
+					skipped = append(skipped, fmt.Sprintf("Row %d: code %q not found", line, code))
+					continue
+				}
+				targets = append(targets, targetRow{code: code, gtin: normalizeOptionalGTIN(gtin), batchNo: bn})
+			} else {
+				rows, err := tx.QueryContext(r.Context(), `SELECT code, COALESCE(gtin,''), batch_no FROM serial_codes WHERE batch_no = ?`, batchNo)
+				if err != nil {
+					return err
+				}
+				for rows.Next() {
+					var t targetRow
+					if err := rows.Scan(&t.code, &t.gtin, &t.batchNo); err == nil {
+						t.gtin = normalizeOptionalGTIN(t.gtin)
+						targets = append(targets, t)
+					}
+				}
+				_ = rows.Close()
+				if len(targets) == 0 {
+					skipped = append(skipped, fmt.Sprintf("Row %d: batch %q not found", line, batchNo))
+					continue
+				}
+			}
+			for _, t := range targets {
+				if _, err := tx.ExecContext(r.Context(),
+					`INSERT INTO epcis_events (id, event_type, code, gtin, batch_no, biz_step, disposition, read_point, biz_location, actor, event_time, note) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+					newID("epc"), eventType, t.code, t.gtin, t.batchNo, bizStep, disposition, readPoint, bizLocation, u.Username, now, note); err != nil {
+					return err
+				}
+				appended++
+			}
+		}
+		return tx.Commit()
+	})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to import EPCIS events: " + err.Error()})
+		return
+	}
+	if appended > 0 {
+		s.writeAudit(r, u, "epcis.import", fmt.Sprintf("%d events", appended), "success",
+			fmt.Sprintf("Imported %d EPCIS events via CSV (%d skipped)", appended, len(skipped)))
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"appended": appended, "skipped": skipped})
+}
+
 // ---------- Export ----------
 
 func (s *Server) handleExportCodes(w http.ResponseWriter, r *http.Request, u *AuthedRequest) {
@@ -1386,13 +1639,16 @@ func (s *Server) handleExportCodes(w http.ResponseWriter, r *http.Request, u *Au
 		_ = json.NewEncoder(w).Encode(rows)
 		return
 	}
+	cfg := s.cfgMgr.Get()
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="sn-codes-export.csv"`)
 	_, _ = w.Write([]byte("\uFEFF"))
 	cw := csv.NewWriter(w)
 	defer cw.Flush()
-	_ = cw.Write([]string{"code", "gtin", "batch_no", "product_name", "brand", "status", "scan_count", "first_scan_at", "first_scan_region", "distinct_regions", "distinct_devices", "risk_flagged", "created_at", "outbound_date", "dealer_id", "dealer_name", "authorized_region", "warranty_start", "warranty_end", "warranty_months", "warranty_status", "policy_id"})
+	_ = cw.Write([]string{"code", "verify_url", "gtin", "batch_no", "product_name", "brand", "status", "scan_count", "first_scan_at", "first_scan_region", "distinct_regions", "distinct_devices", "risk_flagged", "created_at", "outbound_date", "dealer_id", "dealer_name", "authorized_region", "warranty_start", "warranty_end", "warranty_months", "warranty_status", "policy_id"})
 	for _, c := range rows {
+		cleanGtin := normalizeOptionalGTIN(c.GTIN)
+		verifyURL := buildProductLink(cfg.IssuerURL, cleanGtin, c.SkuCode, c.Code)
 		firstAt := ""
 		if c.FirstScanAt != nil {
 			firstAt = *c.FirstScanAt
@@ -1429,7 +1685,7 @@ func (s *Server) handleExportCodes(w http.ResponseWriter, r *http.Request, u *Au
 		if c.PolicyID != nil {
 			policyID = *c.PolicyID
 		}
-		_ = cw.Write([]string{c.Code, c.GTIN, c.BatchNo, c.ProductName, c.Brand, c.Status,
+		_ = cw.Write([]string{c.Code, verifyURL, cleanGtin, c.BatchNo, c.ProductName, c.Brand, c.Status,
 			strconv.Itoa(c.ScanCount), firstAt, firstRegion, strings.Join(c.DistinctRegions, "|"),
 			strconv.Itoa(len(c.DistinctDevices)), strconv.FormatBool(c.RiskFlagged), c.CreatedAt,
 			outbound, dealerID, dealerName, region, wStart, wEnd, strconv.Itoa(c.WarrantyMonths), c.WarrantyStatus, policyID})
@@ -1467,8 +1723,9 @@ var importTemplates = map[string]struct{ Filename, Content string }{
 	},
 	"epcis_events": {
 		"sn_epcis_events_template.csv",
-		"code,event_type,biz_step,disposition,read_point,biz_location,note\n" +
-			"SN-XXXX-XXXX-XXXX-CC,ObjectEvent,shipping,in_transit,urn:epc:id:sgln:0697123.00001.0,Shanghai Logistics Hub,Dispatched to regional distributor",
+		"code,batch_no,event_type,biz_step,disposition,read_point,biz_location,note\n" +
+			"SN-XXXX-XXXX-XXXX-CC,,ObjectEvent,shipping,in_transit,urn:epc:id:sgln:0697123.00001.0,Shanghai Logistics Hub,Dispatched to regional distributor\n" +
+			",B202612-01,ObjectEvent,receiving,sellable_accessible,urn:epc:id:sgln:0697123.00002.0,East China Warehouse,Batch received at warehouse",
 	},
 	"skus": {
 		"sn_sku_import_template.csv",

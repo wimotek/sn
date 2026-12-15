@@ -15,7 +15,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { canDeleteSku } from '../core/masterDataRules';
+import { canDeleteSku, normalizeOptionalGtin } from '../core/masterDataRules';
 import type { SkuCatalogFacets, SkuSortDir, SkuSortField } from '../core/skuCatalog';
 import type { Language, SKU } from '../core/types';
 import { ApiError, apiFetch, downloadBlob } from '../lib/api';
@@ -461,7 +461,7 @@ export function SkusView({ lang, canManage = true, onOpenHistory }: SkusViewProp
     setVersionSourceCode(sku.skuCode);
     setDraft({
       skuCode: sku.skuCode,
-      gtin: sku.gtin,
+      gtin: normalizeOptionalGtin(sku.gtin),
       productName: sku.productName,
       brand: sku.brand,
       spec: sku.spec,
@@ -1212,7 +1212,7 @@ export function SkusView({ lang, canManage = true, onOpenHistory }: SkusViewProp
                         </td>
                         <td className="px-3 py-3 text-slate-600 dark:text-slate-400 whitespace-nowrap">{k.brand || '—'}</td>
                         <td className="px-3 py-3 font-mono whitespace-nowrap text-slate-600 dark:text-slate-400">
-                          {k.gtin || (
+                          {normalizeOptionalGtin(k.gtin) || (
                             <span className="font-sans text-[11px] text-amber-700 dark:text-amber-400">
                               {lang === 'zh-CN' ? '内部标识' : 'Internal ID'}
                             </span>

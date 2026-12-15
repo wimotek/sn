@@ -51,7 +51,7 @@ const SECTIONS: HelpSectionMeta[] = [
     zh: '码制管理与编码规范',
     en: 'Code Schemes & Formats',
     ja: 'コード形式・仕様',
-    keywords: '码制 归属 四桶 前缀 校验位 crockford gs1 digital link 停用 删除 scheme prefix',
+    keywords: '码制 归属 三桶 隔离 前缀 校验位 crockford gs1 digital link 停用 删除 scheme prefix',
     icon: <Layers className="h-4 w-4 shrink-0" />,
   },
   {
@@ -168,7 +168,7 @@ export function HelpView({
       step: '02',
       title: L('维护主数据与码制', 'Configure Master Data & Code Schemes', 'マスタ・コード形式を設定'),
       desc: L(
-        '在「主数据管理」录入 SKU（含 GTIN-14）、本组织经销商与质保政策；在顶层菜单「码制管理」选用系统公共码制或创建组织/个人专属码制。',
+        '在「主数据管理」录入 SKU（可选填 GTIN-14，无 GTIN 时自动采用内部标识）、本组织经销商与质保政策；在顶层菜单「码制管理」创建组织共享、组织内私有或个人专属码制。',
         'Register SKUs (with GTIN-14), own-organization dealers, and warranty policies in Master Data; pick or create code schemes in the top-level Code Schemes view.',
         '「マスタ管理」でSKU・自組織代理店・保証ポリシーを登録し、トップメニュー「コード形式管理」でコード形式を選択・作成します。'
       ),
@@ -472,33 +472,29 @@ export function HelpView({
         <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
           <h2 className="flex items-center gap-2 text-base font-bold text-slate-900 dark:text-slate-100">
             <Layers className="h-4 w-4 text-blue-700 dark:text-blue-400" />
-            {L('码制管理（独立顶层菜单）与四桶归属模型', 'Code Schemes (Top-Level Module) & 4-Bucket Ownership', 'コード形式管理と4区分所有モデル')}
+            {L('码制管理（独立顶层菜单）与三桶严格隔离模型', 'Code Schemes (Top-Level Module) & Strict 3-Bucket Isolation', 'コード形式管理と厳格な3区分分離モデル')}
           </h2>
           <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
             {L(
-              '「码制管理」已升级为独立顶层菜单，不再冗余放置于系统设置中。支持自定义前缀、分段长度、Crockford Base32 防错字符集、校验位以及 GS1 Digital Link URI 组装规则。',
-              'Code Schemes is a dedicated top-level module (removed from System Settings). Configure prefixes, segments, Crockford Base32 alphabet, check digits, and GS1 Digital Link rules.',
-              '「コード形式管理」はシステム設定から独立したトップメニューとなり、プレフィックス・桁数・チェックディジット・GS1ルールを一元管理します。'
+              '「码制管理」为独立顶层菜单，已彻底取消「平台公共」码制以杜绝跨租户串用。支持自定义前缀、总长度、Crockford Base32 防错字符集、校验位以及 GS1 / 内部标识二维码链接组装规则。',
+              'Code Schemes is a dedicated top-level module with strict tenant isolation (platform-public schemes have been permanently retired). Configure prefixes, lengths, Crockford Base32 alphabet, and check digits.',
+              '「コード形式管理」は独立メニューで厳格なテナント分離を採用しています（プラットフォーム共通形式は廃止済）。'
             )}
           </p>
 
-          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-3">
             {[
               {
-                title: L('1. 系统公共码制 (System Public)', '1. System Public Schemes', '1. システム共通形式'),
-                desc: L('由超级管理员维护，全平台所有组织与个人均可选择使用，不可被普通用户修改。', 'Maintained by Super Admin; selectable across the entire platform.', '特権管理者が保守し、全ユーザーが利用可能。'),
+                title: L('1. 组织共享码制 (Org Shared)', '1. Org Shared Schemes', '1. 組織共有形式'),
+                desc: L('由组织管理员或超管为指定组织创建，仅本组织成员可见并用于生码，跨组织完全隔离。', 'Created for a specific organization; usable by its members only and fully isolated across orgs.', '特定組織向けに作成され、自組織メンバーのみ利用可能。'),
               },
               {
-                title: L('2. 系统专属码制 (System Dedicated)', '2. System Dedicated Schemes', '2. システム専用形式'),
-                desc: L('由超管定向授权给特定组织或大客户的专属码制方案。', 'Provisioned by Super Admin exclusively for a designated organization.', '特定組織向けに特権管理者が割り当てる専用形式。'),
+                title: L('2. 组织内私有码制 (Org Private)', '2. Org Private Schemes', '2. 組織内プライベート形式'),
+                desc: L('由组织成员创建并绑定至个人账号，仅创建者与本组织管理员可见可管理。', 'Created inside an organization and scoped to its creator and org admins.', '作成者と組織管理者のみが管理・利用できる組織内専用形式。'),
               },
               {
-                title: L('3. 组织自建码制 (Org Custom)', '3. Organization Custom Schemes', '3. 組織カスタム形式'),
-                desc: L('由组织管理员在本组织内创建维护，仅本组织成员可见和用于生码。', 'Created by Org Admins for internal use strictly within their own organization.', '組織管理者が作成し、自組織メンバーのみ利用可能。'),
-              },
-              {
-                title: L('4. 个人专属码制 (Personal)', '4. Personal Schemes', '4. 個人専用形式'),
-                desc: L('个人账号创建的私有码制，仅本人可见与管理。', 'Private scheme owned and used solely by an individual account.', '個人アカウント本人のみが管理・使用可能。'),
+                title: L('3. 个人专属码制 (Personal)', '3. Personal Schemes', '3. 個人専用形式'),
+                desc: L('未加入组织的个人账号创建的私有码制，仅本人可见与管理。历史遗留的无归属码制自动归档托管，不再供新码选用。', 'Private scheme owned solely by an individual account. Any legacy unowned schemes are auto-archived in super-admin custody.', '個人アカウント本人のみが管理・使用可能。'),
               },
             ].map((b) => (
               <div key={b.title} className="rounded-lg border border-slate-200 p-3.5 dark:border-slate-800">

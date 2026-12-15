@@ -336,18 +336,18 @@ func (s *Server) handleCreateCodeScheme(w http.ResponseWriter, r *http.Request, 
 	var owner, ownerUser string
 	if isAdmin {
 		if targetOrg == "" {
-			// Platform-public scheme available to all accounts.
-			owner = ""
-			ownerUser = ""
-		} else {
-			if !s.activeOrgExists(targetOrg) {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown or archived organization"})
-				return
-			}
-			// Org-shared scheme created by super admin for a specific organization.
-			owner = targetOrg
-			ownerUser = ""
+			writeJSON(w, http.StatusBadRequest, map[string]string{
+				"error": "Please select an active organization — platform-public code schemes are not supported",
+			})
+			return
 		}
+		if !s.activeOrgExists(targetOrg) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown or archived organization"})
+			return
+		}
+		// Org-shared scheme created by super admin for a specific organization.
+		owner = targetOrg
+		ownerUser = ""
 	} else {
 		if targetOrg != "" && targetOrg != u.OrgID {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "You may only create code schemes for your own organization"})

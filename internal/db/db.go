@@ -383,7 +383,8 @@ func (s *Store) Migrate(ctx context.Context) error {
 			status VARCHAR(16) NOT NULL DEFAULT 'active',
 			archived_at VARCHAR(64) NOT NULL DEFAULT '',
 			archived_by VARCHAR(64) NOT NULL DEFAULT '',
-			purge_after VARCHAR(64) NOT NULL DEFAULT ''
+			purge_after VARCHAR(64) NOT NULL DEFAULT '',
+			custom_portal_json TEXT
 		)`,
 		// Organization invitations are the ONLY way for a non-default org to
 		// gain a self-service member. The raw token is never stored — only its
@@ -474,6 +475,13 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.migrateSkuMasterData(ctx); err != nil {
 		return fmt.Errorf("migration error: %w", err)
 	}
+	// Clean up legacy all-zero GTIN placeholders ("00000000000000") so products
+	// without a GS1-registered GTIN cleanly use internal SKU identity.
+	for _, tbl := range []string{"skus", "batches", "serial_codes"} {
+		if _, err := s.DB.ExecContext(ctx, `UPDATE `+tbl+` SET gtin = '' WHERE gtin = '00000000000000'`); err != nil {
+			return fmt.Errorf("migration error: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -525,8 +533,8 @@ func (s *Store) migrateSkuMasterData(ctx context.Context) error {
 			if err == sql.ErrNoRows {
 				skuID = "sku-" + stableRefID(code)
 				gtin := digitsOnlyForMigration(b.gtin)
-				if len(gtin) < 8 {
-					gtin = "00000000000000"
+				if len(gtin) < 8 || strings.Trim(gtin, "0") == "" {
+					gtin = ""
 				}
 				name := b.productName
 				if name == "" {
@@ -836,6 +844,7 @@ func (s *Store) migrateOrganizationsSchema(ctx context.Context) error {
 		{name: "archived_at", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
 		{name: "archived_by", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
 		{name: "purge_after", definition: "VARCHAR(64) NOT NULL DEFAULT ''"},
+		{name: "custom_portal_json", definition: "TEXT"},
 	}); err != nil {
 		return err
 	}

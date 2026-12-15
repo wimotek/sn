@@ -1,4 +1,5 @@
-import type { AuditLogEntry, SerialCodeRecord } from './types';
+import type { AuditLogEntry, EpcisEvent, SerialCodeRecord } from './types';
+import { buildCodeVerifyUrl, normalizeOptionalGtin } from './masterDataRules';
 
 /**
  * Rolling storage pruning for audit logs:
@@ -64,16 +65,21 @@ export function filterCodesForExport(
     if (filter.batchNo && filter.batchNo !== 'all' && item.batchNo !== filter.batchNo) return false;
     if (filter.riskOnly && !item.riskFlagged) return false;
     if (q) {
-      const hay = `${item.code} ${item.productName} ${item.batchNo} ${item.gtin} ${item.brand}`.toLowerCase();
+      const hay = `${item.code} ${item.productSn || ''} ${item.productName} ${item.batchNo} ${item.gtin} ${item.brand}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 }
 
-export function serializeCodesToCsv(codes: SerialCodeRecord[]): string {
+export function serializeCodesToCsv(
+  codes: SerialCodeRecord[],
+  options?: { issuerUrl?: string; skuByBatchId?: Map<string, string> }
+): string {
   const headers = [
     'code',
+    'verify_url',
+    'product_sn',
     'gtin',
     'batch_no',
     'product_name',
@@ -95,12 +101,25 @@ export function serializeCodesToCsv(codes: SerialCodeRecord[]): string {
     'warranty_months',
     'warranty_status',
   ];
+  const issuerUrl = options?.issuerUrl ?? '';
   const lines = [headers.join(',')];
   for (const c of codes) {
+    const cleanGtin = normalizeOptionalGtin(c.gtin);
+    const skuCode = c.skuCode || options?.skuByBatchId?.get(c.batchId) || '';
+    const verifyUrl = issuerUrl
+      ? buildCodeVerifyUrl(issuerUrl, {
+          gtin: cleanGtin,
+          skuCode,
+          code: c.code,
+          serial: c.serial,
+        })
+      : '';
     lines.push(
       [
         c.code,
-        c.gtin,
+        verifyUrl,
+        c.productSn ?? '',
+        cleanGtin,
         c.batchNo,
         c.productName,
         c.brand,
@@ -129,7 +148,7 @@ export function serializeCodesToCsv(codes: SerialCodeRecord[]): string {
 }
 
 export const IMPORT_TEMPLATES: Record<
-  'batches' | 'codes_activate' | 'epcis_events' | 'codes_outbound',
+  'batches' | 'codes_activate' | 'epcis_events' | 'codes_outbound' | 'sn_binding' | 'skus',
   { filename: string; content: string }
 > = {
   batches: {
@@ -162,6 +181,23 @@ export const IMPORT_TEMPLATES: Record<
       'batch_no,code,dealer_id,policy_id,outbound_date',
       'B202612-01,,dlr-1a2b3c,wrp-12m-v1,2026-12-08',
       'B202612-02,SN-XXXX-XXXX-XXXX-CC,dlr-1a2b3c,wrp-12m-v1,2026-12-08',
+    ].join('\n'),
+  },
+  sn_binding: {
+    filename: 'sn_product_binding_template.csv',
+    content: [
+      'code,product_sn',
+      'SN-XXXX-XXXX-XXXX-CC,DEV-202612-0001',
+      'SN-YYYY-YYYY-YYYY-DD,DEV-202612-0002',
+    ].join('\n'),
+  },
+  skus: {
+    filename: 'sn_sku_import_template.csv',
+    content: [
+      'sku_code,product_name,brand,gtin,spec,category,note',
+      'NM-CGM-MINI,NovaMed Mini CGM Sensor,NovaMed,06971234567915,10-Day Patch / BLE 5.3,Medical IoT,便携二代贴片传感器',
+      'KT-PUER-2026,Kestrel Ancient Tree Pu-erh,Kestrel Tea,06978888000025,357g 饼茶礼盒,Premium Beverage,云南古树春茶头采',
+      'WM-SENS-IND01,Wimotek Industrial Temp Probe,Wimotek,,IP68 / -40~125°C,Industrial IoT,无 GTIN 内部标识工业探头',
     ].join('\n'),
   },
 };
@@ -235,7 +271,7 @@ export function parseBatchImportCsv(csvText: string): { rows: ParsedBatchRow[]; 
 
     rows.push({
       skuId,
-      gtin: gtin.padStart(14, '0'),
+      gtin: normalizeOptionalGtin(gtin),
       sku: skuCode || `SKU-${map.batch_no}`,
       productName: map.product_name || '',
       brand: map.brand || 'SN Verified',
@@ -310,6 +346,90 @@ export function parseOutboundCsv(csvText: string): { rows: ParsedOutboundRow[]; 
       dealerId: map.dealer_id,
       policyId: map.policy_id || '',
       outboundDate: map.outbound_date || '',
+    });
+  }
+  return { rows, errors };
+}
+
+export interface ParsedEpcisRow {
+  lineNo: number;
+  code: string;
+  batchNo: string;
+  eventType: EpcisEvent['eventType'];
+  bizStep: EpcisEvent['bizStep'];
+  disposition: EpcisEvent['disposition'];
+  readPoint: string;
+  bizLocation: string;
+  note: string;
+}
+
+const VALID_EPCIS_TYPES = new Set<EpcisEvent['eventType']>([
+  'ObjectEvent',
+  'AggregationEvent',
+  'TransactionEvent',
+]);
+const VALID_BIZ_STEPS = new Set<EpcisEvent['bizStep']>([
+  'commissioning',
+  'packing',
+  'shipping',
+  'receiving',
+  'retail_selling',
+  'inspecting',
+]);
+const VALID_DISPOSITIONS = new Set<EpcisEvent['disposition']>([
+  'active',
+  'in_transit',
+  'in_progress',
+  'sellable_accessible',
+  'recalled',
+]);
+
+/** Parses an OpenEPCIS 2.0 batch CSV. Each row targets either a single `code` or an entire `batch_no`. */
+export function parseEpcisImportCsv(csvText: string): { rows: ParsedEpcisRow[]; errors: string[] } {
+  const lines = csvText
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  if (lines.length < 2) {
+    return { rows: [], errors: ['CSV must include a header row and at least one data row'] };
+  }
+
+  const headers = parseCsvLine(lines[0]).map((h) => h.trim().toLowerCase());
+  if (!headers.includes('code') && !headers.includes('batch_no')) {
+    return { rows: [], errors: ['Missing required CSV column: code or batch_no'] };
+  }
+
+  const rows: ParsedEpcisRow[] = [];
+  const errors: string[] = [];
+  for (let i = 1; i < lines.length; i++) {
+    const cols = parseCsvLine(lines[i]);
+    const map: Record<string, string> = {};
+    headers.forEach((h, idx) => {
+      map[h] = (cols[idx] ?? '').trim();
+    });
+    const lineNo = i + 1;
+    const code = map.code || '';
+    const batchNo = map.batch_no || '';
+    if (!code && !batchNo) {
+      errors.push(`Row ${lineNo}: code or batch_no is required`);
+      continue;
+    }
+    const rawType = (map.event_type || 'ObjectEvent') as EpcisEvent['eventType'];
+    const rawStep = (map.biz_step || 'shipping') as EpcisEvent['bizStep'];
+    const rawDisp = (map.disposition || 'in_transit') as EpcisEvent['disposition'];
+    rows.push({
+      lineNo,
+      code,
+      batchNo,
+      eventType: VALID_EPCIS_TYPES.has(rawType) ? rawType : 'ObjectEvent',
+      bizStep: VALID_BIZ_STEPS.has(rawStep) ? rawStep : 'inspecting',
+      disposition: VALID_DISPOSITIONS.has(rawDisp) ? rawDisp : 'active',
+      readPoint: map.read_point || 'urn:epc:id:sgln:0697123.node.1',
+      bizLocation: map.biz_location || 'Regional Distribution Hub',
+      note: map.note || '',
     });
   }
   return { rows, errors };

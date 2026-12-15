@@ -861,9 +861,13 @@ func (s *Server) handleCreateSku(w http.ResponseWriter, r *http.Request, u *Auth
 		return
 	}
 
+	gtin := ""
+	if rawGTIN != "" && strings.Trim(rawGTIN, "0") != "" {
+		gtin = padLeft(rawGTIN, 14, '0')
+	}
 	now := nowISO()
 	sku := SKU{
-		ID: newID("sku"), SkuCode: code, GTIN: padLeft(rawGTIN, 14, '0'),
+		ID: newID("sku"), SkuCode: code, GTIN: gtin,
 		ProductName: name, Brand: brand, Spec: spec, Category: category, Note: note,
 		Version: 1, Status: "active", CreatedAt: now, CreatedBy: u.Username,
 	}

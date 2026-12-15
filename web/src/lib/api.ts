@@ -43,7 +43,22 @@ export async function apiFetch<T>(
     body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
   });
 
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
   const text = await res.text();
+  const trimmed = text.trim();
+  const looksLikeHtml =
+    contentType.includes('text/html') ||
+    trimmed.startsWith('<!doctype html') ||
+    trimmed.startsWith('<!DOCTYPE html') ||
+    trimmed.startsWith('<html');
+
+  if (looksLikeHtml) {
+    throw new ApiError(
+      `API endpoint ${url} returned HTML instead of JSON (HTTP ${res.status}). Backend may need upgrading or restarting.`,
+      res.ok ? 502 : res.status
+    );
+  }
+
   let data: any = null;
   try {
     data = text ? JSON.parse(text) : null;

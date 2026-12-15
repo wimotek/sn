@@ -39,7 +39,8 @@ type Organization struct {
 	ArchivedBy    string `json:"archivedBy,omitempty"`
 	PurgeAfter    string `json:"purgeAfter,omitempty"`
 	// Open is retained for schema compatibility (always false; membership is invite-only).
-	Open bool `json:"open"`
+	Open         bool             `json:"open"`
+	CustomPortal *OrgCustomPortal `json:"customPortal,omitempty"`
 	// Caller-specific, API-derived flags (never persisted).
 	IsOwner   bool `json:"isOwner,omitempty"`
 	CanManage bool `json:"canManage,omitempty"`
@@ -204,6 +205,7 @@ func (s *Server) listOrganizations() []Organization {
 	_ = s.withStore(func(db *sql.DB) error {
 		rows, err := db.Query(`SELECT o.id, o.name, o.description, COALESCE(o.created_by,''), COALESCE(cu.username,''), o.created_at, COALESCE(o.open,0),
 			COALESCE(NULLIF(o.status,''), 'active'), COALESCE(o.archived_at,''), COALESCE(o.archived_by,''), COALESCE(o.purge_after,''),
+			COALESCE(o.custom_portal_json,''),
 			(SELECT COUNT(*) FROM users u WHERE u.org_id = o.id) AS member_count,
 			(SELECT COUNT(*) FROM dealers d WHERE d.org_id = o.id OR (d.contract_status = 'archived' AND d.archived_from_org_id = o.id)) AS dealer_count
 			FROM organizations o
@@ -216,16 +218,27 @@ func (s *Server) listOrganizations() []Organization {
 		for rows.Next() {
 			var o Organization
 			var open int
+			var portalJSON string
 			if err := rows.Scan(&o.ID, &o.Name, &o.Description, &o.CreatedBy, &o.CreatedByName, &o.CreatedAt, &open,
-				&o.Status, &o.ArchivedAt, &o.ArchivedBy, &o.PurgeAfter, &o.MemberCount, &o.DealerCount); err == nil {
+				&o.Status, &o.ArchivedAt, &o.ArchivedBy, &o.PurgeAfter, &portalJSON, &o.MemberCount, &o.DealerCount); err == nil {
 				o.Open = open == 1
 				o.SchemeCount = schemeCountByOrg[o.ID]
+				o.CustomPortal = parseOrgCustomPortal(portalJSON, o.Name, cfg.IssuerURL)
 				orgs = append(orgs, o)
 			}
 		}
 		return nil
 	})
 	return orgs
+}
+
+func (s *Server) getOrganizationFor(u *AuthedRequest, orgID string) (Organization, bool) {
+	for _, o := range s.listOrganizationsFor(u) {
+		if o.ID == orgID {
+			return o, true
+		}
+	}
+	return Organization{}, false
 }
 
 // listOrganizationsFor loads the organizations visible to the caller with

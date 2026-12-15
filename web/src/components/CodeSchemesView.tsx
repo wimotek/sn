@@ -51,7 +51,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
 
   const [draft, setDraft] = useState({
     prefix: '',
-    totalLength: 16,
+    totalLength: '16',
     ownerOrgId: '',
     privateToSelf: false,
   });
@@ -87,7 +87,17 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
       ? L(`组织共享 · ${myOrgName}`, `Org shared · ${myOrgName}`, `組織共有・${myOrgName}`)
       : L(`组织内私有 · ${myOrgName}`, `Org private · ${myOrgName}`, `組織内プライベート・${myOrgName}`);
 
-  const activeOrgs = orgs.filter((o) => o.status !== 'archived');
+  const activeOrgs = useMemo(() => orgs.filter((o) => o.status !== 'archived'), [orgs]);
+
+  useEffect(() => {
+    if (!canManageAll) return;
+    setDraft((prev) => {
+      if (prev.ownerOrgId && activeOrgs.some((o) => o.id === prev.ownerOrgId)) {
+        return prev;
+      }
+      return { ...prev, ownerOrgId: activeOrgs[0]?.id ?? '' };
+    });
+  }, [canManageAll, activeOrgs]);
 
   const ownerName = (s: CodeScheme) => {
     if (s.status === 'archived') {
@@ -103,7 +113,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
     if (s.ownerUserId) {
       return L('个人专属', 'Personal', '個人専用');
     }
-    return L('平台公共', 'Platform public', 'プラットフォーム共通');
+    return L('历史归档（超管托管）', 'Legacy archived (custody)', '旧アーカイブ（特権管理）');
   };
 
   const stats = useMemo(
@@ -120,7 +130,6 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
     const q = query.trim().toUpperCase();
     return rows.filter((s) => {
       if (statusFilter !== 'all' && s.status !== statusFilter) return false;
-      if (ownerFilter === 'global' && (s.ownerOrgId || s.ownerUserId)) return false;
       if (ownerFilter === 'personal' && (s.ownerOrgId || !s.ownerUserId)) return false;
       if (ownerFilter.startsWith('id:') && s.ownerOrgId !== ownerFilter.slice(3)) return false;
       if (!q) return true;
@@ -138,18 +147,39 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
 
   const createScheme = async () => {
     if (!draft.prefix.trim()) return;
+    const parsedLength = Number.parseInt(draft.totalLength, 10);
+    if (!Number.isFinite(parsedLength) || parsedLength < minLength || parsedLength > maxLength) {
+      toast.error(
+        L(
+          `总长度必须是 ${minLength} 到 ${maxLength} 之间的整数`,
+          `Total length must be an integer between ${minLength} and ${maxLength}`,
+          `総桁数は ${minLength}〜${maxLength} の整数を入力してください`
+        )
+      );
+      return;
+    }
+    if (canManageAll && !draft.ownerOrgId) {
+      toast.error(
+        L(
+          '请先选择一个活跃组织（已取消全平台公共码制）',
+          'Please select an active organization (platform-public schemes are disabled)',
+          '有効な組織を選択してください（プラットフォーム共通形式は廃止されました）'
+        )
+      );
+      return;
+    }
     setBusy(true);
     try {
       await apiFetch('/api/code-schemes', {
         method: 'POST',
         body: {
           prefix: draft.prefix.trim(),
-          totalLength: Number(draft.totalLength),
+          totalLength: parsedLength,
           ...(canManageAll ? { ownerOrgId: draft.ownerOrgId } : {}),
           ...(!canManageAll && canManageOwnOrg ? { private: draft.privateToSelf } : {}),
         },
       });
-      setDraft((prev) => ({ ...prev, prefix: '', totalLength: 16 }));
+      setDraft((prev) => ({ ...prev, prefix: '', totalLength: '16' }));
       toast.success(L('码制已创建', 'Code scheme created', 'コード形式を作成しました'));
       await load();
     } catch (err: any) {
@@ -310,11 +340,16 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                 </label>
                 <input
                   id="scheme-length"
-                  type="number"
-                  min={minLength}
-                  max={maxLength}
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  maxLength={2}
+                  placeholder="16"
                   value={draft.totalLength}
-                  onChange={(e) => setDraft({ ...draft, totalLength: Number(e.target.value) })}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/\D/g, '');
+                    setDraft({ ...draft, totalLength: digits });
+                  }}
                   className="ergo-input block w-32 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
@@ -329,14 +364,17 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                     onChange={(e) => setDraft({ ...draft, ownerOrgId: e.target.value })}
                     className="ergo-input block w-60 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   >
-                    <option value="">
-                      {L('平台公共（全员可用）', 'Platform public (all users)', 'プラットフォーム共通（全員利用可）')}
-                    </option>
-                    {orgs.filter((o) => o.status !== 'archived').map((o) => (
-                      <option key={o.id} value={o.id}>
-                        {L(`组织：${o.name}`, `Org: ${o.name}`, `組織：${o.name}`)}
+                    {activeOrgs.length === 0 ? (
+                      <option value="">
+                        {L('暂无活跃组织，请先创建组织', 'No active organization yet', '有効な組織がありません')}
                       </option>
-                    ))}
+                    ) : (
+                      activeOrgs.map((o) => (
+                        <option key={o.id} value={o.id}>
+                          {L(`组织：${o.name}`, `Org: ${o.name}`, `組織：${o.name}`)}
+                        </option>
+                      ))
+                    )}
                   </select>
                 ) : canManageOwnOrg ? (
                   <select
@@ -366,7 +404,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                 id="scheme-create"
                 type="button"
                 onClick={() => void createScheme()}
-                disabled={busy || !draft.prefix.trim()}
+                disabled={busy || !draft.prefix.trim() || !draft.totalLength.trim() || (canManageAll && !draft.ownerOrgId)}
                 className="inline-flex items-center gap-2 rounded-lg bg-blue-700 px-4 py-2 text-xs font-medium text-white hover:bg-blue-800 disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500"
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -378,9 +416,9 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
             <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
               {canManageAll
                 ? L(
-                    '超级管理员既可创建「平台公共」码制（所有账号均可用），也可直接为指定组织创建组织共享码制，并统一管理全部码制。',
-                    'As a super admin you can create Platform Public schemes (available to everyone) or org-shared schemes for any organization, and manage all schemes.',
-                    'スーパー管理者はプラットフォーム共通形式（全員利用可）または任意の組織向け共有形式を作成し、すべてを管理できます。'
+                    '码制实行严格租户隔离（已彻底取消平台公共码制）：超级管理员需为指定活跃组织创建组织共享码制，并统一监管全部组织码制与历史归档托管码制。',
+                    'Code schemes enforce strict tenant isolation (platform-public schemes have been removed). Super admins assign each new scheme to a specific active organization and oversee archived custody schemes.',
+                    'コード形式は厳格なテナント分離を採用しています（プラットフォーム共通形式は廃止済）。特権管理者は任意の有効組織に形式を割り当てて作成します。'
                   )
                 : canManageOwnOrg
                   ? L(
@@ -469,7 +507,6 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
               className="ergo-input block w-48 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             >
               <option value="all">{L('全部归属', 'All scopes', 'すべて')}</option>
-              <option value="global">{L('平台公共（全员可用）', 'Platform public', 'プラットフォーム共通')}</option>
               <option value="personal">{L('个人专属', 'Personal', '個人専用')}</option>
               {orgs.map((o) => (
                 <option key={o.id} value={`id:${o.id}`}>
@@ -567,8 +604,7 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                   const canManage = s.canManage ?? canManageAll;
                   const issued = s.issuedCount ?? 0;
                   const canDelete = canManage && issued === 0;
-                  const isArchived = s.status === 'archived';
-                  const isPlatformPublic = !isArchived && !s.ownerOrgId && !s.ownerUserId;
+                  const isArchived = s.status === 'archived' || (!s.ownerOrgId && !s.ownerUserId);
                   const isPersonal = !isArchived && !s.ownerOrgId && !!s.ownerUserId;
                   const isOrgShared = !isArchived && !!s.ownerOrgId && !s.ownerUserId;
                   const isOrgPrivate = !isArchived && !!s.ownerOrgId && !!s.ownerUserId;
@@ -590,11 +626,6 @@ export function CodeSchemesView({ lang }: { lang: Language }) {
                           {isArchived && (
                             <span className="rounded bg-violet-50 px-2 py-0.5 text-[10px] font-medium text-violet-700 dark:bg-violet-950/40 dark:text-violet-300">
                               {L('仅超管可见 · 历史码可验', 'Super admin only · verifiable', '超管のみ・検証可能')}
-                            </span>
-                          )}
-                          {isPlatformPublic && (
-                            <span className="rounded bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
-                              {L('全员可用', 'All users', '全員利用可')}
                             </span>
                           )}
                           {isPersonal && (

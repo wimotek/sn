@@ -102,7 +102,9 @@ type CodeScheme struct {
 }
 
 func (s CodeScheme) IsArchived() bool {
-	return s.Status == "archived" || (s.OwnerOrgID == "" && s.ArchivedFromOrgID != "")
+	return s.Status == "archived" ||
+		(s.OwnerOrgID == "" && s.OwnerUserID == "") ||
+		(s.OwnerOrgID == "" && s.ArchivedFromOrgID != "")
 }
 
 func (s CodeScheme) PayloadLength() int { return s.TotalLength - len(s.Prefix) - 2 }
@@ -171,14 +173,13 @@ type Config struct {
 }
 
 // AvailableCodeSchemes returns the active schemes a non-super caller may generate under:
-//   - platform-public entries (OwnerOrgID == "" && OwnerUserID == "") — visible to everyone;
 //   - caller's own personal entries (OwnerOrgID == "" && OwnerUserID == userID);
 //   - entries owned by orgID with an empty OwnerUserID (org-shared);
 //   - entries owned by orgID and created by userID (caller's private scheme in org).
 //
-// A non-super-admin caller NEVER sees schemes created by other users privately
-// or belonging to another organization. Retired and disabled entries are excluded
-// from generation while remaining in the registry for verification.
+// Platform-public (unowned) schemes are strictly disallowed and isolated in super-admin
+// archive custody. Retired, disabled, and archived entries are excluded from generation
+// while remaining in the registry for verification.
 func (c Config) AvailableCodeSchemes(orgID, userID string) []CodeScheme {
 	out := []CodeScheme{}
 	for _, s := range c.CodeSchemes {
@@ -186,7 +187,7 @@ func (c Config) AvailableCodeSchemes(orgID, userID string) []CodeScheme {
 			continue
 		}
 		if s.OwnerOrgID == "" {
-			if s.OwnerUserID == "" || (userID != "" && s.OwnerUserID == userID) {
+			if userID != "" && s.OwnerUserID == userID {
 				out = append(out, s)
 			}
 			continue
@@ -202,45 +203,31 @@ func (c Config) AvailableCodeSchemes(orgID, userID string) []CodeScheme {
 }
 
 // AvailableCodeSchemesFor returns active schemes available to a caller. Platform
-// super admins may generate under any active scheme (platform-public first, then
-// org-shared and personal schemes); everyone else is scoped by AvailableCodeSchemes.
+// super admins may generate under any active org-scoped or personal scheme;
+// everyone else is scoped by AvailableCodeSchemes.
 func (c Config) AvailableCodeSchemesFor(orgID, userID string, isSuper bool) []CodeScheme {
 	if !isSuper {
 		return c.AvailableCodeSchemes(orgID, userID)
 	}
-	public := []CodeScheme{}
 	scoped := []CodeScheme{}
 	for _, s := range c.CodeSchemes {
 		if s.Status != "active" || s.IsArchived() {
 			continue
 		}
-		if s.OwnerOrgID == "" && s.OwnerUserID == "" {
-			public = append(public, s)
-		} else {
-			scoped = append(scoped, s)
-		}
+		scoped = append(scoped, s)
 	}
-	return append(public, scoped...)
+	return scoped
 }
 
-// ActiveCodeScheme returns the first active scheme (platform-public preferred).
+// ActiveCodeScheme returns the first active non-archived scheme.
 // Kept for legacy callers; new generation code should use AvailableCodeSchemesFor.
 func (c Config) ActiveCodeScheme() (CodeScheme, bool) {
-	var firstActive *CodeScheme
 	for i := range c.CodeSchemes {
 		s := c.CodeSchemes[i]
 		if s.Status != "active" || s.IsArchived() {
 			continue
 		}
-		if s.OwnerOrgID == "" && s.OwnerUserID == "" {
-			return s, true
-		}
-		if firstActive == nil {
-			firstActive = &c.CodeSchemes[i]
-		}
-	}
-	if firstActive != nil {
-		return *firstActive, true
+		return s, true
 	}
 	return CodeScheme{}, false
 }
@@ -563,6 +550,12 @@ func normalizeSchemes(in []CodeScheme) []CodeScheme {
 		}
 		if s.IsArchived() {
 			s.Status = "archived"
+			if s.OwnerOrgID == "" && s.OwnerUserID == "" && s.ArchivedFromOrgName == "" {
+				s.ArchivedFromOrgName = "原平台公共码制"
+			}
+			if s.ArchivedAt == "" {
+				s.ArchivedAt = s.CreatedAt
+			}
 			anyArchived = true
 		}
 		if s.Status == "active" {
